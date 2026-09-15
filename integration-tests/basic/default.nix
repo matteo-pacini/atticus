@@ -312,7 +312,7 @@ in {
       ''}
 
       root_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --push '*' --pull '*' --delete '*' --create-cache '*' --destroy-cache '*' --configure-cache '*' --configure-cache-retention '*' </dev/null").strip()
-      readonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --pull 'test' </dev/null").strip()
+      readonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-readonly' --validity '1 month' --pull 'test' --pull 'private-cache' </dev/null").strip()
 
       client.succeed(f"atticus login --set-default root http://server:8080 {root_token}")
       client.succeed(f"atticus login readonly http://server:8080 {readonly_token}")
@@ -321,8 +321,24 @@ in {
       # TODO: Make sure the correct status codes are returned
       # (i.e., 500s shouldn't pass the "should fail" tests)
 
-      with subtest("Check that we can create a cache"):
+      with subtest("Check that we can create caches"):
           client.succeed("atticus cache create test")
+          client.succeed("atticus cache create public-cache --public")
+          client.succeed("atticus cache create private-cache")
+          client.succeed("atticus cache create hidden-cache")
+
+      with subtest("Check that we can list visible caches"):
+          root_caches = "hidden-cache\nprivate-cache\npublic-cache\ntest\n"
+          assert client.succeed("atticus cache list") == root_caches
+          assert client.succeed("atticus cache list root") == root_caches
+          assert client.succeed("atticus cache ls root") == root_caches
+          assert client.succeed("atticus cache list readonly") == "private-cache\npublic-cache\ntest\n"
+          assert client.succeed("atticus cache list anon") == "public-cache\n"
+
+      with subtest("Check that destroyed caches are not listed"):
+          client.succeed("atticus cache destroy --no-confirm public-cache")
+          assert client.succeed("atticus cache list root") == "hidden-cache\nprivate-cache\ntest\n"
+          assert client.succeed("atticus cache list anon") == ""
 
       with subtest("Check that we can push a path"):
           client.succeed("${makeTestDerivation} test.nix")
