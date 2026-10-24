@@ -17,6 +17,9 @@ To select the `foo` cache from server `central`, use one of the following:
 To configure the default server, set `default-server` in `~/.config/atticus/config.toml`.
 If that file does not exist but `~/.config/attic/config.toml` does, `atticus` reads the latter, prints a deprecation warning, and writes any changes back to it (see [Migrating from Attic](../migrating-from-attic.md)).
 
+Use `NIX_SSL_CERT_FILE` to select a PEM CA bundle for HTTPS, overriding the
+default trust roots and `SSL_CERT_FILE`.
+
 ## Enabling a cache
 
 To configure Nix to automatically use cache `foo`:
