@@ -469,6 +469,7 @@ dependencies = [
  "attic",
  "attic-token",
  "aws-config",
+ "aws-lc-rs",
  "aws-sdk-s3",
  "axum",
  "axum-macros",
@@ -507,6 +508,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "xdg",
+ "zeroize",
 ]
 
 [[package]]

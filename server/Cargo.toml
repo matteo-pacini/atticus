@@ -26,6 +26,7 @@ anyhow = "1.0.98"
 async-stream = "0.3.6"
 async-trait = "0.1.88"
 aws-config = "1.8.1"
+aws-lc-rs = { version = "1.17.0", default-features = false, features = ["aws-lc-sys"] }
 aws-sdk-s3 = "1.135.0"
 axum = "0.8.9"
 axum-macros = "0.5.1"
@@ -60,6 +61,7 @@ tracing-subscriber = { version = "0.3.19", features = [ "json" ] }
 uuid = { version = "1.17.0", features = ["v4"] }
 console-subscriber = "0.5.0"
 xdg = "3.0.0"
+zeroize = "1.9.0"
 rsa = "0.10.0-rc.18"
 
 [dependencies.async-compression]
