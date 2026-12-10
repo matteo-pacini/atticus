@@ -324,6 +324,59 @@ fn test_validity_period() {
 }
 
 #[test]
+fn test_time_claims() {
+    let key = hs256(b"secret");
+    let before = Utc::now().timestamp() as u64;
+    let exp = in_one_hour();
+    let token = Token::new("alice".to_string(), &exp);
+    let after = Utc::now().timestamp() as u64;
+
+    let iat = token.issued_at().unwrap();
+    assert!((before..=after).contains(&iat));
+    assert_eq!(token.not_before(), Some(iat));
+    assert_eq!(token.expires_at(), Some(exp.timestamp() as u64));
+
+    let decoded = verify(&token.encode(&key, &None, &None).unwrap(), &key).unwrap();
+    assert_eq!(decoded.issued_at(), Some(iat));
+    assert_eq!(decoded.not_before(), Some(iat));
+    assert_eq!(decoded.expires_at(), Some(exp.timestamp() as u64));
+}
+
+#[test]
+fn test_jwt_id() {
+    let key = hs256(b"secret");
+
+    let without = verify(
+        &team_token("alice").encode(&key, &None, &None).unwrap(),
+        &key,
+    )
+    .unwrap();
+    assert_eq!(without.jwt_id(), None);
+
+    let mut token = team_token("alice");
+    token.set_jwt_id("id-1".to_string());
+    assert_eq!(token.jwt_id(), Some("id-1"));
+    let decoded = verify(&token.encode(&key, &None, &None).unwrap(), &key).unwrap();
+    assert_eq!(decoded.jwt_id(), Some("id-1"));
+}
+
+#[test]
+fn test_token_without_iat() {
+    let mut claims = Claims::with_custom_claims(
+        json!({ CLAIM_NAMESPACE: { "caches": {} } }),
+        Duration::from_hours(1),
+    );
+    claims.issued_at = None;
+    let encoded = HS256Key::from_bytes(b"secret")
+        .authenticate(claims)
+        .unwrap();
+
+    let token = verify(&encoded, &hs256(b"secret")).unwrap();
+    assert_eq!(token.issued_at(), None);
+    assert!(token.not_before().is_some());
+}
+
+#[test]
 fn test_bound_issuer() {
     let key = hs256(b"secret");
     let issuer = Some("issuer-x".to_string());

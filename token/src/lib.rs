@@ -293,22 +293,23 @@ impl Token {
     }
 
     /// Creates a new token with an expiration timestamp.
+    ///
+    /// The token is valid from the current time, which is also recorded as its
+    /// issue time.
     pub fn new(sub: String, exp: &DateTime<Utc>) -> Self {
         let claims = TokenClaims {
             attic_ns: Default::default(),
         };
 
         let now_epoch = Utc::now().signed_duration_since(DateTime::UNIX_EPOCH);
+        let now = Duration::new(now_epoch.num_seconds().try_into().unwrap(), 0);
 
         Self(JWTClaims {
-            issued_at: None,
+            issued_at: Some(now),
             expires_at: Some(UnixTimeStamp::from_secs(
                 exp.timestamp().try_into().unwrap(),
             )),
-            invalid_before: Some(Duration::new(
-                now_epoch.num_seconds().try_into().unwrap(),
-                0,
-            )),
+            invalid_before: Some(now),
             issuer: None,
             subject: Some(sub),
             audiences: None,
@@ -344,6 +345,33 @@ impl Token {
     /// Returns the subject of the token.
     pub fn sub(&self) -> Option<&str> {
         self.0.subject.as_deref()
+    }
+
+    /// Returns the issue time (`iat`) of the token, in seconds since the Unix epoch.
+    pub fn issued_at(&self) -> Option<u64> {
+        self.0.issued_at.map(|t| t.as_secs())
+    }
+
+    /// Returns the time (`nbf`) before which the token is not valid, in seconds
+    /// since the Unix epoch.
+    pub fn not_before(&self) -> Option<u64> {
+        self.0.invalid_before.map(|t| t.as_secs())
+    }
+
+    /// Returns the expiry time (`exp`) of the token, in seconds since the Unix epoch,
+    /// capped at `u32::MAX` (2^32 - 1).
+    pub fn expires_at(&self) -> Option<u64> {
+        self.0.expires_at.map(|t| t.as_secs())
+    }
+
+    /// Returns the JWT ID (`jti`) of the token.
+    pub fn jwt_id(&self) -> Option<&str> {
+        self.0.jwt_id.as_deref()
+    }
+
+    /// Sets the JWT ID (`jti`) of the token.
+    pub fn set_jwt_id(&mut self, jti: String) {
+        self.0.jwt_id = Some(jti);
     }
 
     /// Returns the claims as a serializable value.
