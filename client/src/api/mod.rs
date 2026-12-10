@@ -1,6 +1,6 @@
 use std::error::Error as StdError;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -245,12 +245,25 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
 
     let mut builder = HttpClient::builder().default_headers(headers);
 
-    if let Some(path) = std::env::var_os("NIX_SSL_CERT_FILE").filter(|path| !path.is_empty()) {
-        let certificates = load_certificate_bundle(Path::new(&path))?;
+    let cert_file = std::env::var_os("NIX_SSL_CERT_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(path) = &cert_file {
+        let certificates = load_certificate_bundle(path)?;
         builder = builder.tls_certs_only(certificates);
     }
 
-    builder.build().context("Failed to build HTTP client")
+    let client = builder.build();
+    match &cert_file {
+        Some(path) => client.with_context(|| {
+            format!(
+                "Failed to build HTTP client with the certificates in NIX_SSL_CERT_FILE: {}",
+                path.display()
+            )
+        }),
+        None => client.context("Failed to build HTTP client"),
+    }
 }
 
 fn load_certificate_bundle(path: &Path) -> Result<Vec<Certificate>> {

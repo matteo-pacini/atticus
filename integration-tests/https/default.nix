@@ -135,7 +135,7 @@ in {
         )
         check_cache(
             "system", NIX_SSL_CERT_FILE="/etc/invalid-der.pem",
-            error="Failed to build HTTP client",
+            error="Failed to build HTTP client with the certificates in NIX_SSL_CERT_FILE: /etc/invalid-der.pem",
         )
   '';
 }
