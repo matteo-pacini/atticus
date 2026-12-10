@@ -29,7 +29,6 @@
       "aarch64-linux"
       "riscv64-linux"
       "aarch64-darwin"
-      "x86_64-darwin"
     ];
 
     inherit (inputs.nixpkgs) lib;
