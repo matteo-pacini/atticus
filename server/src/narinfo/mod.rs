@@ -4,7 +4,7 @@
 //!
 //! An example of [a valid
 //! .narinfo](https://cache.nixos.org/p4pclmv1gyja5kzc26npqpia1qqxrf0l.narinfo)
-//! signed by https://cache.nixos.org:
+//! signed by <https://cache.nixos.org>:
 //!
 //! ```text
 //! StorePath: /nix/store/p4pclmv1gyja5kzc26npqpia1qqxrf0l-ruby-2.7.3

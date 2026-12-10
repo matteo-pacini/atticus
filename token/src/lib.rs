@@ -1,6 +1,6 @@
 //! Access control.
 //!
-//! Access control in Attic is simple and stateless [0] - The server validates
+//! Access control in Attic is simple and stateless \[0\] - The server validates
 //! the JWT against the configured key and allows access based on the `https://jwt.attic.rs/v1`
 //! claim.
 //!
@@ -9,7 +9,7 @@
 //! cold-start times. Instances are created and destoyed rapidly in response
 //! to requests.
 //!
-//! [0] We may revisit this later :)
+//! \[0\] We may revisit this later :)
 //!
 //! ## Opaqueness
 //!

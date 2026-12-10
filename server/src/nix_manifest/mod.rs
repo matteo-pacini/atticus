@@ -5,7 +5,7 @@
 //! colon (`:`) as the delimiter.
 //!
 //! It's not well-defined and the official implementation performs
-//! serialization and deserialization by hand [1]. Here we implement
+//! serialization and deserialization by hand \[1\]. Here we implement
 //! a deserializer and a serializer using the serde framework.
 //!
 //! An example of a `/nix-cache-info` file:
@@ -16,7 +16,7 @@
 //! Priority: 40
 //! ```
 //!
-//! [1] <https://github.com/NixOS/nix/blob/d581129ef9ef5d7d65e676f6a7bfe36c82f6ea6e/src/libstore/nar-info.cc#L28>
+//! \[1\] <https://github.com/NixOS/nix/blob/d581129ef9ef5d7d65e676f6a7bfe36c82f6ea6e/src/libstore/nar-info.cc#L28>
 
 mod deserializer;
 mod serializer;
