@@ -52,7 +52,7 @@ use tower_http::trace::TraceLayer;
 
 use access::http::{AuthState, apply_auth};
 use attic::cache::CacheName;
-use config::{Config, StorageConfig};
+use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
@@ -111,32 +111,7 @@ impl StateInner {
     /// Returns a handle to the database.
     async fn database(&self) -> ServerResult<&DatabaseConnection> {
         self.database
-            .get_or_try_init(|| async {
-                let db = Database::connect(&self.config.database.url)
-                    .await
-                    .map_err(ServerError::database_error);
-                if let Ok(db_conn) = &db
-                    && let DatabaseConnectionType::SqlxSqlitePoolConnection(conn) = &db_conn.inner
-                {
-                    // execute some sqlite-specific performance optimizations
-                    // see https://phiresky.github.io/blog/2020/sqlite-performance-tuning/ for
-                    // more details
-                    // intentionally ignore errors from this: this is purely for performance,
-                    // not for correctness, so we can live without this
-                    _ = conn
-                        .execute_unprepared(
-                            "
-                        pragma journal_mode=WAL;
-                        pragma synchronous=normal;
-                        pragma temp_store=memory;
-                        pragma mmap_size = 30000000000;
-                        ",
-                        )
-                        .await;
-                }
-
-                db
-            })
+            .get_or_try_init(|| connect_database(&self.config.database))
             .await
     }
 
@@ -276,6 +251,36 @@ pub async fn run_api_server(
     server_result?;
 
     Ok(())
+}
+
+/// Connects to the configured database.
+///
+/// On SQLite, this also applies performance pragmas to the connection.
+pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseConnection> {
+    let db = Database::connect(&config.url)
+        .await
+        .map_err(ServerError::database_error);
+    if let Ok(db_conn) = &db
+        && let DatabaseConnectionType::SqlxSqlitePoolConnection(conn) = &db_conn.inner
+    {
+        // execute some sqlite-specific performance optimizations
+        // see https://phiresky.github.io/blog/2020/sqlite-performance-tuning/ for
+        // more details
+        // intentionally ignore errors from this: this is purely for performance,
+        // not for correctness, so we can live without this
+        _ = conn
+            .execute_unprepared(
+                "
+            pragma journal_mode=WAL;
+            pragma synchronous=normal;
+            pragma temp_store=memory;
+            pragma mmap_size = 30000000000;
+            ",
+            )
+            .await;
+    }
+
+    db
 }
 
 /// Runs database migrations.
