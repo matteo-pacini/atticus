@@ -1,19 +1,30 @@
 //! Tests for the schema that the migrations produce.
 //!
-//! Each test runs every migration on a fresh in-memory SQLite database. No
-//! `ANALYZE` runs, so the query plans checked here are the ones SQLite picks
-//! without statistics, as on a deployment that has never been analyzed.
+//! Each test runs on a fresh in-memory SQLite database. The upgrade tests stop
+//! partway through the migrations to seed rows in an older schema; the others
+//! run every migration. No `ANALYZE` runs, so the query plans checked here are
+//! the ones SQLite picks without statistics, as on a deployment that has never
+//! been analyzed.
 
+use chrono::Utc;
+use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::QueryTrait;
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, ExprTrait, Statement};
 
 use super::{Migrator, MigratorTrait};
+use crate::database::AtticDatabase;
+use crate::database::entity::Json as DbJson;
+use crate::database::entity::cache::{self, Entity as Cache};
 use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
+use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
 use crate::narinfo::Compression;
+use crate::storage::{LocalRemoteFile, RemoteFile};
+use attic::cache::CacheName;
+use attic::nix_store::StorePathHash;
 
 const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -233,4 +244,419 @@ async fn orphan_nar_reap_uses_object_nar_id_index() {
         !plan.iter().any(|line| line.starts_with("SCAN object")),
         "orphan NAR plan: {plan:?}"
     );
+}
+
+/// Number of migrations up to and including
+/// `m20230112_000003_add_nar_num_chunks`, the last schema where NARs reference
+/// their remote file directly.
+const PRE_CHUNK_MIGRATIONS: u32 = 9;
+
+/// Number of migrations up to and including
+/// `m20230112_000006_add_nar_completeness_hint`, the last schema with chunk
+/// recovery columns.
+const PRE_2026_MIGRATIONS: u32 = 12;
+
+/// Store path hashes of the legacy objects, one per NAR.
+const LEGACY_STORE_PATH_HASHES: [&str; 3] = [
+    "3n58xw4373jp0ljirf06d8077j15pc4j",
+    "00000000000000000000000000000000",
+    "11111111111111111111111111111111",
+];
+
+/// Connects to a fresh in-memory SQLite database and runs the first `steps`
+/// migrations.
+async fn db_at(steps: u32) -> DatabaseConnection {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    <Migrator as MigratorTrait>::up(&db, Some(steps))
+        .await
+        .unwrap();
+    db
+}
+
+async fn exec(db: &DatabaseConnection, sql: &str) {
+    db.execute_unprepared(sql).await.unwrap();
+}
+
+async fn applied_names(db: &DatabaseConnection) -> Vec<String> {
+    <Migrator as MigratorTrait>::get_applied_migrations(db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect()
+}
+
+async fn column_names(db: &DatabaseConnection, table: &str) -> Vec<String> {
+    let stmt = Statement::from_string(
+        db.get_database_backend(),
+        format!("SELECT name FROM pragma_table_info('{table}')"),
+    );
+    db.query_all_raw(stmt)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "name").unwrap())
+        .collect()
+}
+
+fn legacy_nar_hash(i: usize) -> String {
+    format!("sha256:{}", format!("{i:x}").repeat(64))
+}
+
+fn legacy_remote_file(i: usize) -> RemoteFile {
+    RemoteFile::Local(LocalRemoteFile {
+        name: format!("legacy-{i}.nar"),
+    })
+}
+
+async fn lookup(
+    db: &DatabaseConnection,
+    cache: &str,
+    store_path_hash: &str,
+) -> (object::Model, nar::Model, Vec<Option<chunk::Model>>) {
+    let (object, _, nar, chunks) = db
+        .find_object_and_chunks_by_store_path_hash(
+            &CacheName::new(cache.to_string()).unwrap(),
+            &StorePathHash::new(store_path_hash.to_string()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    (object, nar, chunks)
+}
+
+/// Builds a database at the pre-chunk schema holding cache `legacy` with three
+/// whole-file NARs (IDs 1 to 3) and one object each, then runs the remaining
+/// migrations.
+async fn upgraded_legacy_db() -> DatabaseConnection {
+    let db = db_at(PRE_CHUNK_MIGRATIONS).await;
+    exec(
+        &db,
+        "INSERT INTO cache (name, keypair, is_public, store_dir, priority, \
+         upstream_cache_key_names, created_at) \
+         VALUES ('legacy', 'keypair', 1, '/nix/store', 41, '[]', '2023-01-01T00:00:00+00:00')",
+    )
+    .await;
+
+    let compressions = ["zstd", "xz", "none"];
+    for (i, compression) in compressions.iter().enumerate() {
+        let remote_file = serde_json::to_string(&legacy_remote_file(i)).unwrap();
+        let remote_file_id = legacy_remote_file(i).remote_file_id();
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO nar (state, nar_hash, nar_size, file_hash, file_size, compression, \
+                 remote_file, remote_file_id, holders_count, created_at) \
+                 VALUES ('V', '{nar_hash}', {nar_size}, 'sha256:{file_hash}', {file_size}, \
+                 '{compression}', '{remote_file}', '{remote_file_id}', 0, \
+                 '2023-01-0{day}T00:00:00+00:00')",
+                nar_hash = legacy_nar_hash(i),
+                nar_size = 1000 + i,
+                file_hash = "f".repeat(63) + &i.to_string(),
+                file_size = 500 + i,
+                day = i + 1,
+            ),
+        )
+        .await;
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, \"references\", \
+                 sigs, created_at) \
+                 VALUES (1, {nar_id}, '{hash}', '/nix/store/{hash}-legacy', '[]', '[]', \
+                 '2023-01-01T00:00:00+00:00')",
+                nar_id = i + 1,
+                hash = LEGACY_STORE_PATH_HASHES[i],
+            ),
+        )
+        .await;
+    }
+
+    <Migrator as MigratorTrait>::up(&db, None).await.unwrap();
+    db
+}
+
+#[tokio::test]
+async fn migrations_on_empty_database_match_the_entities() {
+    let db = migrated_db().await;
+    assert_eq!(
+        applied_names(&db).await.len(),
+        <Migrator as MigratorTrait>::migrations().len()
+    );
+    assert!(
+        <Migrator as MigratorTrait>::get_pending_migrations(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Every entity can write and read back a full row.
+    let cache = cache::ActiveModel {
+        name: Set("demo".to_string()),
+        keypair: Set("keypair".to_string()),
+        is_public: Set(true),
+        store_dir: Set("/nix/store".to_string()),
+        priority: Set(41),
+        upstream_cache_key_names: Set(DbJson(vec!["upstream".to_string()])),
+        created_at: Set(Utc::now()),
+        deleted_at: Set(None),
+        retention_period: Set(Some(3600)),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let nar = nar::ActiveModel {
+        state: Set(NarState::Valid),
+        nar_hash: Set(legacy_nar_hash(0)),
+        nar_size: Set(1000),
+        compression: Set("zstd".to_string()),
+        num_chunks: Set(1),
+        holders_count: Set(0),
+        created_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let chunk = chunk::ActiveModel {
+        state: Set(ChunkState::Valid),
+        chunk_hash: Set(legacy_nar_hash(1)),
+        chunk_size: Set(1000),
+        file_hash: Set(Some(legacy_nar_hash(2))),
+        file_size: Set(Some(500)),
+        compression: Set("zstd".to_string()),
+        remote_file_id: Set(legacy_remote_file(0).remote_file_id()),
+        remote_file: Set(DbJson(legacy_remote_file(0))),
+        holders_count: Set(0),
+        created_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let chunkref = chunkref::ActiveModel {
+        nar_id: Set(nar.id),
+        seq: Set(0),
+        chunk_id: Set(Some(chunk.id)),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let object = object::ActiveModel {
+        cache_id: Set(cache.id),
+        nar_id: Set(nar.id),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[0].to_string()),
+        store_path: Set(format!("/nix/store/{}-demo", LEGACY_STORE_PATH_HASHES[0])),
+        references: Set(DbJson(vec!["dep".to_string()])),
+        system: Set(Some("x86_64-linux".to_string())),
+        deriver: Set(Some("demo.drv".to_string())),
+        sigs: Set(DbJson(vec!["sig".to_string()])),
+        ca: Set(Some("ca".to_string())),
+        created_at: Set(Utc::now()),
+        last_accessed_at: Set(Some(Utc::now())),
+        created_by: Set(Some("tester".to_string())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+
+    assert_eq!(Cache::find().all(&db).await.unwrap(), vec![cache]);
+    assert_eq!(Nar::find().all(&db).await.unwrap(), vec![nar]);
+    assert_eq!(Chunk::find().all(&db).await.unwrap(), vec![chunk]);
+    assert_eq!(ChunkRef::find().all(&db).await.unwrap(), vec![chunkref]);
+    assert_eq!(Object::find().all(&db).await.unwrap(), vec![object]);
+}
+
+#[tokio::test]
+async fn rerunning_migrations_is_a_no_op() {
+    let db = migrated_db().await;
+    exec(
+        &db,
+        "INSERT INTO cache (name, keypair, is_public, store_dir, priority, \
+         upstream_cache_key_names, created_at) \
+         VALUES ('demo', 'keypair', 1, '/nix/store', 41, '[]', '2023-01-01T00:00:00+00:00')",
+    )
+    .await;
+    let applied = applied_names(&db).await;
+
+    <Migrator as MigratorTrait>::up(&db, None).await.unwrap();
+
+    assert_eq!(applied_names(&db).await, applied);
+    assert_eq!(Cache::find().count(&db).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn whole_file_nars_are_migrated_to_chunks() {
+    let db = upgraded_legacy_db().await;
+
+    assert_eq!(Object::find().count(&db).await.unwrap(), 3);
+    assert_eq!(Nar::find().count(&db).await.unwrap(), 3);
+    assert_eq!(Chunk::find().count(&db).await.unwrap(), 3);
+    assert_eq!(ChunkRef::find().count(&db).await.unwrap(), 3);
+
+    let compressions = ["zstd", "xz", "none"];
+    for (i, store_path_hash) in LEGACY_STORE_PATH_HASHES.iter().enumerate() {
+        let (object, nar, chunks) = lookup(&db, "legacy", store_path_hash).await;
+        assert_eq!(object.nar_id, i as i64 + 1);
+        assert_eq!(nar.nar_hash, legacy_nar_hash(i));
+        assert_eq!(nar.num_chunks, 1);
+
+        // Each NAR's single chunk carries that NAR's own file and hashes.
+        let [Some(chunk)] = chunks.as_slice() else {
+            panic!("NAR {i} has chunks {chunks:?}");
+        };
+        assert_eq!(chunk.chunk_hash, legacy_nar_hash(i));
+        assert_eq!(chunk.chunk_size, 1000 + i as i64);
+        assert_eq!(
+            chunk.file_hash.as_deref(),
+            Some(format!("sha256:{}{i}", "f".repeat(63)).as_str())
+        );
+        assert_eq!(chunk.file_size, Some(500 + i as i64));
+        assert_eq!(chunk.compression, compressions[i]);
+        assert_eq!(chunk.remote_file.0, legacy_remote_file(i));
+        assert_eq!(chunk.remote_file_id, legacy_remote_file(i).remote_file_id());
+        assert_eq!(chunk.created_at, nar.created_at);
+        assert_eq!(chunk.holders_count, 0);
+    }
+
+    for column in ["file_hash", "file_size", "remote_file", "remote_file_id"] {
+        assert!(
+            !column_names(&db, "nar").await.iter().any(|c| c == column),
+            "nar.{column} was not dropped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nar_table_rebuild_keeps_foreign_keys_intact() {
+    let db = upgraded_legacy_db().await;
+
+    let violations = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "PRAGMA foreign_key_check",
+        ))
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "{} violations", violations.len());
+
+    let enabled = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "PRAGMA foreign_keys",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(enabled.try_get_by_index::<i32>(0).unwrap(), 1);
+
+    // The object and chunkref foreign keys still point at the rebuilt table.
+    Nar::delete_by_id(1).exec(&db).await.unwrap();
+    assert_eq!(Object::find().count(&db).await.unwrap(), 2);
+    assert_eq!(ChunkRef::find().count(&db).await.unwrap(), 2);
+
+    let (_, nar, chunks) = lookup(&db, "legacy", LEGACY_STORE_PATH_HASHES[1]).await;
+    let chunk_id = chunks[0].as_ref().unwrap().id;
+    Chunk::delete_by_id(chunk_id).exec(&db).await.unwrap();
+    let chunkref = ChunkRef::find()
+        .filter(chunkref::Column::NarId.eq(nar.id))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunkref.chunk_id, None);
+}
+
+#[tokio::test]
+async fn chunk_recovery_columns_are_dropped_with_data_kept() {
+    let db = db_at(PRE_2026_MIGRATIONS).await;
+    let remote_file = serde_json::to_string(&legacy_remote_file(0)).unwrap();
+    let remote_file_id = legacy_remote_file(0).remote_file_id();
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO cache (name, keypair, is_public, store_dir, priority, \
+             upstream_cache_key_names, created_at) \
+             VALUES ('legacy', 'keypair', 1, '/nix/store', 41, '[]', '2025-01-01T00:00:00+00:00');
+             INSERT INTO nar (state, nar_hash, nar_size, compression, num_chunks, holders_count, \
+             created_at, completeness_hint) \
+             VALUES ('V', '{nar_hash}', 2000, 'zstd', 2, 0, '2025-01-01T00:00:00+00:00', 1);
+             INSERT INTO chunk (state, chunk_hash, chunk_size, compression, remote_file, \
+             remote_file_id, holders_count, created_at) \
+             VALUES ('V', '{chunk_hash}', 1000, 'zstd', '{remote_file}', '{remote_file_id}', 0, \
+             '2025-01-01T00:00:00+00:00');
+             INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) \
+             VALUES (1, 0, 1, '{chunk_hash}', 'zstd'), (1, 1, NULL, '{missing_hash}', 'zstd');
+             INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, \"references\", \
+             sigs, created_at) \
+             VALUES (1, 1, '{hash}', '/nix/store/{hash}-legacy', '[]', '[]', \
+             '2025-01-01T00:00:00+00:00');",
+            nar_hash = legacy_nar_hash(0),
+            chunk_hash = legacy_nar_hash(1),
+            missing_hash = legacy_nar_hash(2),
+            hash = LEGACY_STORE_PATH_HASHES[0],
+        ),
+    )
+    .await;
+
+    <Migrator as MigratorTrait>::up(&db, None).await.unwrap();
+
+    let chunkref_columns = column_names(&db, "chunkref").await;
+    assert!(!chunkref_columns.iter().any(|c| c == "chunk_hash"));
+    assert!(!chunkref_columns.iter().any(|c| c == "compression"));
+    assert!(
+        !column_names(&db, "nar")
+            .await
+            .iter()
+            .any(|c| c == "completeness_hint")
+    );
+
+    let (_, nar, chunks) = lookup(&db, "legacy", LEGACY_STORE_PATH_HASHES[0]).await;
+    assert_eq!(nar.nar_hash, legacy_nar_hash(0));
+    assert_eq!(nar.num_chunks, 2);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].as_ref().unwrap().chunk_hash, legacy_nar_hash(1));
+    assert!(chunks[1].is_none());
+}
+
+#[tokio::test]
+async fn down_rolls_back_until_the_first_irreversible_migration() {
+    let db = migrated_db().await;
+    let all = applied_names(&db).await;
+    exec(
+        &db,
+        "INSERT INTO cache (name, keypair, is_public, store_dir, priority, \
+         upstream_cache_key_names, created_at) \
+         VALUES ('demo', 'keypair', 1, '/nix/store', 41, '[]', '2023-01-01T00:00:00+00:00')",
+    )
+    .await;
+
+    // The index migrations since the last schema change are reversible.
+    <Migrator as MigratorTrait>::down(&db, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(applied_names(&db).await, all[..all.len() - 3]);
+    assert!(
+        !index_names(&db, "object")
+            .await
+            .iter()
+            .any(|n| n == "idx-object-nar-id")
+    );
+    <Migrator as MigratorTrait>::up(&db, None).await.unwrap();
+    assert_eq!(applied_names(&db).await, all);
+
+    // Rolling back everything stops with an error at the column drops of
+    // m20260624_000001_remove_chunk_recovery, which cannot be undone, and
+    // leaves that migration and everything before it applied.
+    assert!(<Migrator as MigratorTrait>::down(&db, None).await.is_err());
+    let applied = applied_names(&db).await;
+    assert_eq!(
+        applied.last().map(String::as_str),
+        Some("m20260624_000001_remove_chunk_recovery")
+    );
+    assert_eq!(applied, all[..applied.len()]);
+    assert_eq!(Cache::find().count(&db).await.unwrap(), 1);
 }
