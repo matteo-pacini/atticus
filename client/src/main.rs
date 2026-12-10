@@ -21,6 +21,8 @@ mod config;
 mod nix_config;
 mod nix_netrc;
 mod push;
+#[cfg(test)]
+mod testing;
 mod version;
 
 use anyhow::Result;

@@ -47,3 +47,8 @@ features = [
   "rt-multi-thread",
   "sync",
 ]
+
+[dev-dependencies]
+attic-server = { path = "../server", features = ["testing"] }
+axum = "0.8"
+tempfile = "3"
