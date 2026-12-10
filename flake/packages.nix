@@ -142,6 +142,16 @@ in
           # Deprecated alias
           attic-server-image-aarch64 = self'.packages.atticus-server-image-aarch64;
         };
+
+        # In legacyPackages so that `nix flake show` and `nix flake check` don't walk them
+        legacyPackages.cross.riscv64-linux = let
+          eval = evalCross {
+            system = "riscv64-linux";
+            pkgs = pkgs.pkgsCross.riscv64;
+          };
+        in {
+          inherit (eval.config.packages) atticus atticus-client atticus-server;
+        };
       })
     ]);
   };
