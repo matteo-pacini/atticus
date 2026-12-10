@@ -200,6 +200,8 @@ fn validate_cache_name(name: &str, allow_wildcards: bool) -> AtticResult<()> {
 pub mod tests {
     use super::*;
 
+    use std::collections::HashMap;
+
     macro_rules! cache {
         ($n:expr) => {
             CacheName::new($n.to_string()).unwrap()
@@ -263,5 +265,56 @@ pub mod tests {
         let pattern2 = CacheNamePattern::new("same-pattern".to_string()).unwrap();
         assert_eq!(pattern1, pattern2);
         assert_ne!(pattern, pattern1);
+    }
+
+    #[test]
+    fn test_cache_name_boundaries() {
+        CacheName::new("a".repeat(MAX_NAME_LENGTH)).unwrap();
+        CacheName::new("a".repeat(MAX_NAME_LENGTH + 1)).unwrap_err();
+
+        for name in ["a", "0", "a-_+", "zhaofengli+shared"] {
+            CacheName::new(name.to_string()).unwrap();
+        }
+
+        // `:` separates the server from the cache name in client cache references.
+        for name in ["-a", "_a", "+a", "a.b", "a/b", "a:b"] {
+            CacheName::new(name.to_string()).unwrap_err();
+            name.parse::<CacheName>().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_cache_name_pattern_exact_lookup() {
+        // Token claims are maps keyed by pattern, looked up with `CacheName::to_pattern`.
+        let map: HashMap<CacheNamePattern, u8> =
+            serde_json::from_str(r#"{"cache": 1, "team-*": 2}"#).unwrap();
+
+        assert_eq!(Some(&1), map.get(&cache! { "cache" }.to_pattern()));
+        assert_eq!(None, map.get(&cache! { "team-a" }.to_pattern()));
+
+        let exact = cache! { "cache" }.to_pattern();
+        assert!(exact.matches(&cache! { "cache" }));
+        assert!(!exact.matches(&cache! { "cache2" }));
+        assert!(!exact.matches(&cache! { "Cache" }));
+    }
+
+    #[test]
+    fn test_cache_name_pattern_wildcards() {
+        let pattern: CacheNamePattern = "a*b".parse().unwrap();
+        assert!(pattern.matches(&cache! { "ab" }));
+        assert!(pattern.matches(&cache! { "axxb" }));
+        assert!(!pattern.matches(&cache! { "ba" }));
+        assert!(!pattern.matches(&cache! { "abc" }));
+
+        let pattern: CacheNamePattern = serde_json::from_str("\"team-*\"").unwrap();
+        assert!(pattern.matches(&cache! { "team-a" }));
+        assert!(!pattern.matches(&cache! { "team" }));
+        assert_eq!("\"team-*\"", serde_json::to_string(&pattern).unwrap());
+
+        // `?` would be a single-character wildcard for the matcher, but patterns don't allow it.
+        for invalid in ["team-?", "-*", ""] {
+            invalid.parse::<CacheNamePattern>().unwrap_err();
+            serde_json::from_str::<CacheNamePattern>(&format!("\"{invalid}\"")).unwrap_err();
+        }
     }
 }

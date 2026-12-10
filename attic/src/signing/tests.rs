@@ -74,3 +74,94 @@ fn test_signing() {
 
     keypair.verify(message, "attic-test:lo9EfNIL4eGRuNh7DTbAAffWPpI2SlYC/8uP7JnhgmfRIUNGhSbFe8qEaKN0mFS02TuhPpXFPNtRkFcCp0hGAQ==").unwrap_err();
 }
+
+/// Returns the signing error of a failed operation.
+fn signing_error<T: std::fmt::Debug>(result: AtticResult<T>) -> Error {
+    match result.unwrap_err() {
+        crate::AtticError::SigningError(e) => e,
+        e => panic!("Expected a signing error, got {e:?}"),
+    }
+}
+
+#[test]
+fn test_decode_errors() {
+    assert!(matches!(
+        signing_error("no-colon".parse::<NixPublicKey>()),
+        Error::NoColonSeparator
+    ));
+
+    assert!(matches!(
+        signing_error(":6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".parse::<NixPublicKey>()),
+        Error::InvalidSigningKeyName(name) if name.is_empty()
+    ));
+
+    assert!(matches!(
+        signing_error("attic-test:!!!".parse::<NixPublicKey>()),
+        Error::Base64DecodeError(_)
+    ));
+
+    // A public key is not a keypair.
+    assert!(matches!(
+        signing_error(
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".parse::<NixKeypair>()
+        ),
+        Error::InvalidPayloadLength {
+            expected: 64,
+            actual: 32,
+            usage: "keypair",
+        }
+    ));
+
+    assert!(matches!(
+        signing_error("attic-test:".parse::<NixPublicKey>()),
+        Error::InvalidPayloadLength {
+            expected: 32,
+            actual: 0,
+            usage: "public key",
+        }
+    ));
+}
+
+#[test]
+fn test_verify_rejects_foreign_signatures() {
+    let keypair = NixKeypair::generate("attic-test").unwrap();
+    let public = keypair.to_public_key();
+    let message = b"hello world";
+    let signature = keypair.sign(message);
+
+    let renamed = signature.replacen("attic-test:", "other-key:", 1);
+    for result in [
+        keypair.verify(message, &renamed),
+        public.verify(message, &renamed),
+    ] {
+        assert!(matches!(
+            signing_error(result),
+            Error::WrongKeyName { our_name, string_name }
+                if our_name == "attic-test" && string_name == "other-key"
+        ));
+    }
+
+    let impostor = NixKeypair::generate("attic-test").unwrap();
+    let forged = impostor.sign(message);
+    for result in [
+        keypair.verify(message, &forged),
+        public.verify(message, &forged),
+    ] {
+        assert!(matches!(signing_error(result), Error::SignatureError(_)));
+    }
+
+    assert!(matches!(
+        signing_error(public.verify(b"hello world!", &signature)),
+        Error::SignatureError(_)
+    ));
+}
+
+#[test]
+fn test_generate_rejects_invalid_names() {
+    for name in ["", "attic:test"] {
+        assert!(matches!(
+            signing_error(NixKeypair::generate(name)),
+            Error::InvalidSigningKeyName(n) if n == name
+        ));
+    }
+}

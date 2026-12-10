@@ -154,7 +154,7 @@ pub struct ValidPathInfo {
 #[cfg_attr(not(feature = "nix_store"), allow(dead_code))]
 impl StorePath {
     /// Creates a StorePath with a base name.
-    fn from_base_name(base_name: PathBuf) -> AtticResult<Self> {
+    pub(crate) fn from_base_name(base_name: PathBuf) -> AtticResult<Self> {
         let s = base_name
             .as_os_str()
             .to_str()

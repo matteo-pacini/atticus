@@ -234,6 +234,9 @@ pub enum Error {
 
     /// Pubkey-only JWT authentication cannot create signed JWTs
     PubkeyOnlyCannotCreateToken,
+
+    /// The HS256 secret is empty
+    EmptyHs256Secret,
 }
 
 /// The supported JWT signature types.
@@ -440,8 +443,14 @@ impl CachePermission {
 
 impl StdError for Error {}
 
+/// Decodes a base64-encoded HS256 secret.
+///
+/// Fails if the input is not valid base64 or decodes to an empty secret.
 pub fn decode_token_hs256_secret_base64(s: &str) -> Result<HS256Key> {
     let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
+    if decoded.is_empty() {
+        return Err(Error::EmptyHs256Secret);
+    }
     Ok(HS256Key::from_bytes(&decoded))
 }
 

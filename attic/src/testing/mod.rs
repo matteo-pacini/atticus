@@ -1,6 +1,8 @@
 //! Utilities for testing.
 
 pub mod shadow_store;
+#[cfg(feature = "nix_store")]
+pub mod test_nar;
 
 use tokio::runtime::Runtime;
 
