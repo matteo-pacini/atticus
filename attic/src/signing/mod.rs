@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize, de, ser};
 use base64::{DecodeError, Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use displaydoc::Display;
 use ed25519_compact::{Error as SignatureError, KeyPair, PublicKey, Signature};
+use zeroize::Zeroizing;
 
 use crate::error::AtticResult;
 
@@ -147,7 +148,7 @@ impl NixKeypair {
     pub fn verify(&self, message: &[u8], signature: &str) -> AtticResult<()> {
         let (_, bytes) = decode_string(signature, "signature", Signature::BYTES, Some(&self.name))?;
 
-        let bytes: [u8; Signature::BYTES] = bytes.try_into().unwrap();
+        let bytes: [u8; Signature::BYTES] = bytes.as_slice().try_into().unwrap();
         let signature = Signature::from_slice(&bytes).map_err(Error::SignatureError)?;
 
         self.keypair
@@ -233,7 +234,7 @@ impl NixPublicKey {
     pub fn verify(&self, message: &[u8], signature: &str) -> AtticResult<()> {
         let (_, bytes) = decode_string(signature, "signature", Signature::BYTES, Some(&self.name))?;
 
-        let bytes: [u8; Signature::BYTES] = bytes.try_into().unwrap();
+        let bytes: [u8; Signature::BYTES] = bytes.as_slice().try_into().unwrap();
         let signature = Signature::from_slice(&bytes).map_err(Error::SignatureError)?;
 
         self.public
@@ -254,12 +255,14 @@ fn validate_name(name: &str) -> AtticResult<()> {
 }
 
 /// Decodes a colon-delimited string containing a key name and a base64 payload.
+///
+/// The payload is wiped from memory when dropped, since it may be a secret key.
 fn decode_string<'s>(
     s: &'s str,
     usage: &'static str,
     expected_payload_length: usize,
     expected_name: Option<&str>,
-) -> AtticResult<(&'s str, Vec<u8>)> {
+) -> AtticResult<(&'s str, Zeroizing<Vec<u8>>)> {
     let colon = s.find(':').ok_or(Error::NoColonSeparator)?;
 
     let (name, colon_and_payload) = s.split_at(colon);
@@ -277,9 +280,11 @@ fn decode_string<'s>(
         .into());
     }
 
-    let bytes = BASE64_STANDARD
-        .decode(&colon_and_payload[1..])
-        .map_err(Error::Base64DecodeError)?;
+    let bytes = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(&colon_and_payload[1..])
+            .map_err(Error::Base64DecodeError)?,
+    );
 
     if bytes.len() != expected_payload_length {
         return Err(Error::InvalidPayloadLength {
