@@ -82,7 +82,7 @@ in
 
       devShells.default = pkgs.mkShell (lib.recursiveUpdate {
         inputsFrom = [
-          self'.packages.attic
+          self'.packages.atticus
           self'.packages.book
         ];
 
