@@ -10,6 +10,7 @@ use tokio::fs::{self, File};
 use tokio::io::{self, AsyncRead};
 
 use super::{Download, RemoteFile, StorageBackend};
+use crate::config::{UnknownKeys, keys};
 use crate::error::{ErrorKind, ServerError, ServerResult};
 
 #[derive(Debug)]
@@ -21,6 +22,17 @@ pub struct LocalBackend {
 pub struct LocalStorageConfig {
     /// The directory to store all files under.
     path: PathBuf,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
+}
+
+impl LocalStorageConfig {
+    /// Returns the unrecognized keys, relative to the storage table.
+    pub(crate) fn unknown_keys(&self) -> Vec<String> {
+        keys(&self.unknown)
+    }
 }
 
 /// Reference to a file in local storage.

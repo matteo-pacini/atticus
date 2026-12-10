@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 
 use super::{Download, RemoteFile, StorageBackend};
+use crate::config::{UnknownKeys, keys};
 use crate::error::{ErrorKind, ServerError, ServerResult};
 use attic::io::read_chunk_async;
 use attic::util::Finally;
@@ -53,6 +54,22 @@ pub struct S3StorageConfig {
     /// If not specified, it's read from the `AWS_ACCESS_KEY_ID` and
     /// `AWS_SECRET_ACCESS_KEY` environment variables.
     credentials: Option<S3CredentialsConfig>,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
+}
+
+impl S3StorageConfig {
+    /// Returns the unrecognized keys, relative to the storage table.
+    pub(crate) fn unknown_keys(&self) -> Vec<String> {
+        let credentials = self.credentials.iter().flat_map(|credentials| {
+            keys(&credentials.unknown)
+                .into_iter()
+                .map(|key| format!("credentials.{key}"))
+        });
+        keys(&self.unknown).into_iter().chain(credentials).collect()
+    }
 }
 
 /// S3 credential configuration.
@@ -63,6 +80,10 @@ pub struct S3CredentialsConfig {
 
     /// Secret access key.
     secret_access_key: String,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
 /// Reference to a file in an S3-compatible storage bucket.
