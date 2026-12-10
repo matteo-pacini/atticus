@@ -139,3 +139,6 @@ fn output(sub: &MakeToken, config: &Config) -> Result<String> {
         )?)
     }
 }
+
+#[cfg(test)]
+mod tests;

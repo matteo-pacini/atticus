@@ -470,6 +470,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "attic",
+ "attic-server",
  "attic-token",
  "aws-config",
  "aws-lc-rs",
