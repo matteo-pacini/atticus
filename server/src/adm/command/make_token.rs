@@ -1,13 +1,27 @@
-use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use humantime::Duration;
+use sea_orm::ActiveValue::Set;
 use uuid::Uuid;
 
+use super::{database_error, open_database};
 use crate::Opts;
 use attic::cache::CacheNamePattern;
 use attic_server::access::Token;
 use attic_server::config::Config;
+use attic_server::database::entity::Json;
+use attic_server::database::entity::issued_token;
+use attic_server::database::registry;
+use attic_token::CLAIM_NAMESPACE;
+
+/// Printed on stderr when a token is minted with `--no-record`.
+const NO_RECORD_WARNING: &str = "\
+WARNING: --no-record: this token is not recorded, so list-tokens does not show
+it and `revoke-token --jti` cannot find it. Revoke it with `revoke-token --sub`,
+`--all`, or `--token`.";
 
 /// Generate a new token.
 ///
@@ -16,6 +30,10 @@ use attic_server::config::Config;
 /// expiring in 2 years:
 ///
 /// $ atticusadm make-token --sub "alice" --validity "2y" --pull "dev-*" --push "dev-*" --pull "prod"
+///
+/// The token is recorded in the database before it is printed, without the
+/// token itself, so that list-tokens shows it. If it cannot be recorded, no
+/// token is printed.
 #[derive(Debug, Parser)]
 pub struct MakeToken {
     /// The subject of the JWT token.
@@ -30,8 +48,21 @@ pub struct MakeToken {
     validity: Duration,
 
     /// Dump the claims without signing and encoding it.
+    ///
+    /// Nothing is recorded.
     #[clap(long)]
     dump_claims: bool,
+
+    /// A note to record with the token, shown by list-tokens.
+    #[clap(long, conflicts_with_all = ["dump_claims", "no_record"])]
+    note: Option<String>,
+
+    /// Do not record the token, and do not access the database.
+    ///
+    /// list-tokens does not show such a token, and it can only be revoked
+    /// with `revoke-token --sub`, `--all` or `--token`.
+    #[clap(long)]
+    no_record: bool,
 
     /// A cache that the token may pull from.
     ///
@@ -94,9 +125,88 @@ macro_rules! grant_permissions {
 
 pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let sub = opts.command.as_make_token().unwrap();
-    println!("{}", output(sub, &config)?);
+    println!("{}", make(sub, &config).await?);
 
     Ok(())
+}
+
+/// Returns what make-token prints: the claims as JSON with `--dump-claims`,
+/// otherwise the token signed with the configured key.
+///
+/// Unless `--no-record` or `--dump-claims` is given, the token is recorded
+/// first, and an error is returned if it cannot be. Otherwise the database
+/// is never opened.
+async fn make(sub: &MakeToken, config: &Config) -> Result<String> {
+    if sub.dump_claims {
+        return output(sub, config);
+    }
+    if sub.no_record {
+        eprintln!("{NO_RECORD_WARNING}");
+        return output(sub, config);
+    }
+
+    let token = build_token(sub)?;
+    let issuer = &config.jwt.token_bound_issuer;
+    let audiences = &config.jwt.token_bound_audiences;
+    let signature_type = config.jwt.signing_config.clone().into();
+    let encoded_token = token.encode(&signature_type, issuer, audiences)?;
+
+    let entry = registry_entry(
+        &token,
+        issuer.clone(),
+        audiences.clone(),
+        sub.note.clone(),
+        Utc::now(),
+    )?;
+    let recorded = async {
+        let db = open_database(&config.database).await?;
+        registry::record(&db, entry).await.map_err(database_error)
+    };
+    recorded
+        .await
+        .context("cannot record the token (use --no-record to mint it without recording)")?;
+
+    Ok(encoded_token)
+}
+
+/// Returns the registry entry for `token`, signed with `issuer` and
+/// `audiences` and recorded at `now`.
+fn registry_entry(
+    token: &Token,
+    issuer: Option<String>,
+    audiences: Option<HashSet<String>>,
+    note: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<issued_token::ActiveModel> {
+    let claims = serde_json::to_value(token.opaque_claims())?;
+    let permissions = claims
+        .get(CLAIM_NAMESPACE)
+        .and_then(|ns| ns.get("caches"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let mut audiences: Vec<String> = audiences.into_iter().flatten().collect();
+    audiences.sort_unstable();
+
+    let missing = |claim| anyhow!("the token has no valid {claim} claim");
+    let time = |secs: Option<u64>, claim| {
+        secs.and_then(|secs| i64::try_from(secs).ok())
+            .ok_or_else(|| missing(claim))
+    };
+
+    Ok(issued_token::ActiveModel {
+        jti: Set(token.jwt_id().ok_or_else(|| missing("jti"))?.to_string()),
+        sub: Set(token.sub().ok_or_else(|| missing("sub"))?.to_string()),
+        permissions: Set(Json(permissions)),
+        issuer: Set(issuer),
+        audiences: Set(Json(audiences)),
+        issued_at: Set(time(token.issued_at(), "iat")?),
+        not_before: Set(time(token.not_before(), "nbf")?),
+        expires_at: Set(time(token.expires_at(), "exp")?),
+        created_at: Set(now),
+        note: Set(note),
+        ..Default::default()
+    })
 }
 
 /// Builds the unsigned token described by `sub`, expiring `sub.validity` from now,
