@@ -154,6 +154,10 @@ in
 
           - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
             RS256 JWT secret. Generate it with `openssl genrsa -traditional 4096 | base64 -w0`.
+
+          Use a quoted absolute path, such as `"/run/secrets/atticusd.env"`.
+          A Nix path literal is deprecated: inside a flake, it points into the
+          flake's copy in the world-readable Nix store.
         '';
         type = types.nullOr types.path;
         default = null;
@@ -264,6 +268,8 @@ in
         '';
       }
     ];
+
+    warnings = lib.optional (builtins.isPath cfg.environmentFile) "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store.";
 
     services.atticusd.adminUnitProperties = unitProperties;
 
