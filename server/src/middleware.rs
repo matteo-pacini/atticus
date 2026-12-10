@@ -23,6 +23,11 @@ fn host_header(req: &Request) -> ServerResult<String> {
         .map_err(|_| ErrorKind::RequestError(anyhow!("Invalid Host header")))?)
 }
 
+/// Returns whether an `X-Forwarded-Proto` value names the `https` scheme.
+fn claims_https(x_forwarded_proto: Option<&HeaderValue>) -> bool {
+    x_forwarded_proto.is_some_and(|proto| proto.as_bytes().eq_ignore_ascii_case(b"https"))
+}
+
 /// Initializes per-request state.
 pub async fn init_request_state(
     Extension(state): Extension<State>,
@@ -31,12 +36,7 @@ pub async fn init_request_state(
 ) -> ServerResult<Response> {
     let host = host_header(&req)?;
     // X-Forwarded-Proto is an untrusted header
-    let client_claims_https =
-        if let Some(x_forwarded_proto) = req.headers().get("x-forwarded-proto") {
-            x_forwarded_proto.as_bytes() == b"https"
-        } else {
-            false
-        };
+    let client_claims_https = claims_https(req.headers().get("x-forwarded-proto"));
 
     let req_state = Arc::new(RequestStateInner {
         auth: AuthState::new(),
@@ -86,3 +86,6 @@ pub(crate) async fn set_visibility_header(
 
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests;
