@@ -1,6 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
+
+use super::deserializer::Deserializer;
+use super::serializer::Serializer;
+use super::{Error, SpaceDelimitedList};
 
 /// A hypothetical manifest.
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -52,4 +59,224 @@ WantMassQuery: 1
 
     let parsed = super::from_str::<HypotheticalManifest>(manifest).unwrap();
     assert_eq!(parsed, expected);
+}
+
+/// Serializes a value with the manifest serializer, keeping the raw error.
+fn serialize<T: Serialize>(value: &T) -> Result<String, Error> {
+    let mut serializer = Serializer::new();
+    value.serialize(&mut serializer)?;
+    Ok(serializer.into_output())
+}
+
+/// Deserializes a manifest, keeping the raw error.
+fn deserialize<T: for<'de> Deserialize<'de>>(manifest: &str) -> Result<T, Error> {
+    T::deserialize(&mut Deserializer::from_str(manifest))
+}
+
+#[test]
+fn test_serialize_scalars() {
+    #[derive(Serialize)]
+    struct Scalars {
+        #[serde(rename = "Flag")]
+        flag: bool,
+        #[serde(rename = "Priority")]
+        priority: i32,
+        #[serde(rename = "Size")]
+        size: u64,
+        #[serde(rename = "Char")]
+        char: char,
+        #[serde(rename = "Text")]
+        text: String,
+    }
+
+    let manifest = super::to_string(&Scalars {
+        flag: false,
+        priority: -1,
+        size: u64::MAX,
+        char: 'x',
+        text: "hello world".to_string(),
+    })
+    .unwrap();
+
+    assert_eq!(
+        "Flag: 0\nPriority: -1\nSize: 18446744073709551615\nChar: x\nText: hello world\n",
+        manifest
+    );
+}
+
+#[test]
+fn test_serialize_none_requires_skip() {
+    #[derive(Serialize)]
+    struct WithOption {
+        #[serde(rename = "Deriver")]
+        deriver: Option<String>,
+    }
+
+    let value = WithOption { deriver: None };
+    assert!(matches!(serialize(&value), Err(Error::NoneUnsupported)));
+
+    let response = super::to_string(&value).unwrap_err().into_response();
+    assert_eq!(
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        response.status()
+    );
+}
+
+#[test]
+fn test_serialize_unsupported_shapes() {
+    #[derive(Serialize)]
+    struct Nested {
+        #[serde(rename = "Inner")]
+        inner: HypotheticalManifest,
+    }
+
+    #[derive(Serialize)]
+    struct WithList {
+        #[serde(rename = "References")]
+        references: Vec<String>,
+    }
+
+    let nested = Nested {
+        inner: HypotheticalManifest {
+            store_dir: PathBuf::from("/nix/store"),
+            want_mass_query: true,
+        },
+    };
+    assert!(matches!(
+        serialize(&nested),
+        Err(Error::NestedMapUnsupported)
+    ));
+
+    let with_list = WithList {
+        references: vec!["a".to_string()],
+    };
+    assert!(matches!(
+        serialize(&with_list),
+        Err(Error::Unsupported("Sequence"))
+    ));
+}
+
+#[test]
+#[ignore = "map entries are serialized without a newline between them"]
+fn test_serialize_map() {
+    let map = BTreeMap::from([("A", 1), ("B", 2)]);
+    assert_eq!("A: 1\nB: 2\n", super::to_string(&map).unwrap());
+}
+
+#[test]
+#[ignore = "string values containing a newline are emitted verbatim, injecting extra lines"]
+fn test_serialize_rejects_newline_in_value() {
+    #[derive(Serialize)]
+    struct WithDeriver {
+        #[serde(rename = "Deriver")]
+        deriver: String,
+    }
+
+    let value = WithDeriver {
+        deriver: "x.drv\nURL: http://example.com/x.nar".to_string(),
+    };
+    assert!(serialize(&value).is_err());
+}
+
+#[test]
+#[ignore = "floats are serialized although the format does not support them"]
+fn test_serialize_rejects_float() {
+    #[derive(Serialize)]
+    struct WithFloat {
+        #[serde(rename = "Ratio")]
+        ratio: f64,
+    }
+
+    assert!(matches!(
+        serialize(&WithFloat { ratio: 0.5 }),
+        Err(Error::FloatUnsupported)
+    ));
+}
+
+#[test]
+fn test_deserialize_errors() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct Sized {
+        #[serde(rename = "NarSize")]
+        nar_size: u64,
+    }
+
+    assert!(matches!(
+        deserialize::<HypotheticalManifest>("StoreDir /nix/store\n"),
+        Err(Error::ExpectedColon)
+    ));
+    assert!(matches!(
+        deserialize::<Sized>("NarSize: abc\n"),
+        Err(Error::ExpectedInteger)
+    ));
+    assert!(matches!(
+        deserialize::<HypotheticalManifest>("StoreDir: /nix/store\nWantMassQuery: 2\n"),
+        Err(Error::ExpectedBoolean)
+    ));
+}
+
+#[test]
+fn test_deserialize_crlf() {
+    let parsed: HypotheticalManifest =
+        deserialize("StoreDir: /nix/store\r\nWantMassQuery: 1\r\n").unwrap();
+
+    assert_eq!(
+        HypotheticalManifest {
+            store_dir: PathBuf::from("/nix/store"),
+            want_mass_query: true,
+        },
+        parsed
+    );
+}
+
+#[test]
+fn test_deserialize_unknown_and_duplicate_keys() {
+    #[derive(Debug, Deserialize)]
+    struct Signed {
+        #[serde(rename = "Sig")]
+        sig: String,
+    }
+
+    let parsed: Signed = deserialize("Unknown: whatever\nSig: a:b\n").unwrap();
+    assert_eq!("a:b", parsed.sig);
+
+    match deserialize::<Signed>("Sig: a:b\nSig: c:d\n") {
+        Err(Error::Custom(message)) => assert!(message.contains("duplicate field"), "{message}"),
+        other => panic!("expected a duplicate field error, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "an empty value consumes the following line as its value"]
+fn test_deserialize_empty_value() {
+    #[serde_as]
+    #[derive(Debug, Deserialize)]
+    struct Refs {
+        #[serde(rename = "References")]
+        #[serde_as(as = "SpaceDelimitedList")]
+        references: Vec<String>,
+        #[serde(rename = "Deriver")]
+        deriver: String,
+    }
+
+    let parsed: Refs = deserialize("References: \nDeriver: x.drv\n").unwrap();
+    assert!(parsed.references.is_empty(), "{:?}", parsed.references);
+    assert_eq!("x.drv", parsed.deriver);
+}
+
+#[test]
+#[ignore = "integers that overflow u64 panic in debug builds and wrap in release builds"]
+fn test_deserialize_integer_overflow() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct Sized {
+        #[serde(rename = "NarSize")]
+        nar_size: u64,
+    }
+
+    let result = std::panic::catch_unwind(|| {
+        deserialize::<Sized>("NarSize: 99999999999999999999999\n").is_err()
+    });
+    assert_eq!(Ok(true), result.map_err(|_| "panicked"));
 }

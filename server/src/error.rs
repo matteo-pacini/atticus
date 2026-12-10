@@ -13,6 +13,9 @@ use tracing_error::SpanTrace;
 
 use attic::error::AtticError;
 
+#[cfg(test)]
+mod tests;
+
 pub type ServerResult<T> = Result<T, ServerError>;
 
 /// A server error.
