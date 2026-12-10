@@ -110,7 +110,11 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      # holster: every other protocol deletes ~/.cargo in a background
+      # purge, which races cargo's registry (CARGO_HOME) during the build.
       - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
       - name: Realise the dev shell
         run: nix develop -c true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
