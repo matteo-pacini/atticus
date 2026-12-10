@@ -5,6 +5,9 @@ use crate::cache::ServerName;
 use crate::cli::Opts;
 use crate::config::{Config, ServerConfig, ServerTokenConfig};
 
+#[cfg(test)]
+mod tests;
+
 /// Log into an Atticus server.
 #[derive(Debug, Parser)]
 pub struct Login {

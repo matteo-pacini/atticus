@@ -11,6 +11,9 @@ use crate::config::Config;
 use crate::nix_config::NixConfig;
 use crate::nix_netrc::NixNetrc;
 
+#[cfg(test)]
+mod tests;
+
 /// Configure Nix to use a binary cache.
 #[derive(Debug, Parser)]
 pub struct Use {
