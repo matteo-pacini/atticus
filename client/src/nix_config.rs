@@ -267,4 +267,125 @@ mod tests {
             assert_eq!(case, line.to_string());
         }
     }
+
+    fn parse(content: &str) -> Result<NixConfig> {
+        Ok(NixConfig {
+            path: None,
+            lines: Line::from_lines(content)?,
+        })
+    }
+
+    #[test]
+    fn test_nix_config_add_to_empty() {
+        let mut config = parse("").unwrap();
+        config.add_substituter("https://attic.example/foo");
+        config.add_trusted_public_key("foo:AAAA");
+
+        assert_eq!(
+            vec![
+                "substituters = https://attic.example/foo https://cache.nixos.org",
+                "trusted-public-keys = foo:AAAA cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+            ],
+            config.to_string().lines().collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn test_nix_config_prepend_existing() {
+        let mut config = parse("substituters = https://a.example").unwrap();
+        config.add_substituter("https://b.example");
+        let once = config.to_string();
+        assert_eq!("substituters = https://b.example https://a.example", once);
+
+        config.add_substituter("https://b.example");
+        assert_eq!(once, config.to_string());
+
+        config.add_substituter("https://a.example");
+        assert_eq!(once, config.to_string());
+    }
+
+    #[test]
+    fn test_nix_config_prepend_keeps_formatting() {
+        let mut config = parse(
+            "# header\n\
+             \x20 substituters  =  https://a.example https://c.example # keep\n\
+             trusted-public-keys = a:AAAA",
+        )
+        .unwrap();
+        config.add_substituter("https://b.example");
+
+        assert_eq!(
+            "# header\n\
+             \x20 substituters  =  https://b.example https://a.example https://c.example # keep\n\
+             trusted-public-keys = a:AAAA",
+            config.to_string(),
+        );
+    }
+
+    #[test]
+    fn test_nix_config_set_netrc_file() {
+        let mut config = parse("netrc-file = /old/netrc\ncores = 4").unwrap();
+        config.set_netrc_file("/new/netrc");
+        assert_eq!("netrc-file = /new/netrc\ncores = 4", config.to_string());
+
+        let mut config = parse("cores = 4").unwrap();
+        config.set_netrc_file("/new/netrc");
+        config.set_netrc_file("/new/netrc");
+        assert_eq!("cores = 4\nnetrc-file = /new/netrc", config.to_string());
+    }
+
+    #[test]
+    #[ignore = "valid nix.conf lines (include directives, empty values, value-less comments) are rejected, so the whole file fails to load"]
+    fn test_nix_config_accepts_valid_lines() {
+        let cases = [
+            "include extra.conf",
+            "!include optional.conf",
+            "substituters =",
+            "substituters = # nothing here",
+        ];
+
+        for case in cases {
+            let config = parse(case).unwrap_or_else(|e| panic!("{case:?}: {e}"));
+            assert_eq!(case, config.to_string());
+        }
+    }
+
+    #[test]
+    fn test_nix_config_rejects_missing_spaces() {
+        // Nix itself rejects this as a syntax error.
+        assert!(parse("substituters=https://a.example").is_err());
+    }
+
+    #[test]
+    #[ignore = "the trailing newline of nix.conf is dropped when it is written back"]
+    fn test_nix_config_keeps_trailing_newline() {
+        let config = parse("cores = 4\n").unwrap();
+        assert_eq!("cores = 4\n", config.to_string());
+    }
+
+    #[test]
+    #[ignore = "a tab-separated list value is split on spaces only, so an existing entry is added again"]
+    fn test_nix_config_prepend_tab_separated() {
+        let content = "substituters = https://a.example\thttps://b.example";
+        let mut config = parse(content).unwrap();
+        config.add_substituter("https://b.example");
+        assert_eq!(content, config.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_nix_config_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nix.conf");
+
+        let mut config = parse("cores = 4").unwrap();
+        config.path = Some(path.clone());
+        config.set_netrc_file("/netrc");
+        config.save().await.unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(config.lines, Line::from_lines(&written).unwrap());
+
+        config.path = None;
+        assert!(config.save().await.is_err());
+    }
 }
