@@ -381,8 +381,9 @@ async fn test_compute_fs_closure_multi_empty() {
 #[tokio::test]
 async fn test_nar_stream_errors() {
     let (adapter, mut sender) = AsyncWriteAdapter::new();
-    sender.rust_error(io::Error::other("boom")).unwrap();
-    drop(sender);
+    std::thread::spawn(move || sender.rust_error(io::Error::other("boom")).unwrap())
+        .join()
+        .unwrap();
 
     let items: Vec<_> = adapter.take(2).collect().await;
     assert!(matches!(
