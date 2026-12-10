@@ -43,21 +43,23 @@ struct Machine {
 }
 
 impl NixNetrc {
-    pub async fn load() -> Result<Self> {
-        let nix_base = BaseDirectories::with_prefix("nix");
-        let path = nix_base.place_config_file("netrc")?;
+    /// Returns the path of the user's Nix netrc, if the configuration
+    /// directory is known. Nothing is created.
+    pub fn default_path() -> Option<PathBuf> {
+        BaseDirectories::with_prefix("nix").get_config_file("netrc")
+    }
 
-        let machines = if path.exists() {
-            let content = fs::read_to_string(&path).await?;
-            parse_machines(&content)?
-        } else {
-            HashMap::new()
+    /// Loads the netrc at `path`, which need not exist yet.
+    pub async fn load(path: Option<PathBuf>) -> Result<Self> {
+        let machines = match &path {
+            Some(path) if path.exists() => {
+                let content = fs::read_to_string(path).await?;
+                parse_machines(&content)?
+            }
+            _ => HashMap::new(),
         };
 
-        Ok(Self {
-            path: Some(path),
-            machines,
-        })
+        Ok(Self { path, machines })
     }
 
     /// Returns the path to the netrc file.
@@ -70,6 +72,10 @@ impl NixNetrc {
         if let Some(path) = &self.path {
             let mut content = String::new();
             serialize_machines(&mut content, &self.machines)?;
+
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).await?;
+            }
 
             // This isn't atomic, so some other process might chmod it
             // to something else before we write. We don't handle this case.

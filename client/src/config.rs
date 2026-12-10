@@ -148,16 +148,27 @@ pub struct ConfigWriteGuard<'a>(&'a mut Config);
 impl Config {
     /// Loads the configuration from the system.
     pub fn load() -> Result<Self> {
-        let path = get_config_path()
-            .map_err(|e| {
+        match get_config_path() {
+            Ok(path) => Self::from_path(path),
+            Err(e) => {
                 tracing::warn!("Could not get config path: {}", e);
-                e
-            })
-            .ok();
+                Ok(Self {
+                    data: ConfigData::default(),
+                    path: None,
+                })
+            }
+        }
+    }
 
-        let data = ConfigData::load_from_path(path.as_ref())?;
+    /// Loads the configuration from `path`, which need not exist yet, and
+    /// writes modifications back to it.
+    pub fn from_path(path: PathBuf) -> Result<Self> {
+        let data = ConfigData::load_from_path(Some(&path))?;
 
-        Ok(Self { data, path })
+        Ok(Self {
+            data,
+            path: Some(path),
+        })
     }
 
     /// Returns a mutable reference to the configuration.

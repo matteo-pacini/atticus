@@ -135,13 +135,15 @@ impl PushContext {
     }
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
+/// Runs the command, loading the configuration with `load_config` once the
+/// arguments have been validated.
+pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Result<()> {
     let sub = opts.command.as_push().unwrap();
     if sub.jobs == 0 {
         return Err(anyhow!("The number of jobs cannot be 0"));
     }
 
-    let config = Config::load()?;
+    let config = load_config()?;
 
     let store = Arc::new(NixStore::connect()?);
 

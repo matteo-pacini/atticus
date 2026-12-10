@@ -13,6 +13,9 @@ use crate::command::login::{self, Login};
 use crate::command::push::{self, Push};
 use crate::command::r#use::{self, Use};
 use crate::command::watch_store::{self, WatchStore};
+use crate::config::Config;
+use crate::nix_config::NixConfig;
+use crate::nix_netrc::NixNetrc;
 
 /// Atticus binary cache client.
 #[derive(Debug, Parser)]
@@ -52,11 +55,19 @@ pub async fn run() -> Result<()> {
     let opts = Opts::parse();
 
     match opts.command {
-        Command::Login(_) => login::run(opts).await,
-        Command::Use(_) => r#use::run(opts).await,
-        Command::Push(_) => push::run(opts).await,
-        Command::Cache(_) => cache::run(opts).await,
-        Command::WatchStore(_) => watch_store::run(opts).await,
+        Command::Login(_) => login::run(opts, Config::load()?).await,
+        Command::Use(_) => {
+            r#use::run(
+                opts,
+                Config::load()?,
+                NixConfig::default_path(),
+                NixNetrc::default_path(),
+            )
+            .await
+        }
+        Command::Push(_) => push::run(opts, Config::load).await,
+        Command::Cache(_) => cache::run(opts, Config::load()?).await,
+        Command::WatchStore(_) => watch_store::run(opts, Config::load).await,
         Command::GetClosure(_) => get_closure::run(opts).await,
     }
 }

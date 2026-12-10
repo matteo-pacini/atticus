@@ -55,26 +55,31 @@ enum Line {
 }
 
 impl NixConfig {
-    pub async fn load() -> Result<Self> {
-        let nix_base = BaseDirectories::with_prefix("nix");
-        let path = nix_base.place_config_file("nix.conf")?;
+    /// Returns the path of the user's `nix.conf`, if the configuration
+    /// directory is known. Nothing is created.
+    pub fn default_path() -> Option<PathBuf> {
+        BaseDirectories::with_prefix("nix").get_config_file("nix.conf")
+    }
 
-        let lines = if path.exists() {
-            let content = fs::read_to_string(&path).await?;
-            Line::from_lines(&content)?
-        } else {
-            Vec::new()
+    /// Loads the `nix.conf` at `path`, which need not exist yet.
+    pub async fn load(path: Option<PathBuf>) -> Result<Self> {
+        let lines = match &path {
+            Some(path) if path.exists() => {
+                let content = fs::read_to_string(path).await?;
+                Line::from_lines(&content)?
+            }
+            _ => Vec::new(),
         };
 
-        Ok(Self {
-            path: Some(path),
-            lines,
-        })
+        Ok(Self { path, lines })
     }
 
     /// Saves the modified configuration file.
     pub async fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir).await?;
+            }
             fs::write(path, self.to_string()).await?;
             Ok(())
         } else {
