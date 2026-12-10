@@ -7,3 +7,6 @@ members = [
   "server",
   "token",
 ]
+
+[workspace.package]
+rust-version = "1.95"

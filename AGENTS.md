@@ -12,6 +12,8 @@ built and packaged with Nix (flake-parts + crane).
   fails in `attic/build.rs`.
 - The toolchain is nixpkgs `rustc`. There is no rustup and no
   `rust-toolchain.toml`.
+- The MSRV is `rust-version` in the root `[workspace.package]`. It equals the
+  rustc of the flake's `nixpkgs-stable` input; raise both together.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. Do not export `RUSTFLAGS`:
   it replaces that setting and forces a full rebuild.
 - The `nix_store` unit tests talk to the real nix-daemon. They need
