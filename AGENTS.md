@@ -20,9 +20,11 @@ built and packaged with Nix (flake-parts + crane).
   rustc of the flake's `nixpkgs-stable` input; raise both together.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. Do not export `RUSTFLAGS`:
   it replaces that setting and forces a full rebuild.
-- The `nix_store` unit tests talk to the real nix-daemon. They need
-  `/nix/store`, `nix-store`/`nix-instantiate` on `PATH`, and the current user in
-  `trusted-users`, because they `nix-store --import` unsigned paths.
+- The `nix_store` unit tests use the real Nix store. They need `/nix/store` and
+  `nix-store`/`nix-instantiate` on `PATH`. They `nix-store --import` unsigned
+  paths, so on a multi-user install the current user must be in
+  `trusted-users`. A single-user install, as in CI, has no daemon: the user owns
+  the store and no trust check applies.
 
 ## Layout
 
@@ -46,13 +48,13 @@ Run these from the repo root, in order. Warm times on a 72-core machine; a first
 
 | # | Command | When | Time | CI gate? |
 |---|---|---|---|---|
-| 1 | `cargo fmt --check` | always | <1s | yes (`lint.yml`) |
-| 2 | `cargo clippy --workspace --all-targets -- -D warnings` | always | ~1s | no, but keep it green |
-| 3 | `cargo test --workspace` | always | ~35s | yes, as a release build in Nix |
-| 4 | `cargo check --workspace --tests --release` | always | ~1s | yes, implicitly (see below) |
-| 5 | `cargo doc --workspace --no-deps` | when touching doc comments; add no new warnings | ~1s | no |
+| 1 | `cargo fmt --check` | always | <1s | yes (`lint`) |
+| 2 | `cargo clippy --workspace --all-targets -- -D warnings` | always | ~1s | yes (`rust`) |
+| 3 | `cargo test --workspace` | always | ~35s | yes (`rust`, and release builds per Nix version in `unit-tests`) |
+| 4 | `cargo check --workspace --tests --release` | always | ~1s | yes (`rust`) |
+| 5 | `cargo doc --workspace --no-deps` | when touching doc comments; no warnings | ~1s | yes, with `-D warnings` (`rust`) |
 
-Step 4 exists because CI compiles everything in release. Every crate root has
+Step 4 exists because CI also compiles in release. Every crate root has
 `#![cfg_attr(not(debug_assertions), deny(unused_imports, unused_mut, unused_variables))]`,
 so an unused import that is only a warning in a debug build fails CI. Treat
 every compiler and clippy warning as an error.
@@ -65,19 +67,143 @@ Slower checks, for changes that warrant them:
 - Build the packages exactly as CI does:
   `nix build -L .#atticus .#atticus-client .#atticus-server`.
 - Run the unit tests against one Nix version, the way CI does:
-  `just ci-unit-tests default`. On a cold Nix store this takes 10-20 min. The
+  `just ci-unit-tests 2.34`. On a cold Nix store this takes 10-20 min. The
   recipe exits non-zero if any test binary fails.
   Matrix keys are `default`, `2.28`, `2.30`, `2.31` and `2.34`.
 - If you touched `attic/src/nix_store/bindings/` (C++ version shims), also run
   `just with-nix 2.28 cargo test --workspace`, the oldest version in the matrix.
   C++ warnings from its older Nix headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
-  - The other variants are `basic-{sqlite,postgres}-{local,garage}`, plus
-    `stable-*` built from nixpkgs-stable.
+  - The other variants are `basic-{sqlite,postgres}-{local,garage}`, `https`
+    and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. These areas have no unit tests
     (see Coverage).
+
+## CI
+
+CI is `.github/workflows/ci.yml`. The only required check is `ci-ok`, a job
+that aggregates every other job. Never rename it: the ruleset on `main`
+requires it by name.
+
+It runs in one of two modes:
+
+- **Draft** (a draft PR): the light set. The aggregate check is named
+  `ci-draft`, which is never required.
+- **Full** (a ready PR, or a push to `main`): everything. The aggregate check
+  is `ci-ok`. A full run takes about 40-60 min.
+
+Marking a PR ready starts a full run on the same head SHA. A draft run never
+produces a check named `ci-ok`, so it can't satisfy the requirement before
+the full run has passed.
+
+A change that touches only Markdown files (`*.md`, at any depth) is docs-only.
+Both modes then skip the unit and VM test jobs. Detection fails safe: an error
+or an unexpected range runs everything.
+
+| Job | Runs | Draft | Full |
+|---|---|---|---|
+| `changes` | docs-only detection | yes | yes |
+| `lint` | step 1, actionlint | yes | yes |
+| `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes | yes |
+| `build (x86_64-linux)` | the packages | yes | yes |
+| `build (<system>)` | the packages on the other systems | no | yes |
+| `unit-tests (<runner>, nix <key>)` | `just ci-unit-tests <key>` | no | yes, unless docs-only |
+| `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
+| `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
+
+| System | Coverage |
+|---|---|
+| x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.28, 2.30, 2.31 and 2.34, all VM tests |
+| aarch64-linux | build, unit tests for Nix 2.34. No VM tests: the arm runners have no KVM. |
+| aarch64-darwin | build, unit tests for Nix 2.34 |
+| riscv64-linux | cross build only, of `legacyPackages.x86_64-linux.cross.riscv64-linux.*` |
+
+x86_64-darwin is not supported.
+
+The aggregator is fail-closed. `ci-ok` passes only if `changes`, `lint`,
+`rust` and `build (x86_64-linux)` succeeded, `build` succeeded on every system,
+`unit-tests` and `vm-tests` succeeded (or were skipped because the change is
+docs-only), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
+set. Any other result fails it, including a matrix cell that was cancelled or
+never got a runner.
+
+Every Nix job sets up Nix with `.github/actions/setup-nix`: nothing-but-nix
+frees disk for `/nix`, then nix-quick-install-action installs single-user Nix,
+with no daemon. The `nix_store` tests pass there because the runner user owns
+the store (see Environment). The `rust` job uses nothing-but-nix's `holster`
+protocol, because the others delete `~/.cargo` in a background purge that
+races cargo.
+
+Runner limits:
+
+- The account runs at most 20 jobs at once, 5 of them on macOS. A full run
+  needs about 15, so several ready PRs queue.
+- macOS arm64 capacity is intermittent. A job that fails with "not acquired by
+  Runner of type hosted even after multiple attempts" never ran: re-run the
+  failed jobs. A re-run joins the PR's concurrency group, so a new push cancels
+  it.
+
+Locally, run steps 1-5 plus at most one VM test for the area you changed, and
+leave the other systems, Nix versions and VM variants to CI.
+
+Lockstep changes:
+
+- **VM tests.** A new check in `integration-tests/` runs in CI only once it is
+  added to a `vm-tests` list in `ci.yml`.
+- **Nix versions.** The keys of `flake/nix-versions.nix`, the `unit-tests`
+  matrix in `ci.yml` and its `quick-install` versions move together. A
+  `quick-install` version must be a release that nix-quick-install-action
+  ships; setup-nix's default `nix-version` is one too. `default` stays out of
+  the matrix while it is the same derivation as `2.34`.
+- **Nix 2.28.** nixpkgs has removed `nix_2_28`. The next nixpkgs bump must drop
+  or move the `2.28` key, its unit cell and the `just with-nix 2.28` advice
+  above.
+- **Action pins.** Actions are pinned to full commit SHAs, with the version as
+  a comment (`@<sha> # v7.0.0`). Update both together.
+- **Workflow edits.** Run
+  `nix shell --inputs-from . nixpkgs#actionlint nixpkgs#shellcheck -c actionlint`.
+
+## Pull requests
+
+- `main` is protected: no direct pushes, PRs only, squash merges only, so its
+  history is linear. A PR merges only with a green `ci-ok`.
+- Agents push their own feature branches and open **draft** PRs
+  (`gh pr create --draft`). Iterate until `ci-draft` is green and the local
+  checks pass, then hand the PR to the coordinator. Only the coordinator marks a
+  PR ready, which starts the full run, and only the maintainer merges.
+- Read failures with `gh pr checks <n>` and `gh run view <id> --log-failed`.
+- The PR title becomes the squash commit's subject, so it follows the
+  `area: Subject` convention. The commit messages become its body, so trailers
+  such as `Upstream-Issue:` and `Co-Authored-By:` survive. Write commit messages
+  that read well concatenated.
+- Head branches are deleted on merge. Before deleting the local branch,
+  confirm the merge on GitHub: `git cherry` can't, because a squash combines the
+  patches. `gh pr list --state merged --head <branch>` must show the PR, and the
+  local tip must equal its `headRefOid` (`gh pr view <n> --json headRefOid`).
+
+### Stacks
+
+Stacked PRs use GitHub's native stacks (`gh stack`). With squash merges:
+
+- Every layer is checked against `main`'s rules, so every layer needs its own
+  green `ci-ok`. A layer can merge only if every layer below it can too.
+- Merging a layer merges it and every layer below it in one operation, one
+  squash commit per PR (`gh stack merge <pr> --squash`, or the merge button on
+  that layer). The cheapest route is to get every layer to a green `ci-ok`, then
+  merge the whole stack at once.
+- Merging only the bottom layer makes GitHub rebase the next one onto `main`,
+  dropping the merged layer's commits. The rebased layer has a new head SHA, so
+  it needs a new full run before it can merge.
+- A stack must be linear to merge. If `main` moved or a lower layer changed,
+  rebase it (`gh stack rebase`, then `gh stack push`). Every rebased layer then
+  needs a fresh `ci-ok`.
+- After GitHub has rebased a layer, reset the local branch to
+  `origin/<branch>` rather than pushing a local rebase: a push gives a new SHA
+  and restarts the full run.
+- Verify on the first squash-merged stack that a whole-stack merge goes through
+  with `ci-ok` required.
 
 ## Tests
 
