@@ -203,6 +203,13 @@ in {
       server.wait_for_unit('atticd.service')
       client.wait_until_succeeds("curl -sL http://server:8080", timeout=40)
 
+      ${lib.optionalString (config.database == "sqlite") ''
+      with subtest("Check that the atticusadm unit can read and write the database"):
+          server.succeed("systemd-run --quiet --pipe --wait --collect --service-type=exec ${
+            lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") config.nodes.server.services.atticusd.adminUnitProperties
+          } -- ${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db 'PRAGMA journal_mode=WAL; SELECT count(*) FROM seaql_migrations; CREATE TABLE atticusadm_probe (x); DROP TABLE atticusadm_probe;'")
+      ''}
+
       root_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --push '*' --pull '*' --delete '*' --create-cache '*' --destroy-cache '*' --configure-cache '*' --configure-cache-retention '*' </dev/null").strip()
       readonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --pull 'test' </dev/null").strip()
 
