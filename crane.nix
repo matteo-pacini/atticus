@@ -62,7 +62,45 @@ let
     "CARGO_TARGET_${rustTargetSpecEnv}_LINKER" = "${stdenv.cc.targetPrefix}cc";
   };
 
-  extraArgs = crossArgs // extraPackageArgs;
+  # pkgsStatic passes `-static` through NIX_CFLAGS_LINK. Crane also puts the
+  # build platform's (glibc) cc wrapper in nativeBuildInputs to link build
+  # scripts, and that wrapper reads the same variable, so the build scripts
+  # fail to link against glibc's shared objects. Only the target's wrapper
+  # gets the flag.
+  staticArgs = lib.optionalAttrs stdenv.hostPlatform.isStatic {
+    preConfigure = ''
+      export NIX_CFLAGS_LINK_${stdenv.cc.suffixSalt}="$NIX_CFLAGS_LINK"
+      unset NIX_CFLAGS_LINK
+    '';
+  };
+
+  # For binaries that link libnixstore statically:
+  #
+  # - The static libstdc++ is not position-independent, so they cannot be
+  #   static PIE.
+  # - Nix's pkg-config files list their static archives in no dependency
+  #   order (Nix's own Meson build links them inside --start-group). GNU ld
+  #   scans each archive once and leaves symbols undefined; lld does not
+  #   depend on the order.
+  #
+  # Cargo merges CARGO_BUILD_RUSTFLAGS with `build.rustflags` and, with a
+  # `--target`, applies it to target code only.
+  staticNixStoreArgs = lib.optionalAttrs stdenv.hostPlatform.isStatic {
+    nativeBuildInputs = nativeBuildInputs ++ [ buildPackages.lld ];
+    CARGO_BUILD_RUSTFLAGS = "-C relocation-model=static -C link-arg=-fuse-ld=lld";
+  };
+
+  # pkgsStatic propagates buildInputs, so the package would record the static
+  # Nix, boost and libarchive dev outputs, and their closures, as runtime
+  # references of a self-contained binary.
+  staticPackageArgs = lib.optionalAttrs stdenv.hostPlatform.isStatic {
+    postFixup = ''
+      rm $out/nix-support/propagated-build-inputs
+      rmdir --ignore-fail-on-non-empty $out/nix-support
+    '';
+  };
+
+  extraArgs = crossArgs // staticArgs // extraPackageArgs;
 
   cargoArtifacts = craneLib.buildDepsOnly ({
     pname = "atticus";
@@ -75,7 +113,7 @@ let
     # With `use-zstd`, the cargo artifacts are archived in a `tar.zstd`. This is
     # actually set if you use `buildPackage` without passing `cargoArtifacts`.
     installCargoArtifactsMode = "use-zstd";
-  } // extraArgs);
+  } // staticNixStoreArgs // extraArgs);
 
   mkAttic = {
     packages,
@@ -113,7 +151,7 @@ let
     passthru = {
       inherit nix;
     };
-  } // extraArgs);
+  } // staticNixStoreArgs // staticPackageArgs // extraArgs);
 
   attic = mkAttic {
     packages = ["attic-client" "attic-server"];
@@ -151,7 +189,7 @@ let
     meta = {
       mainProgram = "atticusd";
     };
-  } // extraArgs);
+  } // staticPackageArgs // extraArgs);
 
   # Atticus interacts with Nix directly and its tests require trusted-user access
   # to nix-daemon to import NARs, which is not possible in the build sandbox.
