@@ -74,8 +74,8 @@ in
         # but its luajit dependency doesn't support some of them (e.g. riscv64)
         bench = lib.optionals (lib.meta.availableOn pkgs.stdenv.hostPlatform luajit) [
           wrk
-        ] ++ lib.optionals pkgs.stdenv.isLinux [
-          linuxPackages.perf
+        ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          perf
         ];
       };
 
