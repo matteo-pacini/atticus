@@ -5,6 +5,9 @@ use std::mem;
 
 use tokio::task;
 
+#[cfg(test)]
+mod tests;
+
 /// Runs a future when dropped.
 ///
 /// This is used to clean up external resources that are
