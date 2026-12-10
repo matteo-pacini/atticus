@@ -1,5 +1,4 @@
-{ self
-, lib
+{ lib
 , flake-parts-lib
 , inputs
 , config
@@ -100,10 +99,6 @@ in
           attic-static = self'.packages.atticus-static;
           attic-client-static = self'.packages.atticus-client-static;
           attic-server-static = self'.packages.atticus-server-static;
-
-          attic-ci-installer = pkgs.callPackage ../ci-installer.nix {
-            inherit self;
-          };
 
           book = pkgs.callPackage ../book {
             attic = self'.packages.atticus;
