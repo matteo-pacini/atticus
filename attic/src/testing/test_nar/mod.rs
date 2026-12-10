@@ -1,4 +1,8 @@
-//! Utilities for testing the NAR dump functionality.
+//! Test store paths with known NAR dumps and closures.
+//!
+//! The fixtures can be imported into the local Nix Store with
+//! [`TestNar::import`], which requires the current user to be trusted
+//! by the nix-daemon.
 
 use std::collections::HashSet;
 use std::io;
@@ -96,6 +100,7 @@ pub struct NarDump {
     expected: TestNar,
 }
 
+/// A writer into a [`NarDump`], keeping the dump alive while it exists.
 pub struct NarDumpWriter {
     file: File,
     _lifetime: Arc<NarDump>,
