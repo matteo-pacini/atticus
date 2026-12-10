@@ -39,6 +39,12 @@ fn test_error_names() {
             },
             "InvalidCacheName",
         ),
+        (
+            AtticError::InvalidPinName {
+                name: "x".to_string(),
+            },
+            "InvalidPinName",
+        ),
         (signing_error, "SigningError"),
         (hash_error, "HashError"),
         (io_error, "IoError"),

@@ -166,6 +166,54 @@ fn test_base_name_rejects_comma() {
 }
 
 #[test]
+fn test_parse_store_path() {
+    let parse =
+        |store: &str, path: &str| StorePath::parse_store_path(store.as_ref(), path.as_ref());
+    let base = "3iq73s1p4mh4mrflj2k1whkzsimxf0l7-firefox-91.0";
+
+    for path in [
+        format!("/nix/store/{base}"),
+        format!("/nix/store/{base}/"),
+        format!("/nix/store/{base}/bin/firefox"),
+    ] {
+        let parsed = parse("/nix/store", &path).unwrap();
+        assert_eq!(OsStr::new(base), parsed.as_os_str(), "{path}");
+        assert_eq!(
+            "3iq73s1p4mh4mrflj2k1whkzsimxf0l7",
+            parsed.to_hash().as_str()
+        );
+    }
+    assert_eq!(
+        OsStr::new(base),
+        parse("/gnu/store", &format!("/gnu/store/{base}"))
+            .unwrap()
+            .as_os_str()
+    );
+
+    let path_errors = [
+        ("/gnu/store", format!("/nix/store/{base}")),
+        ("/nix/store", "/nix/store".to_string()),
+        ("/nix/store", "/nix/store/tooshort".to_string()),
+        ("/nix/store", "relative/path".to_string()),
+    ];
+    for (store, path) in path_errors {
+        let e = parse(store, &path).unwrap_err();
+        assert!(
+            matches!(e, AtticError::InvalidStorePath { .. }),
+            "{store} {path}: {e}"
+        );
+    }
+
+    // The hash has a banned character ('e').
+    let e = parse(
+        "/nix/store",
+        "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-firefox-91.0",
+    )
+    .unwrap_err();
+    assert!(matches!(e, AtticError::InvalidStorePathName { .. }), "{e}");
+}
+
+#[test]
 fn test_store_path_parts() {
     let bn = PathBuf::from("ia70ss13m22znbl8khrf2hq72qmh5drr-ruby-2.7.5");
     let path = StorePath::from_base_name(bn).unwrap();

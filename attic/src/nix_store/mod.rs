@@ -186,6 +186,15 @@ impl StorePath {
         Self { base_name }
     }
 
+    /// Parses the store path that `path` is in.
+    ///
+    /// `path` must be under `store_dir`. A path inside a store path, such as
+    /// `/nix/store/<hash>-foo/bin/foo`, gives that store path. Symlinks are
+    /// not followed, and the path need not exist.
+    pub fn parse_store_path(store_dir: &Path, path: &Path) -> AtticResult<Self> {
+        Self::from_base_name(to_base_name(store_dir, path)?)
+    }
+
     /// Gets the hash portion of the store path.
     #[cfg(target_family = "unix")]
     pub fn to_hash(&self) -> StorePathHash {
