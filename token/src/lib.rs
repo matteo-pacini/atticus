@@ -93,6 +93,7 @@ use displaydoc::Display;
 use indexmap::IndexMap;
 use jwt_simple::prelude::{Duration, RSAKeyPairLike, RSAPublicKeyLike, VerificationOptions};
 pub use jwt_simple::{
+    JWTError,
     algorithms::{HS256Key, MACLike, RS256KeyPair, RS256PublicKey},
     claims::{Claims, JWTClaims},
     prelude::UnixTimeStamp,

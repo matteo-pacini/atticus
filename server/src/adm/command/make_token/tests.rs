@@ -9,7 +9,7 @@ use tower::ServiceExt;
 use uuid::{Uuid, Version};
 
 use super::{MakeToken, build_token, output};
-use crate::{Command, Opts};
+use crate::Opts;
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic_server::access::Token;
 use attic_server::testing::{TestServer, fake_nar_info};
@@ -19,7 +19,7 @@ const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 /// Parses `atticusadm make-token` with `args`.
 fn parse(args: &[&str]) -> Result<MakeToken, clap::Error> {
     let opts = Opts::try_parse_from(["atticusadm", "make-token"].iter().chain(args))?;
-    let Command::MakeToken(make_token) = opts.command;
+    let make_token = opts.command.into_make_token().unwrap();
     Ok(make_token)
 }
 
