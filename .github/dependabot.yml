@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # "/" covers .github/workflows and a root action.yml only; composite
+    # actions under .github/actions need their own entry.
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: weekly
+    # One PR for all action bumps: each ready PR costs a full CI run.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      # Dependabot appends the colon: ".github: Bump …".
+      prefix: ".github"
