@@ -1,0 +1,37 @@
+name: Set up Nix
+description: Free disk for /nix with nothing-but-nix, then install single-user Nix with nix-quick-install-action.
+
+inputs:
+  nix-version:
+    description: Nix version for nix-quick-install-action (must exist in its release list).
+    required: false
+    default: "2.34.9"
+  hatchet-protocol:
+    description: nothing-but-nix strategy (holster, carve, cleave, rampage).
+    required: false
+    default: cleave
+  witness-carnage:
+    description: Run the nothing-but-nix purge in the foreground.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # Must run before the installer.
+    - uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
+      with:
+        hatchet-protocol: ${{ inputs.hatchet-protocol }}
+        witness-carnage: ${{ inputs.witness-carnage }}
+        # quick-install refuses a root-owned /nix.
+        nix-permission-edict: true
+
+    - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+      with:
+        nix_version: ${{ inputs.nix-version }}
+        enable_kvm: true
+        # nix_conf replaces the action's default, so max-jobs is restated.
+        nix_conf: |
+          max-jobs = auto
+          ${{ runner.os == 'Linux' && 'build-dir = /nix/build' || '' }}
+          system-features = nixos-test benchmark big-parallel ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'kvm' || '' }}
