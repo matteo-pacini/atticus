@@ -21,6 +21,9 @@ use crate::error::{ErrorKind, ServerError, ServerResult};
 use attic::io::read_chunk_async;
 use attic::util::Finally;
 
+#[cfg(test)]
+mod tests;
+
 /// The chunk size for each part in a multipart upload.
 const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -81,7 +84,6 @@ impl S3Backend {
     pub async fn new(config: S3StorageConfig) -> ServerResult<Self> {
         let s3_config = Self::config_builder(&config)
             .await?
-            .region(Region::new(config.region.to_owned()))
             .retry_config(RetryConfig::adaptive())
             .build();
 
@@ -92,7 +94,11 @@ impl S3Backend {
     }
 
     async fn config_builder(config: &S3StorageConfig) -> ServerResult<S3ConfigBuilder> {
-        let shared_config = aws_config::load_defaults(BehaviorVersion::v2026_01_12()).await;
+        // An explicit region keeps the default chain from probing EC2 instance metadata.
+        let shared_config = aws_config::defaults(BehaviorVersion::v2026_01_12())
+            .region(Region::new(config.region.to_owned()))
+            .load()
+            .await;
         let mut builder = S3ConfigBuilder::from(&shared_config);
 
         if let Some(credentials) = &config.credentials {
@@ -130,8 +136,12 @@ impl S3Backend {
             self.client.clone()
         } else {
             // FIXME: Cache the client instance
-            let s3_conf = Self::config_builder(&self.config)
-                .await?
+            // Derived from the existing config so the credentials provider and its
+            // cache are shared rather than resolved again for every request.
+            let s3_conf = self
+                .client
+                .config()
+                .to_builder()
                 .region(Region::new(file.region.to_owned()))
                 .build();
             Client::from_conf(s3_conf)
