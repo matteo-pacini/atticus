@@ -26,6 +26,8 @@ mod narinfo;
 pub mod nix_manifest;
 pub mod oobe;
 mod storage;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 
