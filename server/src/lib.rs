@@ -15,6 +15,7 @@
 
 pub mod access;
 mod api;
+pub mod cache_keyring;
 mod compression;
 pub mod config;
 pub mod database;
