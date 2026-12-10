@@ -948,6 +948,18 @@ fn is_sqlite_url(url: &str) -> bool {
 }
 
 impl CompressionConfig {
+    /// Returns the warning to print at startup if the compression type is
+    /// deprecated.
+    pub fn deprecation_warning(&self) -> Option<&'static str> {
+        match self.r#type {
+            CompressionType::Brotli => Some(
+                "warning: compression type \"brotli\" is deprecated and will be refused in a \
+                future version; it disables chunking. Use \"zstd\" instead",
+            ),
+            _ => None,
+        }
+    }
+
     pub fn level(&self) -> CompressionLevel {
         if let Some(level) = self.level {
             return CompressionLevel::Precise(level);
@@ -1235,9 +1247,9 @@ fn unknown_key_warning(key: &str, source: &str) -> String {
 /// Loads the configuration in the standard order.
 ///
 /// Refuses to load a configuration whose JWT key is too weak to use, and
-/// prints a warning to stderr if the key is below the recommended size, or
-/// if a PostgreSQL connection over TCP would not verify the server's
-/// certificate.
+/// prints a warning to stderr if the key is below the recommended size, if
+/// a PostgreSQL connection over TCP would not verify the server's
+/// certificate, or if the compression type is deprecated.
 pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result<Config> {
     let config = if let Some(config_path) = config_path {
         load_config_from_path(config_path)
@@ -1266,6 +1278,9 @@ pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result
     }
     if let Some(warning) = postgres_tls_warning(&config.database.url) {
         eprintln!("warning: {warning}");
+    }
+    if let Some(warning) = config.compression.deprecation_warning() {
+        eprintln!("{warning}");
     }
     Ok(config)
 }

@@ -312,7 +312,12 @@ async fn upload_path_new(
 ) -> ServerResult<Json<UploadPathResult>> {
     let nar_size_threshold = state.config.chunking.nar_size_threshold;
 
-    if nar_size_threshold == 0 || upload_info.nar_size < nar_size_threshold {
+    // Chunks are compressed independently and served concatenated, which is
+    // not a valid stream for brotli, so brotli NARs are never chunked.
+    if nar_size_threshold == 0
+        || upload_info.nar_size < nar_size_threshold
+        || state.config.compression.r#type == CompressionType::Brotli
+    {
         upload_path_new_unchunked(username, cache, upload_info, stream, database, state).await
     } else {
         upload_path_new_chunked(username, cache, upload_info, stream, database, state).await
