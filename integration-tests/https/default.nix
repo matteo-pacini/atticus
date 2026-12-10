@@ -39,7 +39,7 @@ in {
   name = "https";
 
   nodes.machine = {
-    environment.systemPackages = [ pkgs.attic-client ];
+    environment.systemPackages = [ pkgs.atticus-client ];
     security.pki.certificateFiles = [ "${certificates}/system-ca.pem" ];
 
     services.nginx = {
@@ -77,7 +77,7 @@ in {
         # Clear inherited overrides so each case controls its trust settings.
         command = ["env", "-u", "NIX_SSL_CERT_FILE", "-u", "SSL_CERT_FILE", "-u", "SSL_CERT_DIR"]
         command += [f"{name}={value}" for name, value in environment.items()]
-        command += ["attic", "cache", "info", f"{server}:test"]
+        command += ["atticus", "cache", "info", f"{server}:test"]
         status, output = machine.execute(shlex.join(command) + " 2>&1")
 
         if error is None:
@@ -89,8 +89,8 @@ in {
 
     machine.start()
     machine.wait_for_unit("nginx.service")
-    machine.succeed("attic login system https://localhost:8443/")
-    machine.succeed("attic login custom https://localhost:9443/")
+    machine.succeed("atticus login system https://localhost:8443/")
+    machine.succeed("atticus login custom https://localhost:9443/")
 
     with subtest("Default trust is preserved when NIX_SSL_CERT_FILE is unset"):
         check_cache("system")
