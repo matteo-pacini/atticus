@@ -2,12 +2,21 @@ use super::*;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::process::Command;
+use std::time::Duration;
 
+use futures::StreamExt;
 use serde::de::DeserializeOwned;
+use tokio::time::timeout;
 
+use super::bindings::AsyncWriteAdapter;
 pub use crate::testing::test_nar;
+
+/// A store path of valid format that is never present in the store.
+const ABSENT_PATH: &str = "/nix/store/00000000000000000000000000000000-attic-test-absent";
 
 fn connect() -> NixStore {
     NixStore::connect().expect("Failed to connect to the Nix store")
@@ -92,6 +101,18 @@ fn test_to_base_name() {
         "Path is store directory itself",
     );
     assert_base_name_err("/nix/store", "/nix/store/tooshort", "Path is too short");
+    assert_base_name_err(
+        "/nix/store",
+        "/nix/store/../etc/passwd",
+        "Path is too short",
+    );
+
+    // Only the length is checked here; StorePath::from_base_name checks the format.
+    assert_base_name(
+        "/nix/store",
+        "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-x",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-x",
+    );
 }
 
 #[test]
@@ -126,6 +147,22 @@ fn test_base_name() {
 }
 
 #[test]
+#[ignore = "the name character class treats `+-.` as a range, so ',' is accepted although Nix rejects it"]
+fn test_base_name_rejects_comma() {
+    let bn = PathBuf::from("ia70ss13m22znbl8khrf2hq72qmh5drr-a,b");
+    StorePath::from_base_name(bn).unwrap_err();
+}
+
+#[test]
+fn test_store_path_parts() {
+    let bn = PathBuf::from("ia70ss13m22znbl8khrf2hq72qmh5drr-ruby-2.7.5");
+    let path = StorePath::from_base_name(bn).unwrap();
+
+    assert_eq!("ia70ss13m22znbl8khrf2hq72qmh5drr", path.to_hash().as_str());
+    assert_eq!("ruby-2.7.5", path.name());
+}
+
+#[test]
 fn test_store_path_hash() {
     // valid base-32 hash
     let h = "ia70ss13m22znbl8khrf2hq72qmh5drr".to_string();
@@ -140,6 +177,29 @@ fn test_store_path_hash() {
     // too short
     let h = "ia70ss13m22znbl8khrf2hq".to_string();
     StorePathHash::new(h).unwrap_err();
+}
+
+#[test]
+fn test_store_path_hash_deserialize() {
+    let h: StorePathHash = serde_json::from_str("\"ia70ss13m22znbl8khrf2hq72qmh5drr\"").unwrap();
+    assert_eq!("ia70ss13m22znbl8khrf2hq72qmh5drr", h.as_str());
+
+    let cases = [
+        ("\"ia70ss13m22znbl8khrf2hq\"", "Hash is of invalid length"),
+        (
+            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
+            "Hash is of invalid format",
+        ),
+        (
+            "\"IA70SS13M22ZNBL8KHRF2HQ72QMH5DRR\"",
+            "Hash is of invalid format",
+        ),
+    ];
+
+    for (json, reason) in cases {
+        let e = serde_json::from_str::<StorePathHash>(json).unwrap_err();
+        assert!(e.to_string().contains(reason), "{json}: {e}");
+    }
 }
 
 #[tokio::test]
@@ -243,4 +303,107 @@ async fn test_query_path_info() {
         ),],
         path_info.references
     );
+}
+
+#[tokio::test]
+async fn test_follow_store_path() {
+    let store = connect();
+
+    let nar = test_nar::NO_DEPS;
+    nar.import().await.expect("Could not import test NAR");
+    let expected = store.parse_store_path(nar.path()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let link = dir.path().join("result");
+    symlink(nar.path(), &link).unwrap();
+    assert_eq!(expected, store.follow_store_path(&link).unwrap());
+
+    let dangling = dir.path().join("dangling");
+    symlink(dir.path().join("missing"), &dangling).unwrap();
+    assert!(matches!(
+        store.follow_store_path(&dangling),
+        Err(AtticError::IoError { .. })
+    ));
+
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert!(matches!(
+        store.follow_store_path(&file),
+        Err(AtticError::InvalidStorePath {
+            reason: "Path is not in store directory",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn test_absent_path() {
+    let store = connect();
+    let absent = store.parse_store_path(ABSENT_PATH).unwrap();
+
+    assert!(matches!(
+        store.query_path_info(absent.clone()).await,
+        Err(AtticError::CxxError { .. })
+    ));
+    assert!(matches!(
+        store
+            .compute_fs_closure(absent.clone(), false, false, false)
+            .await,
+        Err(AtticError::CxxError { .. })
+    ));
+    assert!(matches!(
+        store
+            .compute_fs_closure_multi(vec![absent.clone()], false, false, false)
+            .await,
+        Err(AtticError::CxxError { .. })
+    ));
+
+    let mut stream = store.nar_from_path(absent);
+    let first = timeout(Duration::from_secs(30), stream.next())
+        .await
+        .expect("NAR stream did not report the error");
+    assert!(matches!(first, Some(Err(AtticError::CxxError { .. }))));
+}
+
+#[tokio::test]
+async fn test_compute_fs_closure_multi_empty() {
+    let store = connect();
+
+    let closure = store
+        .compute_fs_closure_multi(Vec::new(), false, false, false)
+        .await
+        .expect("Could not compute closure");
+
+    assert!(closure.is_empty());
+}
+
+#[tokio::test]
+async fn test_nar_stream_errors() {
+    let (adapter, mut sender) = AsyncWriteAdapter::new();
+    sender.rust_error(io::Error::other("boom")).unwrap();
+    drop(sender);
+
+    let items: Vec<_> = adapter.take(2).collect().await;
+    assert!(matches!(
+        &items[0],
+        Err(AtticError::CxxError { exception }) if exception == "boom"
+    ));
+    assert!(matches!(
+        &items[1],
+        Err(AtticError::IoError { error }) if error.kind() == io::ErrorKind::BrokenPipe
+    ));
+}
+
+/// A NAR whose producer stops without signalling the end is truncated, not complete.
+#[tokio::test]
+async fn test_nar_stream_without_eof() {
+    let (adapter, sender) = AsyncWriteAdapter::new();
+    drop(sender);
+
+    let result = adapter.write_all(Box::new(tokio::io::sink())).await;
+    assert!(matches!(
+        result,
+        Err(AtticError::IoError { error }) if error.kind() == io::ErrorKind::BrokenPipe
+    ));
 }
