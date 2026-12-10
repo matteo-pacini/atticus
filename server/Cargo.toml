@@ -9,12 +9,12 @@ name = "attic_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "atticd"
+name = "atticusd"
 path = "src/main.rs"
 doc = false
 
 [[bin]]
-name = "atticadm"
+name = "atticusadm"
 path = "src/adm/main.rs"
 doc = false
 
