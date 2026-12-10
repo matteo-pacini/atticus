@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde::de::DeserializeOwned;
 
-pub mod test_nar;
+pub use crate::testing::test_nar;
 
 fn connect() -> NixStore {
     NixStore::connect().expect("Failed to connect to the Nix store")
