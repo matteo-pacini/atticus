@@ -20,6 +20,7 @@ mod m20260624_000001_remove_chunk_recovery;
 mod m20261025_000001_add_object_nar_id_index;
 mod m20261206_000001_restore_nar_nar_hash_index;
 mod m20261210_000001_add_hash_state_indexes;
+mod m20261210_000002_add_token_revocation_tables;
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261025_000001_add_object_nar_id_index::Migration),
             Box::new(m20261206_000001_restore_nar_nar_hash_index::Migration),
             Box::new(m20261210_000001_add_hash_state_indexes::Migration),
+            Box::new(m20261210_000002_add_token_revocation_tables::Migration),
         ]
     }
 }

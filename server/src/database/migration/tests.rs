@@ -21,6 +21,8 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
+use crate::database::entity::token_revocation::{self, Entity as TokenRevocation, RevocationScope};
+use crate::database::entity::token_revocation_state::{self, Entity as TokenRevocationState};
 use crate::narinfo::Compression;
 use crate::storage::{LocalRemoteFile, RemoteFile};
 use attic::cache::CacheName;
@@ -194,6 +196,8 @@ async fn lookup_indexes_exist() {
         ("nar", "idx-nar-nar-hash"),
         ("nar", "idx-nar-nar-hash-state"),
         ("object", "idx-object-nar-id"),
+        ("token_revocation", "idx-token-revocation-scope-target"),
+        ("token_revocation", "idx-token-revocation-expires-at"),
     ];
     let mut missing = Vec::new();
     for (table, name) in expected {
@@ -462,12 +466,80 @@ async fn migrations_on_empty_database_match_the_entities() {
     .insert(&db)
     .await
     .unwrap();
+    let revocation = token_revocation::ActiveModel {
+        scope: Set(RevocationScope::Subject),
+        target: Set("tester".to_string()),
+        revoked_before: Set(Some(1_796_904_000)),
+        expires_at: Set(Some(1_796_990_400)),
+        revoked_at: Set(Utc::now()),
+        reason: Set(Some("reason".to_string())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
 
     assert_eq!(Cache::find().all(&db).await.unwrap(), vec![cache]);
     assert_eq!(Nar::find().all(&db).await.unwrap(), vec![nar]);
     assert_eq!(Chunk::find().all(&db).await.unwrap(), vec![chunk]);
     assert_eq!(ChunkRef::find().all(&db).await.unwrap(), vec![chunkref]);
     assert_eq!(Object::find().all(&db).await.unwrap(), vec![object]);
+    assert_eq!(
+        TokenRevocation::find().all(&db).await.unwrap(),
+        vec![revocation]
+    );
+}
+
+#[tokio::test]
+async fn token_revocation_state_has_exactly_one_row() {
+    let db = migrated_db().await;
+    assert_eq!(
+        TokenRevocationState::find().all(&db).await.unwrap(),
+        vec![token_revocation_state::Model { id: 1, version: 0 }]
+    );
+
+    for id in [1, 2] {
+        let insert = token_revocation_state::ActiveModel {
+            id: Set(id),
+            version: Set(0),
+        }
+        .insert(&db)
+        .await;
+        assert!(insert.is_err(), "inserted a state row with ID {id}");
+    }
+    assert_eq!(TokenRevocationState::find().count(&db).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn token_revocation_scope_and_target_are_unique() {
+    let db = migrated_db().await;
+    let row = |scope, target: &str| token_revocation::ActiveModel {
+        scope: Set(scope),
+        target: Set(target.to_string()),
+        revoked_before: Set(Some(1_796_904_000)),
+        expires_at: Set(None),
+        revoked_at: Set(Utc::now()),
+        reason: Set(None),
+        ..Default::default()
+    };
+
+    row(RevocationScope::All, "").insert(&db).await.unwrap();
+    row(RevocationScope::Subject, "alice")
+        .insert(&db)
+        .await
+        .unwrap();
+    row(RevocationScope::JwtId, "alice")
+        .insert(&db)
+        .await
+        .unwrap();
+    assert!(row(RevocationScope::All, "").insert(&db).await.is_err());
+    assert!(
+        row(RevocationScope::Subject, "alice")
+            .insert(&db)
+            .await
+            .is_err()
+    );
+    assert_eq!(TokenRevocation::find().count(&db).await.unwrap(), 3);
 }
 
 #[tokio::test]
@@ -634,11 +706,17 @@ async fn down_rolls_back_until_the_first_irreversible_migration() {
     )
     .await;
 
-    // The index migrations since the last schema change are reversible.
-    <Migrator as MigratorTrait>::down(&db, Some(3))
+    // The migrations after the last irreversible one are reversible.
+    <Migrator as MigratorTrait>::down(&db, Some(4))
         .await
         .unwrap();
-    assert_eq!(applied_names(&db).await, all[..all.len() - 3]);
+    assert_eq!(applied_names(&db).await, all[..all.len() - 4]);
+    assert!(
+        !index_names(&db, "token_revocation")
+            .await
+            .iter()
+            .any(|n| n == "idx-token-revocation-scope-target")
+    );
     assert!(
         !index_names(&db, "object")
             .await

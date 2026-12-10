@@ -1,5 +1,6 @@
 pub mod entity;
 pub mod migration;
+pub mod revocation;
 
 #[cfg(test)]
 mod tests;
