@@ -196,6 +196,21 @@ async fn fallback(_: Uri) -> ServerResult<()> {
     Err(ErrorKind::NotFound.into())
 }
 
+/// Builds the HTTP router, with all middlewares, for `state`.
+fn build_router(state: State) -> Router {
+    Router::new()
+        .merge(api::get_router())
+        .fallback(fallback)
+        // middlewares
+        .layer(axum::middleware::from_fn(apply_auth))
+        .layer(axum::middleware::from_fn(set_visibility_header))
+        .layer(axum::middleware::from_fn(init_request_state))
+        .layer(axum::middleware::from_fn(restrict_host))
+        .layer(Extension(state))
+        .layer(TraceLayer::new_for_http())
+        .layer(CatchPanicLayer::new())
+}
+
 /// Runs the API server until shutdown is requested.
 pub async fn run_api_server(
     cli_listen: Option<SocketAddr>,
@@ -212,17 +227,7 @@ pub async fn run_api_server(
         state.config.listen.to_owned()
     };
 
-    let rest = Router::new()
-        .merge(api::get_router())
-        .fallback(fallback)
-        // middlewares
-        .layer(axum::middleware::from_fn(apply_auth))
-        .layer(axum::middleware::from_fn(set_visibility_header))
-        .layer(axum::middleware::from_fn(init_request_state))
-        .layer(axum::middleware::from_fn(restrict_host))
-        .layer(Extension(state.clone()))
-        .layer(TraceLayer::new_for_http())
-        .layer(CatchPanicLayer::new());
+    let rest = build_router(state.clone());
 
     eprintln!("Listening on {:?}...", listen);
 
