@@ -89,6 +89,70 @@ pub enum CutoffError {
 
 impl std::error::Error for CutoffError {}
 
+impl Snapshot {
+    /// Returns whether this list revokes a token with these claims.
+    ///
+    /// `iat` and `nbf` are the token's issue and start times in unix seconds.
+    /// See [`Snapshot::revoked_by`] for the rule.
+    pub fn is_revoked(
+        &self,
+        sub: Option<&str>,
+        jti: Option<&str>,
+        iat: Option<i64>,
+        nbf: Option<i64>,
+    ) -> bool {
+        self.revoked_by(sub, jti, iat, nbf).is_some()
+    }
+
+    /// Returns a revocation in this list that revokes a token with these
+    /// claims, if any.
+    ///
+    /// A token is revoked by:
+    ///
+    /// - a revocation of its `jti`, whenever it was issued;
+    /// - a revocation of its `sub`, or of every token, if its issue time is
+    ///   before the cutoff, or if it has neither `iat` nor `nbf`.
+    ///
+    /// The issue time is the earlier of `iat` and `nbf`, so that a token whose
+    /// issuer set `nbf` after issuing it is still revoked. A NULL cutoff, which
+    /// only a hand edit can produce, revokes every token in its scope.
+    ///
+    /// If several revocations apply, a `jti` revocation is returned first,
+    /// then a `sub` revocation.
+    pub fn revoked_by(
+        &self,
+        sub: Option<&str>,
+        jti: Option<&str>,
+        iat: Option<i64>,
+        nbf: Option<i64>,
+    ) -> Option<&token_revocation::Model> {
+        let issue_time = match (iat, nbf) {
+            (Some(iat), Some(nbf)) => Some(Ord::min(iat, nbf)),
+            (time, None) | (None, time) => time,
+        };
+        let applies = |row: &token_revocation::Model| match row.scope {
+            RevocationScope::JwtId => jti == Some(row.target.as_str()),
+            RevocationScope::Subject if sub != Some(row.target.as_str()) => false,
+            RevocationScope::Subject | RevocationScope::All => {
+                let cutoff = row.revoked_before.unwrap_or(i64::MAX);
+                issue_time.is_none_or(|time| time < cutoff)
+            }
+        };
+
+        [
+            RevocationScope::JwtId,
+            RevocationScope::Subject,
+            RevocationScope::All,
+        ]
+        .into_iter()
+        .find_map(|scope| {
+            self.revocations
+                .iter()
+                .find(|row| row.scope == scope && applies(row))
+        })
+    }
+}
+
 impl RevocationTarget {
     fn scope_and_target(&self) -> (RevocationScope, &str) {
         match self {

@@ -349,3 +349,144 @@ async fn writes_fail_without_the_version_row() {
     );
     assert_eq!(TokenRevocation::find().count(&db).await.unwrap(), 1);
 }
+
+/// A snapshot holding `rows`, as (scope, target, cutoff).
+fn snapshot(rows: &[(RevocationScope, &str, Option<i64>)]) -> Snapshot {
+    Snapshot {
+        version: 1,
+        revocations: rows
+            .iter()
+            .zip(1..)
+            .map(
+                |(&(scope, target, revoked_before), id)| token_revocation::Model {
+                    id,
+                    scope,
+                    target: target.to_string(),
+                    revoked_before,
+                    expires_at: None,
+                    revoked_at: at(T0, 0),
+                    reason: None,
+                },
+            )
+            .collect(),
+    }
+}
+
+/// Whether `snapshot` revokes a token of `sub` with `iat = nbf = issued`.
+fn revokes(snapshot: &Snapshot, sub: &str, issued: i64) -> bool {
+    snapshot.is_revoked(Some(sub), Some("jti-1"), Some(issued), Some(issued))
+}
+
+#[test]
+fn subject_cutoff_revokes_tokens_issued_before_it() {
+    let snapshot = snapshot(&[(RevocationScope::Subject, "alice", Some(T0))]);
+
+    assert!(revokes(&snapshot, "alice", T0 - 1));
+    assert!(!revokes(&snapshot, "alice", T0));
+    assert!(!revokes(&snapshot, "alice", T0 + 1));
+    assert!(!revokes(&snapshot, "bob", T0 - 1));
+    assert!(!snapshot.is_revoked(None, None, Some(T0 - 1), Some(T0 - 1)));
+}
+
+#[test]
+fn all_cutoff_revokes_every_subject() {
+    let snapshot = snapshot(&[(RevocationScope::All, "", Some(T0))]);
+
+    assert!(revokes(&snapshot, "alice", T0 - 1));
+    assert!(revokes(&snapshot, "bob", T0 - 1));
+    assert!(snapshot.is_revoked(None, None, Some(T0 - 1), Some(T0 - 1)));
+    assert!(!revokes(&snapshot, "alice", T0));
+    assert!(!snapshot.is_revoked(None, None, Some(T0), Some(T0)));
+}
+
+#[test]
+fn jwt_id_revokes_its_token_whenever_issued() {
+    let snapshot = snapshot(&[(RevocationScope::JwtId, "jti-1", None)]);
+
+    for issued in [None, Some(0), Some(T0), Some(i64::MAX)] {
+        assert!(snapshot.is_revoked(Some("alice"), Some("jti-1"), issued, issued));
+        assert!(snapshot.is_revoked(None, Some("jti-1"), issued, issued));
+        assert!(!snapshot.is_revoked(Some("alice"), Some("jti-2"), issued, issued));
+        assert!(!snapshot.is_revoked(Some("alice"), None, issued, issued));
+    }
+}
+
+#[test]
+fn tokens_without_time_claims_are_revoked_by_any_applicable_cutoff() {
+    let by_sub = snapshot(&[(RevocationScope::Subject, "alice", Some(T0))]);
+    assert!(by_sub.is_revoked(Some("alice"), None, None, None));
+    assert!(!by_sub.is_revoked(Some("bob"), None, None, None));
+
+    let by_all = snapshot(&[(RevocationScope::All, "", Some(T0))]);
+    assert!(by_all.is_revoked(Some("bob"), None, None, None));
+    assert!(by_all.is_revoked(None, None, None, None));
+
+    let empty = snapshot(&[]);
+    assert!(!empty.is_revoked(Some("alice"), None, None, None));
+    assert!(!empty.is_revoked(None, None, None, None));
+}
+
+#[test]
+fn the_earlier_of_iat_and_nbf_is_the_issue_time() {
+    let snapshot = snapshot(&[(RevocationScope::Subject, "alice", Some(T0))]);
+
+    assert!(snapshot.is_revoked(Some("alice"), None, Some(T0 - 1), Some(T0)));
+    assert!(snapshot.is_revoked(Some("alice"), None, Some(T0), Some(T0 - 1)));
+    assert!(snapshot.is_revoked(Some("alice"), None, Some(T0 - 1), None));
+    assert!(snapshot.is_revoked(Some("alice"), None, None, Some(T0 - 1)));
+    assert!(!snapshot.is_revoked(Some("alice"), None, Some(T0), None));
+    assert!(!snapshot.is_revoked(Some("alice"), None, None, Some(T0)));
+}
+
+#[test]
+fn each_subject_has_its_own_cutoff() {
+    let snapshot = snapshot(&[
+        (RevocationScope::Subject, "alice", Some(T0)),
+        (RevocationScope::Subject, "bob", Some(T0 + 60)),
+        (RevocationScope::All, "", Some(T0 - 60)),
+    ]);
+
+    assert!(revokes(&snapshot, "alice", T0 - 1));
+    assert!(!revokes(&snapshot, "alice", T0));
+    assert!(revokes(&snapshot, "bob", T0 + 59));
+    assert!(!revokes(&snapshot, "bob", T0 + 60));
+    assert!(revokes(&snapshot, "carol", T0 - 61));
+    assert!(!revokes(&snapshot, "carol", T0 - 60));
+}
+
+#[test]
+fn null_cutoffs_revoke_their_whole_scope() {
+    let by_sub = snapshot(&[(RevocationScope::Subject, "alice", None)]);
+    assert!(revokes(&by_sub, "alice", T0 + 1_000_000));
+    assert!(!revokes(&by_sub, "bob", T0));
+
+    let by_all = snapshot(&[(RevocationScope::All, "", None)]);
+    assert!(revokes(&by_all, "bob", T0 + 1_000_000));
+}
+
+#[test]
+fn revoked_by_prefers_jwt_id_then_subject() {
+    let snapshot = snapshot(&[
+        (RevocationScope::All, "", Some(T0)),
+        (RevocationScope::Subject, "alice", Some(T0)),
+        (RevocationScope::JwtId, "jti-1", None),
+    ]);
+    let scope = |jti| {
+        snapshot
+            .revoked_by(Some("alice"), jti, Some(T0 - 1), Some(T0 - 1))
+            .map(|row| row.scope)
+    };
+
+    assert_eq!(scope(Some("jti-1")), Some(RevocationScope::JwtId));
+    assert_eq!(scope(Some("jti-2")), Some(RevocationScope::Subject));
+    assert_eq!(
+        snapshot
+            .revoked_by(Some("bob"), None, Some(T0 - 1), Some(T0 - 1))
+            .map(|row| row.scope),
+        Some(RevocationScope::All)
+    );
+    assert_eq!(
+        snapshot.revoked_by(Some("alice"), Some("jti-2"), Some(T0), Some(T0)),
+        None
+    );
+}

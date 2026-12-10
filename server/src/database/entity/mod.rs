@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod chunk;
 pub mod chunkref;
+pub mod issued_token;
 pub mod nar;
 pub mod object;
 pub mod token_revocation;
