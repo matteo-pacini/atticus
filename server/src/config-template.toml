@@ -15,8 +15,8 @@ allowed-hosts = []
 # API endpoint is synthesized from the client's `Host` header which may
 # be insecure.
 #
-# The API endpoint _must_ end with a slash (e.g., `https://domain.tld/atticus/`
-# not `https://domain.tld/atticus`).
+# A trailing slash is appended if missing, so `https://domain.tld/atticus`
+# becomes `https://domain.tld/atticus/`.
 #api-endpoint = "https://your.domain.tld/"
 
 # The maximum size of the upload info JSON, in bytes.
