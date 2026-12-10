@@ -209,10 +209,20 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           nix-version: ${{ matrix.quick-install }}
-      - name: just ci-unit-tests
+      # Runs every test binary even after one fails, then fails if any did.
+      - name: Run unit tests
+        shell: bash
         env:
           NIX_KEY: ${{ matrix.nix }}
-        run: nix shell --inputs-from . nixpkgs#just -c just ci-unit-tests "$NIX_KEY"
+        run: |
+          set -euxo pipefail
+          system=$(nix-instantiate --eval -E 'builtins.currentSystem')
+          tests=$(nix build .#internalMatrix."$system".\""$NIX_KEY"\".attic-tests --no-link --print-out-paths -L)
+          status=0
+          for test in "$tests"/bin/*; do
+            "$test" || status=1
+          done
+          exit "$status"
 
   vm-tests:
     name: vm-tests (${{ matrix.set }})

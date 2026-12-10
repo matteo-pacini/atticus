@@ -60,7 +60,6 @@ in
 
         utils = [
           jq
-          just
         ];
 
         ops = [
@@ -97,7 +96,7 @@ in
 
           NIX_PATH = "nixpkgs=${pkgs.path}";
 
-          # Used by `just with-nix` to build/test with alternative Nix versions.
+          # Used to build/test with alternative Nix versions (see AGENTS.md).
           NIX_VERSIONS = config.attic.nix-versions.manifestFile;
         };
       } cfg.extraArgs);
