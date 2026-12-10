@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use enum_as_inner::EnumAsInner;
 
 use attic_server::config;
+use command::cache_keys::{self, CacheKeys};
 use command::make_token::{self, MakeToken};
 
 /// Atticus server administration utilities.
@@ -25,8 +26,11 @@ pub struct Opts {
 }
 
 #[derive(Debug, Subcommand, EnumAsInner)]
+// Parsed once per process, so the size of the largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     MakeToken(MakeToken),
+    CacheKeys(CacheKeys),
 }
 
 #[tokio::main]
@@ -36,6 +40,7 @@ async fn main() -> Result<()> {
 
     match opts.command {
         Command::MakeToken(_) => make_token::run(config, opts).await?,
+        Command::CacheKeys(_) => cache_keys::run(config, opts).await?,
     }
 
     Ok(())
