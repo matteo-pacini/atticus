@@ -20,11 +20,13 @@ use axum::{
 };
 use futures::TryStreamExt as _;
 use futures::stream::BoxStream;
+use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use tokio_util::io::ReaderStream;
 use tracing::instrument;
 
 use crate::database::AtticDatabase;
+use crate::database::entity::cache::CacheModel;
 use crate::database::entity::chunk::ChunkModel;
 use crate::error::{ErrorKind, ServerResult};
 use crate::narinfo::NarInfo;
@@ -35,6 +37,9 @@ use attic::cache::CacheName;
 use attic::io::merge_chunks;
 use attic::mime;
 use attic::nix_store::StorePathHash;
+
+#[cfg(test)]
+mod tests;
 
 /// Nix cache information.
 ///
@@ -104,6 +109,26 @@ async fn get_nix_cache_info(
     Ok(info)
 }
 
+/// Requires pull permission on a cache.
+///
+/// This runs before any object lookup, so that a client that may not pull
+/// gets the same error whether or not the cache or the object exists.
+async fn authorize_pull(
+    req_state: &RequestState,
+    database: &DatabaseConnection,
+    cache_name: &CacheName,
+) -> ServerResult<CacheModel> {
+    let cache = req_state
+        .auth
+        .auth_cache(database, cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
+        .await?;
+
+    Ok(cache)
+}
+
 /// Gets various information on a store path hash.
 ///
 /// `/:cache/:path`, which may be one of
@@ -136,16 +161,12 @@ async fn get_store_path_info(
         cache_name
     );
 
-    let (object, cache, nar, _) = state
-        .database()
-        .await?
+    let database = state.database().await?;
+    let cache = authorize_pull(&req_state, database, &cache_name).await?;
+
+    let (object, _, nar, _) = database
         .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, false)
         .await?;
-
-    let permission = req_state
-        .auth
-        .get_permission_for_cache(&cache_name, cache.is_public);
-    permission.require_pull()?;
 
     req_state.set_public_cache(cache.is_public);
 
@@ -191,15 +212,11 @@ async fn get_nar(
     );
 
     let database = state.database().await?;
+    let cache = authorize_pull(&req_state, database, &cache_name).await?;
 
-    let (object, cache, _nar, chunks) = database
+    let (object, _, _nar, chunks) = database
         .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, true)
         .await?;
-
-    let permission = req_state
-        .auth
-        .get_permission_for_cache(&cache_name, cache.is_public);
-    permission.require_pull()?;
 
     req_state.set_public_cache(cache.is_public);
 
