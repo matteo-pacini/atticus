@@ -50,7 +50,7 @@ Run these from the repo root, in order. Warm times on a 72-core machine; a first
 |---|---|---|---|---|
 | 1 | `cargo fmt --check` | always | <1s | yes (`lint`) |
 | 2 | `cargo clippy --workspace --all-targets -- -D warnings` | always | ~1s | yes (`rust`) |
-| 3 | `cargo test --workspace` | always | ~35s | yes (`rust`, and release builds per Nix version in `unit-tests`) |
+| 3 | `cargo test --workspace` | always | ~42s | yes (`rust`, and release builds per Nix version in `unit-tests`) |
 | 4 | `cargo check --workspace --tests --release` | always | ~1s | yes (`rust`) |
 | 5 | `cargo doc --workspace --no-deps` | when touching doc comments; no warnings | ~1s | yes, with `-D warnings` (`rust`) |
 
@@ -78,8 +78,9 @@ Slower checks, for changes that warrant them:
     and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
-    `client` push/pull, or `nixos/atticusd.nix`. These areas have no unit tests
-    (see Coverage).
+    `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
+    in-process, but only the VM tests exercise PostgreSQL, S3 (garage), real
+    Nix substitution and multi-process deployments.
 
 ## CI
 
@@ -208,40 +209,73 @@ Stacked PRs use GitHub's native stacks (`gh stack`). With squash merges:
 ## Tests
 
 - Tests live inline: `#[cfg(test)] mod tests;` with a sibling `tests.rs` or
-  `tests/mod.rs`. No crate has a top-level `tests/` dir. Async tests use
-  `#[tokio::test]`.
+  `tests/mod.rs`. Async tests use `#[tokio::test]`.
 - Shared helpers are in `attic::testing` (`get_runtime`, `get_fake_data`).
-- Test NAR fixtures in `attic/src/nix_store/tests/nar/` and
-  `attic/src/hash/tests/blob` are binary and embedded with `include_bytes!`.
-  Never reformat or regenerate them: their hashes are hard-coded in
-  `test_nar.rs`, `hash/tests/mod.rs` and `nix_store/tests/mod.rs`.
-- `server/src/access/tests.rs` is dead code: it is not declared as a module and
-  does not compile. Don't model new tests on it.
+- Test NAR fixtures are in `attic/src/testing/test_nar/nar/`, described in
+  `attic/src/testing/test_nar/mod.rs` and exported as `attic::testing::test_nar`
+  (the client's push tests use them too). They and `attic/src/hash/tests/blob`
+  are binary and embedded with `include_bytes!`. Never reformat or regenerate
+  them: their hashes are hard-coded in `test_nar/mod.rs`, `hash/tests/mod.rs`
+  and `nix_store/tests/mod.rs`.
+- Server tests use the in-process harness in `server/src/testing/`. `TestServer`
+  builds the real router on an in-memory SQLite database, local storage in a
+  temporary directory and HS256 tokens; a TOML overlay changes the config. It
+  has token helpers, seed builders for cache, NAR, chunk and object rows,
+  `spawn_tcp` for HTTP clients, and `eventually` for state settled by background
+  tasks. Use `file_db()` for code that opens its own connection from the config
+  (the `run_*_once(config)` entry points). Every request needs a `Host` header.
+  Other crates' tests use it through the `testing` feature.
+- Client tests use `FakeServer` in `client/src/testing.rs`: canned responses
+  per route, recorded requests and an in-flight count. The client is a bin
+  crate, so a test helper that no test uses fails clippy as dead code.
+
+Rules:
+
+- Tests are inline, in-process `#[cfg(test)]` modules. No top-level `tests/`
+  dirs and no subprocess tests: crane would install plain binaries into the
+  `attic-tests` output, and `CARGO_BIN_EXE_*` paths don't exist where CI runs
+  the test binaries, outside the sandbox.
+- Embed fixtures with `include_bytes!`/`include_str!`: the source tree isn't
+  there at runtime either.
+- Never call `std::env::set_var`: it is `unsafe` in edition 2024 and every
+  crate denies `unsafe_code`. To vary the environment, re-exec the test binary
+  with the variables set on the child `Command`, as
+  `server/src/storage/s3/tests.rs` does.
+- Parse RSA keys once and never generate them in tests: RSA is slow in debug
+  builds.
+- Poll with `eventually` instead of sleeping: sleeps are slow and flaky.
+- For a known defect, write the test for the correct behaviour and mark it
+  `#[ignore = "<the defect in plain words>"]`, so it fails once run with
+  `--ignored` until the fix lands.
 
 ### Coverage
 
 The repo has no coverage tooling. To measure coverage ad hoc, use the
-`llvmPackages_<N>` that matches `rustc -vV | grep LLVM` (currently 21):
+`llvmPackages_<N>` that matches `rustc -vV | grep LLVM` (currently 21). The
+regex leaves the test harness modules out of the report:
 
 ```sh
 nix shell --inputs-from . nixpkgs#cargo-llvm-cov nixpkgs#llvmPackages_21.llvm -c \
   bash -c 'LLVM_COV=$(command -v llvm-cov) LLVM_PROFDATA=$(command -v llvm-profdata) \
-           cargo llvm-cov --workspace --summary-only'
+           cargo llvm-cov --workspace --summary-only \
+             --ignore-filename-regex "(/tests?\.rs$|/tests/|/testing/|/testing\.rs$)"'
 ```
 
-Baseline line coverage:
+Line coverage of product code (test harness modules excluded), 2026-12-11:
 
 | Crate | Line coverage |
 |---|---|
-| `attic` | 80% |
-| `token` | 55% |
-| `client` | 13% |
-| `server` | 8% |
+| `attic` | 99.1% |
+| `token` | 100% |
+| `server` | 78.8% |
+| `client` | 86.9% |
+| total | 84.8% |
 
-The server's API handlers, database, storage, GC, config and middleware have no
-unit tests. Neither do the client's API, push and commands. When you change
-behaviour there, add a unit test where you can, and otherwise run the relevant
-VM test.
+Files with no coverage at all are the binary entry points
+(`server/src/main.rs`, `server/src/adm/main.rs`, `client/src/main.rs`) and the
+first-run setup in `server/src/oobe.rs`, whose only test is `#[ignore]`d as
+slow. When you change behaviour, add or extend a unit test, and run the
+relevant VM test for what unit tests can't reach.
 
 ## Conventions
 
@@ -274,7 +308,13 @@ VM test.
 - **Migrations.**
   - Add them in `server/src/database/migration/` as
     `mYYYYMMDD_NNNNNN_description.rs`.
-  - `MigrationName::name()` must return the file name.
+  - `MigrationName::name()` must return the file name. Two historic
+    migrations have their numbers swapped:
+    `m20221227_000002_create_nar_table.rs` returns
+    `m20221227_000003_create_nar_table`, and
+    `m20221227_000003_create_object_table.rs` returns
+    `m20221227_000002_create_object_table`. Leave them as they are: applied
+    migrations are tracked by this name in `seaql_migrations`.
   - Register each one in `migration/mod.rs`, both as a `mod` line and in
     `Migrator::migrations()`, in order.
   - Never change what an existing migration does. If you remove an entity
