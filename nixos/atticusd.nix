@@ -252,7 +252,7 @@ in
         message = ''
           <option>services.atticusd.environmentFile</option> is not set.
 
-          Run `openssl genrsa -traditional -out private_key.pem 4096 | base64 -w0` and create a file with the following contents:
+          Run `openssl genrsa -traditional 4096 | base64 -w0` and create a file with the following contents:
 
           ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64="output from command"
 
