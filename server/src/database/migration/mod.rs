@@ -21,6 +21,9 @@ mod m20261025_000001_add_object_nar_id_index;
 mod m20261206_000001_restore_nar_nar_hash_index;
 mod m20261210_000001_add_hash_state_indexes;
 
+#[cfg(test)]
+mod tests;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
