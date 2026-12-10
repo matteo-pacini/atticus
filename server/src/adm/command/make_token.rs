@@ -93,6 +93,13 @@ macro_rules! grant_permissions {
 
 pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let sub = opts.command.as_make_token().unwrap();
+    println!("{}", output(sub, &config)?);
+
+    Ok(())
+}
+
+/// Builds the unsigned token described by `sub`, expiring `sub.validity` from now.
+fn build_token(sub: &MakeToken) -> Result<Token> {
     let duration = ChronoDuration::from_std(sub.validity.into())?;
     let exp = Utc::now()
         .checked_add_signed(duration)
@@ -112,18 +119,23 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
     );
     grant_permissions!(token, &sub.destroy_cache_patterns, destroy_cache);
 
-    if sub.dump_claims {
-        println!("{}", serde_json::to_string(token.opaque_claims())?);
-    } else {
-        let signature_type = config.jwt.signing_config.into();
+    Ok(token)
+}
 
-        let encoded_token = token.encode(
+/// Returns what `make-token` prints: the claims as JSON with `--dump-claims`,
+/// otherwise the token signed with the configured key.
+fn output(sub: &MakeToken, config: &Config) -> Result<String> {
+    let token = build_token(sub)?;
+
+    if sub.dump_claims {
+        Ok(serde_json::to_string(token.opaque_claims())?)
+    } else {
+        let signature_type = config.jwt.signing_config.clone().into();
+
+        Ok(token.encode(
             &signature_type,
             &config.jwt.token_bound_issuer,
             &config.jwt.token_bound_audiences,
-        )?;
-        println!("{}", encoded_token);
+        )?)
     }
-
-    Ok(())
 }
