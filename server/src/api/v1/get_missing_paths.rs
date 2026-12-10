@@ -68,3 +68,6 @@ pub(crate) async fn get_missing_paths(
 
     Ok(Json(GetMissingPathsResponse { missing_paths }))
 }
+
+#[cfg(test)]
+mod tests;
