@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::access::Token;
 
 const NEW: &str = "ATTICUS_SERVER_TEST";
 const OLD: &str = "ATTIC_SERVER_TEST";
@@ -165,9 +168,15 @@ fn is_child(test: &str) -> bool {
 /// Re-executes this test binary to run only `test`, with every server environment
 /// variable removed and `vars` set, and asserts that it passed.
 fn run_child(test: &str, vars: &[(&str, &str)]) -> std::process::Output {
+    run_child_with_args(test, vars, &[])
+}
+
+/// Like [`run_child`], passing `args` to the child's test harness as well.
+fn run_child_with_args(test: &str, vars: &[(&str, &str)], args: &[&str]) -> Output {
     let mut child = std::process::Command::new(env::current_exe().unwrap());
     child
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .args(args)
         .env(CHILD_ENV, test);
     for (key, _) in env::vars_os() {
         let key_str = key.to_string_lossy();
@@ -509,4 +518,568 @@ fn test_endpoints_end_with_slash() {
     let config = load_config_from_str(&config).unwrap();
     assert_eq!(config.api_endpoint, None);
     assert_eq!(config.substituter_endpoint, None);
+}
+
+const RS256_PRIVATE_KEY_PEM: &str = include_str!("testdata/rs256-private.pem");
+const RS256_PUBLIC_KEY_PEM: &str = include_str!("testdata/rs256-public.pem");
+
+/// A temporary directory, removed with its contents on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = env::temp_dir().join(format!(
+            "atticus-config-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn path_str(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base64(s: &str) -> String {
+    BASE64_STANDARD.encode(s)
+}
+
+/// The base configuration without its `[jwt]` table (and so without `[jwt.signing]`).
+fn config_without_jwt() -> String {
+    let config = config_with_storage(LOCAL_STORAGE);
+    config.split_once("[jwt]").unwrap().0.to_string()
+}
+
+/// The base configuration with `[jwt.signing]` replaced by `signing`.
+fn config_with_signing(signing: &str) -> String {
+    format!("{}[jwt.signing]\n{signing}\n", config_without_jwt())
+}
+
+/// The base configuration with `url` as `database.url`.
+fn config_with_database_url(url: &str) -> String {
+    config_with_storage(LOCAL_STORAGE).replace("sqlite::memory:", url)
+}
+
+/// Writes `contents` to `dir/name`, creating `dir`, and returns the path.
+fn write_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn test_defaults() {
+    let config = load_config_from_str(
+        r#"
+        [database]
+        url = "sqlite::memory:"
+
+        [storage]
+        type = "local"
+        path = "/var/lib/atticus/storage"
+
+        [chunking]
+        nar-size-threshold = 65536
+        min-size = 16384
+        avg-size = 65536
+        max-size = 262144
+
+        [jwt.signing]
+        token-hs256-secret-base64 = "dmVyeSBzZWN1cmUgc2VjcmV0"
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(config.listen, "[::]:8080".parse().unwrap());
+    assert!(config.allowed_hosts.is_empty());
+    assert_eq!(config.api_endpoint, None);
+    assert_eq!(config.substituter_endpoint, None);
+    assert!(!config.soft_delete_caches);
+    assert!(config.require_proof_of_possession);
+    assert_eq!(config.max_nar_info_size, 1024 * 1024);
+    assert!(!config.database.heartbeat);
+    assert_eq!(config.compression.r#type, CompressionType::Zstd);
+    assert!(matches!(
+        config.compression.level(),
+        CompressionLevel::Precise(8)
+    ));
+    assert_eq!(
+        config.garbage_collection.interval,
+        Duration::from_secs(12 * 3600)
+    );
+    assert_eq!(
+        config.garbage_collection.default_retention_period,
+        Duration::ZERO
+    );
+    assert_eq!(config.jwt.token_bound_issuer, None);
+    assert_eq!(config.jwt.token_bound_audiences, None);
+}
+
+#[test]
+fn test_rs256_signing_configs() {
+    let config = load_config_from_str(&config_with_signing(&format!(
+        r#"token-rs256-secret-base64 = "{}""#,
+        base64(RS256_PRIVATE_KEY_PEM)
+    )))
+    .unwrap();
+    let JWTSigningConfig::RS256SignAndVerify(_) = &config.jwt.signing_config else {
+        panic!("expected RS256SignAndVerify");
+    };
+    let signer: SignatureType = config.jwt.signing_config.into();
+
+    let config = load_config_from_str(&config_with_signing(&format!(
+        r#"token-rs256-pubkey-base64 = "{}""#,
+        base64(RS256_PUBLIC_KEY_PEM)
+    )))
+    .unwrap();
+    let JWTSigningConfig::RS256VerifyOnly(_) = &config.jwt.signing_config else {
+        panic!("expected RS256VerifyOnly");
+    };
+    let verifier: SignatureType = config.jwt.signing_config.into();
+    assert!(matches!(verifier, SignatureType::RS256PubkeyOnly(_)));
+
+    // The two fixtures are one key pair.
+    let token = Token::new(
+        "tester".to_string(),
+        &(chrono::Utc::now() + chrono::Duration::hours(1)),
+    );
+    let jwt = token.encode(&signer, &None, &None).unwrap();
+    let decoded = Token::from_jwt(&jwt, &verifier, &None, &None).unwrap();
+    assert_eq!(decoded.sub(), Some("tester"));
+
+    let config = load_config_from_str(&config_with_storage(LOCAL_STORAGE)).unwrap();
+    let signature_type: SignatureType = config.jwt.signing_config.into();
+    assert!(matches!(signature_type, SignatureType::HS256(_)));
+}
+
+#[test]
+fn test_invalid_signing_keys_are_rejected() {
+    let private = base64(RS256_PRIVATE_KEY_PEM);
+    let public = base64(RS256_PUBLIC_KEY_PEM);
+    let cases = [
+        (
+            r#"token-hs256-secret-base64 = "not base64!""#.to_string(),
+            "Base64",
+        ),
+        (
+            r#"token-hs256-secret-base64 = """#.to_string(),
+            "The HS256 secret is empty",
+        ),
+        (
+            format!(r#"token-rs256-secret-base64 = "{}""#, base64("not a pem")),
+            "JWT error",
+        ),
+        (
+            format!(r#"token-rs256-secret-base64 = "{public}""#),
+            "JWT error",
+        ),
+        (
+            format!(r#"token-rs256-pubkey-base64 = "{private}""#),
+            "JWT error",
+        ),
+        (
+            format!(
+                "token-hs256-secret-base64 = \"{HS256_SECRET_BASE64}\"\n\
+                 token-rs256-pubkey-base64 = \"{public}\""
+            ),
+            "wanted exactly 1 element",
+        ),
+    ];
+
+    for (signing, expected) in cases {
+        assert_rejected(&config_with_signing(&signing), expected);
+    }
+}
+
+#[test]
+fn test_deprecated_top_level_hs256_secret_is_rejected() {
+    let config = format!(
+        "token-hs256-secret-base64 = \"{HS256_SECRET_BASE64}\"\n{}",
+        config_with_storage(LOCAL_STORAGE)
+    );
+    assert_rejected(&config, "has been moved to [jwt.signing]");
+}
+
+#[test]
+fn test_garbage_collection_durations() {
+    let config = config_with_storage(LOCAL_STORAGE);
+    let load = |interval: &str, retention: &str| {
+        let toml = config
+            .replace("\"12 hours\"", &format!("\"{interval}\""))
+            .replace("\"6 months\"", &format!("\"{retention}\""));
+        let gc = load_config_from_str(&toml).unwrap().garbage_collection;
+        (gc.interval, gc.default_retention_period)
+    };
+
+    assert_eq!(
+        load("1d", "30 days"),
+        (Duration::from_secs(86400), Duration::from_secs(30 * 86400))
+    );
+    assert_eq!(
+        load("0s", "0s"),
+        (Duration::ZERO, Duration::ZERO),
+        "zero disables GC"
+    );
+    assert_eq!(load("90m", "1h 30m").0, Duration::from_secs(5400));
+}
+
+#[test]
+fn test_compression_level() {
+    let level = |compression: &str| {
+        load_config_from_str(
+            &config_with_storage(LOCAL_STORAGE)
+                .replace("type = \"zstd\"\n    level = 8", compression),
+        )
+        .unwrap()
+        .compression
+        .level()
+    };
+
+    assert!(matches!(
+        level("type = \"zstd\"\nlevel = 3"),
+        CompressionLevel::Precise(3)
+    ));
+    assert!(matches!(
+        level("type = \"zstd\""),
+        CompressionLevel::Precise(8)
+    ));
+    assert!(matches!(
+        level("type = \"brotli\""),
+        CompressionLevel::Precise(5)
+    ));
+    assert!(matches!(
+        level("type = \"xz\""),
+        CompressionLevel::Precise(2)
+    ));
+    assert!(matches!(
+        level("type = \"none\""),
+        CompressionLevel::Default
+    ));
+}
+
+#[test]
+fn test_storage_type_is_required() {
+    assert_rejected(
+        &config_with_storage("path = \"/var/lib/atticus/storage\""),
+        "missing field `type`",
+    );
+    assert_rejected(
+        &config_with_storage("type = \"gcs\"\nbucket = \"bucket\""),
+        "unknown variant `gcs`",
+    );
+
+    let s3 = config_with_storage(S3_STORAGE);
+    let (without_credentials, _) = s3.split_once("credentials").unwrap();
+    let rest = s3.split_once("credentials").unwrap().1;
+    let rest = rest.split_once('\n').unwrap().1;
+    let config = load_config_from_str(&format!("{without_credentials}{rest}")).unwrap();
+    assert!(matches!(config.storage, StorageConfig::S3(_)));
+}
+
+#[test]
+fn test_env_signing_precedence_and_toml_over_env() {
+    const TEST: &str = "config::tests::test_env_signing_precedence_and_toml_over_env";
+    if !is_child(TEST) {
+        let public = base64(RS256_PUBLIC_KEY_PEM);
+        let private = base64(RS256_PRIVATE_KEY_PEM);
+        run_child(
+            TEST,
+            &[
+                (ENV_TOKEN_RS256_PUBKEY_BASE64, &public),
+                (ENV_TOKEN_RS256_SECRET_BASE64, &private),
+                (ENV_TOKEN_HS256_SECRET_BASE64, HS256_SECRET_BASE64),
+                (ENV_DATABASE_URL, "sqlite://from-env"),
+            ],
+        );
+        return;
+    }
+
+    // The public key wins over both secrets.
+    let config = load_config_from_str(&config_without_jwt()).unwrap();
+    assert!(matches!(
+        config.jwt.signing_config,
+        JWTSigningConfig::RS256VerifyOnly(_)
+    ));
+
+    // Values in the configuration win over the environment.
+    let config = load_config_from_str(&config_with_storage(LOCAL_STORAGE)).unwrap();
+    assert!(matches!(
+        config.jwt.signing_config,
+        JWTSigningConfig::HS256SignAndVerify(_)
+    ));
+    assert_eq!(config.database.url, "sqlite::memory:");
+}
+
+#[test]
+fn test_env_rs256_secret_wins_over_hs256() {
+    const TEST: &str = "config::tests::test_env_rs256_secret_wins_over_hs256";
+    if !is_child(TEST) {
+        let private = base64(RS256_PRIVATE_KEY_PEM);
+        run_child(
+            TEST,
+            &[
+                // Empty counts as unset.
+                (ENV_TOKEN_RS256_PUBKEY_BASE64, ""),
+                (ENV_TOKEN_RS256_SECRET_BASE64, &private),
+                (ENV_TOKEN_HS256_SECRET_BASE64, HS256_SECRET_BASE64),
+            ],
+        );
+        return;
+    }
+
+    let config = load_config_from_str(&config_without_jwt()).unwrap();
+    assert!(matches!(
+        config.jwt.signing_config,
+        JWTSigningConfig::RS256SignAndVerify(_)
+    ));
+}
+
+#[test]
+fn test_invalid_env_secret_is_an_error() {
+    const TEST: &str = "config::tests::test_invalid_env_secret_is_an_error";
+    if !is_child(TEST) {
+        run_child(TEST, &[(ENV_TOKEN_HS256_SECRET_BASE64, "not base64!")]);
+        return;
+    }
+
+    assert_rejected(&config_without_jwt(), "HS256 secret cannot be decoded");
+}
+
+#[tokio::test]
+async fn test_load_config_from_path() {
+    let dir = TempDir::new();
+
+    let path = write_file(
+        dir.path(),
+        "server.toml",
+        &config_with_database_url("sqlite://from-file"),
+    );
+    let config = load_config(Some(&path), false).await.unwrap();
+    assert_eq!(config.database.url, "sqlite://from-file");
+
+    let invalid = write_file(dir.path(), "invalid.toml", "[database\n");
+    let error = load_config(Some(&invalid), false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("TOML parse error"),
+        "{error:#}"
+    );
+
+    let missing = dir.path().join("missing.toml");
+    assert!(load_config(Some(&missing), false).await.is_err());
+}
+
+#[test]
+fn test_load_config_from_env() {
+    const TEST: &str = "config::tests::test_load_config_from_env";
+    if !is_child(TEST) {
+        let encoded = base64(&config_with_database_url("sqlite://from-env"));
+        run_child(TEST, &[(ENV_CONFIG_BASE64, &encoded)]);
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let config = runtime.block_on(load_config(None, false)).unwrap();
+    assert_eq!(config.database.url, "sqlite://from-env");
+
+    // An explicit path wins over the environment.
+    let dir = TempDir::new();
+    let path = write_file(
+        dir.path(),
+        "server.toml",
+        &config_with_database_url("sqlite://from-file"),
+    );
+    let config = runtime.block_on(load_config(Some(&path), false)).unwrap();
+    assert_eq!(config.database.url, "sqlite://from-file");
+}
+
+#[test]
+fn test_load_config_from_deprecated_env() {
+    const TEST: &str = "config::tests::test_load_config_from_deprecated_env";
+    if !is_child(TEST) {
+        let encoded = base64(&config_with_database_url("sqlite://from-deprecated-env"));
+        let output = run_child(TEST, &[(ENV_CONFIG_BASE64_DEPRECATED, &encoded)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "warning: {ENV_CONFIG_BASE64_DEPRECATED} is deprecated"
+            )),
+            "{stderr}"
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let config = runtime.block_on(load_config(None, false)).unwrap();
+    assert_eq!(config.database.url, "sqlite://from-deprecated-env");
+}
+
+#[test]
+fn test_load_config_from_invalid_env() {
+    const TEST: &str = "config::tests::test_load_config_from_invalid_env";
+    if !is_child(TEST) {
+        run_child(TEST, &[(ENV_CONFIG_BASE64, "not base64!")]);
+        // Valid base64 of bytes that are not UTF-8.
+        run_child(TEST, &[(ENV_CONFIG_BASE64, "wyg=")]);
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(load_config(None, false)).is_err());
+}
+
+#[test]
+fn test_xdg_paths() {
+    const TEST: &str = "config::tests::test_xdg_paths";
+    if !is_child(TEST) {
+        let config_home = TempDir::new();
+        let data_home = TempDir::new();
+        let output = run_child(
+            TEST,
+            &[
+                ("XDG_CONFIG_HOME", config_home.path_str()),
+                ("XDG_DATA_HOME", data_home.path_str()),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let new = config_home.path().join("atticus/server.toml");
+        let old = config_home.path().join("attic/server.toml");
+        assert!(
+            stderr.contains(&format!(
+                "warning: {} is deprecated and will be removed in a future version; use {} instead",
+                old.display(),
+                new.display()
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "warning: ignoring {} because {} is set",
+                old.display(),
+                new.display()
+            )),
+            "{stderr}"
+        );
+        return;
+    }
+
+    let config_home = PathBuf::from(env::var("XDG_CONFIG_HOME").unwrap());
+    let data_home = PathBuf::from(env::var("XDG_DATA_HOME").unwrap());
+    let new = config_home.join("atticus/server.toml");
+    let old = config_home.join("attic/server.toml");
+
+    // Neither exists: the new path, with its directory created.
+    assert_eq!(get_xdg_config_path().unwrap(), new);
+    assert!(new.parent().unwrap().is_dir());
+
+    // Only the deprecated file exists: it is used.
+    write_file(old.parent().unwrap(), "server.toml", "");
+    assert_eq!(get_xdg_config_path().unwrap(), old);
+
+    // Both exist: the new file wins.
+    write_file(new.parent().unwrap(), "server.toml", "");
+    assert_eq!(get_xdg_config_path().unwrap(), new);
+
+    assert_eq!(get_xdg_data_path().unwrap(), data_home.join("atticus/"));
+    assert!(data_home.join("atticus").is_dir());
+    assert_eq!(
+        get_deprecated_xdg_data_path(),
+        Some(data_home.join("attic/"))
+    );
+    assert!(!data_home.join("attic").exists());
+
+    // Without a path or environment, the XDG file is loaded.
+    std::fs::write(&new, config_with_database_url("sqlite://from-xdg")).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let config = runtime.block_on(load_config(None, false)).unwrap();
+    assert_eq!(config.database.url, "sqlite://from-xdg");
+}
+
+#[test]
+fn test_oobe_template_with_rs256_key() {
+    // The substitutions that the out-of-box setup makes.
+    let template = include_str!("../config-template.toml")
+        .replace("%database_url%", "sqlite:///var/lib/atticus/server.db")
+        .replace("%storage_path%", "/var/lib/atticus/storage")
+        .replace(
+            "%token_rs256_secret_base64%",
+            &base64(RS256_PRIVATE_KEY_PEM),
+        );
+
+    let config = load_config_from_str(&template).unwrap();
+    assert!(matches!(
+        config.jwt.signing_config,
+        JWTSigningConfig::RS256SignAndVerify(_)
+    ));
+    assert!(matches!(config.storage, StorageConfig::Local(_)));
+    assert_eq!(config.database.url, "sqlite:///var/lib/atticus/server.db");
+    let chunking = &config.chunking;
+    assert!(chunking.min_size <= chunking.avg_size && chunking.avg_size <= chunking.max_size);
+    assert!(chunking.nar_size_threshold > 0, "chunking is enabled");
+}
+
+#[test]
+#[ignore = "slow: generates an RSA-4096 key"]
+fn test_oobe_first_run() {
+    const TEST: &str = "config::tests::test_oobe_first_run";
+    if !is_child(TEST) {
+        let config_home = TempDir::new();
+        let data_home = TempDir::new();
+        let output = run_child_with_args(
+            TEST,
+            &[
+                ("XDG_CONFIG_HOME", config_home.path_str()),
+                ("XDG_DATA_HOME", data_home.path_str()),
+            ],
+            &["--include-ignored"],
+        );
+
+        // The printed root token is signed with the key written to the configuration.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let jwt = stderr
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("atticus login local http://localhost:8080 ")
+            })
+            .unwrap_or_else(|| panic!("no login command printed:\n{stderr}"));
+        let written =
+            std::fs::read_to_string(config_home.path().join("atticus/server.toml")).unwrap();
+        let config = load_config_from_str(&written).unwrap();
+        let token = Token::from_jwt(jwt, &config.jwt.signing_config.into(), &None, &None).unwrap();
+        assert_eq!(token.sub(), Some("root"));
+        return;
+    }
+
+    let config_home = PathBuf::from(env::var("XDG_CONFIG_HOME").unwrap());
+    let data_home = PathBuf::from(env::var("XDG_DATA_HOME").unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    let config = runtime.block_on(load_config(None, true)).unwrap();
+    let db_path = data_home.join("atticus/server.db");
+    assert_eq!(
+        config.database.url,
+        format!("sqlite://{}", db_path.display())
+    );
+    assert!(db_path.is_file());
+    assert!(data_home.join("atticus/storage").is_dir());
+
+    // A second run keeps the existing configuration.
+    let config_path = config_home.join("atticus/server.toml");
+    let written = std::fs::read_to_string(&config_path).unwrap();
+    runtime.block_on(load_config(None, true)).unwrap();
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), written);
 }
