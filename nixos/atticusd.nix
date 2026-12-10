@@ -49,9 +49,7 @@ let
       --wait \
       --collect \
       --service-type=exec \
-      --property=EnvironmentFile=${cfg.environmentFile} \
-      --property=DynamicUser=yes \
-      --property=User=${cfg.user} \
+      ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") cfg.adminUnitProperties} \
       --property=Environment=ATTICUSADM_PWD=$(pwd) \
       --working-directory / \
       -- \
@@ -62,6 +60,47 @@ let
     >&2 echo "warning: atticd-atticadm is deprecated and will be removed in a future version; use atticusd-atticusadm instead"
     exec ${atticadmWrapper}/bin/atticusd-atticusadm "$@"
   '';
+
+  # Must match StateDirectory.
+  inStateDirectory = path: path == "/var/lib/atticd" || lib.hasPrefix "/var/lib/atticd/" path;
+
+  # Unit settings shared by atticd.service and the atticusd-atticusadm transient
+  # unit, so that atticusadm can reach the same state as the server.
+  sharedServiceConfig = {
+    # Persisted state: must match the /var/lib/atticd defaults below.
+    StateDirectory = "atticd";
+    DynamicUser = true;
+    User = cfg.user;
+    Group = cfg.group;
+    # DynamicUser implies ProtectSystem=strict.
+    ReadWritePaths =
+      let
+        storagePath = cfg.settings.storage.path;
+        url = cfg.settings.database.url or "";
+        sqlitePath = lib.head (
+          lib.splitString "?" (lib.removePrefix "sqlite:" (lib.removePrefix "sqlite://" url))
+        );
+      in
+      lib.unique (
+        lib.optionals (cfg.settings.storage.type or "" == "local" && !inStateDirectory storagePath) [
+          storagePath
+        ]
+        # The whole directory, because WAL mode creates -wal and -shm files next to the database.
+        ++ lib.optionals (
+          lib.hasPrefix "sqlite:" url && lib.hasPrefix "/" sqlitePath && !inStateDirectory sqlitePath
+        ) [ (dirOf sqlitePath) ]
+      );
+  }
+  // lib.optionalAttrs (cfg.environmentFile != null) {
+    EnvironmentFile = cfg.environmentFile;
+  };
+
+  unitProperties = lib.concatLists (
+    lib.mapAttrsToList (
+      name: value:
+      map (v: "${name}=${if lib.isBool v then lib.boolToString v else toString v}") (lib.toList value)
+    ) sharedServiceConfig
+  );
 
   aliasedOptions = [
     "enable"
@@ -179,6 +218,17 @@ in
         default = "monolithic";
       };
 
+      adminUnitProperties = lib.mkOption {
+        description = ''
+          The properties, in `systemd-run --property` syntax, of the transient
+          unit in which `atticusd-atticusadm` runs atticusadm. `atticd.service`
+          has the same settings.
+        '';
+        type = types.listOf types.str;
+        internal = true;
+        readOnly = true;
+      };
+
       # Internal flags
       useFlakeCompatOverlay = lib.mkOption {
         description = ''
@@ -215,6 +265,8 @@ in
       }
     ];
 
+    services.atticusd.adminUnitProperties = unitProperties;
+
     services.atticusd.settings = {
       # Persisted state: changing these default paths orphans existing data
       # and starts the server on an empty database.
@@ -235,14 +287,8 @@ in
       requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       wants = [ "network-online.target" ];
 
-      serviceConfig = {
+      serviceConfig = sharedServiceConfig // {
         ExecStart = "${lib.getExe cfg.package} -f ${checkedConfigFile} --mode ${cfg.mode}";
-        EnvironmentFile = cfg.environmentFile;
-        # Persisted state: must match the /var/lib/atticd defaults above.
-        StateDirectory = "atticd"; # for usage with local storage and sqlite
-        DynamicUser = true;
-        User = cfg.user;
-        Group = cfg.group;
         Restart = "on-failure";
         RestartSec = 10;
 
@@ -265,13 +311,6 @@ in
         ProtectKernelTunables = true;
         ProtectProc = "invisible";
         ProtectSystem = "strict";
-        ReadWritePaths =
-          let
-            path = cfg.settings.storage.path;
-            # Must match StateDirectory.
-            isDefaultStateDirectory = path == "/var/lib/atticd" || lib.hasPrefix "/var/lib/atticd/" path;
-          in
-          lib.optionals (cfg.settings.storage.type or "" == "local" && !isDefaultStateDirectory) [ path ];
         RemoveIPC = true;
         RestrictAddressFamilies = [
           "AF_INET"

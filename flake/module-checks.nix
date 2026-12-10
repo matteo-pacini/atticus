@@ -63,6 +63,9 @@
       "unit is atticd.service" = bothModules.systemd.units ? "atticd.service";
       "no atticusd.service" = !(bothModules.systemd.units ? "atticusd.service");
       "StateDirectory is atticd" = bothModules.systemd.services.atticd.serviceConfig.StateDirectory == "atticd";
+      "atticusadm unit has StateDirectory atticd" =
+        lib.elem "StateDirectory=atticd" bothModules.services.atticusd.adminUnitProperties;
+      "atticusadm unit has Group" = lib.elem "Group=atticd" bothModules.services.atticusd.adminUnitProperties;
     };
 
     failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
