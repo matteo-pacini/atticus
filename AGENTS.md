@@ -161,7 +161,12 @@ Lockstep changes:
   or move the `2.28` key, its unit cell and the `just with-nix 2.28` advice
   above.
 - **Action pins.** Actions are pinned to full commit SHAs, with the version as
-  a comment (`@<sha> # v7.0.0`). Update both together.
+  a comment (`@<sha> # v7.0.0`). Update both together. The repo requires
+  full-SHA pins: an action referenced by tag fails the run. Dependabot
+  (`.github/dependabot.yml`) opens one grouped `.github: Bump …` PR a week for
+  the workflows and `.github/actions/*`, updating each SHA and its version
+  comment. A new composite action outside `.github/actions/` needs its own
+  `directories` entry there.
 - **Workflow edits.** Run
   `nix shell --inputs-from . nixpkgs#actionlint nixpkgs#shellcheck -c actionlint`.
 
