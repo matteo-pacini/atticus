@@ -87,6 +87,9 @@ impl NixNetrc {
                 .await?;
 
             file.write_all(content.as_bytes()).await?;
+            // A tokio File completes writes in the background; without this
+            // the write may still be pending when the file is dropped.
+            file.flush().await?;
             Ok(())
         } else {
             Err(anyhow!("Don't know how to save the netrc"))
@@ -266,5 +269,39 @@ mod tests {
 
         let reparse = parse_machines(&serialized).unwrap();
         assert_eq!(machines, reparse);
+    }
+
+    #[tokio::test]
+    async fn test_netrc_save_contents() {
+        let path = std::env::temp_dir().join(format!(
+            "attic-test-netrc-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+
+        let mut netrc = NixNetrc {
+            path: Some(path.clone()),
+            machines: HashMap::new(),
+        };
+
+        // The write must be complete when save() returns; repeat so an
+        // incomplete write shows up reliably.
+        let mut results = Vec::new();
+        for i in 0..20 {
+            netrc.add_token("a.example".to_string(), format!("token{i}"));
+            netrc.save().await.unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            results.push((netrc.machines["a.example"].password.clone(), written));
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        for (expected, written) in results {
+            let machines = parse_machines(&written).unwrap();
+            assert_eq!(1, machines.len(), "{written:?}");
+            assert_eq!(expected, machines["a.example"].password);
+        }
     }
 }
