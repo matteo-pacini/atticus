@@ -1108,3 +1108,14 @@ fn test_check_jwt_key_strength_rs256() {
         }
     }
 }
+
+#[test]
+fn test_check_jwt_key_strength_hs256() {
+    let config = |secret: &[u8]| JWTSigningConfig::HS256SignAndVerify(HS256Key::from_bytes(secret));
+
+    let warning = check_jwt_key_strength(&config(b"test secret")).unwrap();
+    assert!(warning.unwrap().contains("11 bytes"));
+
+    let warning = check_jwt_key_strength(&config(b"atticus-check-config-dummy-key!!")).unwrap();
+    assert_eq!(warning, None);
+}

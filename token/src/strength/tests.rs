@@ -2,7 +2,10 @@ use super::*;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
-use crate::{decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64};
+use crate::{
+    decode_token_hs256_secret_base64, decode_token_rs256_pubkey_base64,
+    decode_token_rs256_secret_base64,
+};
 
 /// Throwaway RSA keys for tests only. Never use them to sign real tokens.
 ///
@@ -116,4 +119,73 @@ fn test_rs256_messages_say_what_to_do() {
             assert!(msg.contains("invalidates every token"), "{msg}");
         }
     }
+}
+
+fn hs256_effective_len(secret: &[u8]) -> usize {
+    let key = decode_token_hs256_secret_base64(&BASE64_STANDARD.encode(secret)).unwrap();
+    match KeyStrength::of_hs256(&key) {
+        KeyStrength::Hs256 { effective_len } => effective_len,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn hs256_warns(secret: &[u8]) -> bool {
+    check_key_strength(KeyStrength::Hs256 {
+        effective_len: hs256_effective_len(secret),
+    })
+    .unwrap()
+    .is_some()
+}
+
+/// `len` bytes of 0x61 followed by `zeros` zero bytes.
+fn padded(len: usize, zeros: usize) -> Vec<u8> {
+    let mut secret = vec![0x61; len];
+    secret.resize(len + zeros, 0);
+    secret
+}
+
+#[test]
+fn test_hs256_effective_len() {
+    assert_eq!(hs256_effective_len(&padded(1, 0)), 1);
+    assert_eq!(hs256_effective_len(&padded(32, 0)), 32);
+    assert_eq!(hs256_effective_len(&padded(11, 21)), 11);
+    assert_eq!(hs256_effective_len(&padded(31, 33)), 31);
+    assert_eq!(hs256_effective_len(&padded(64, 1)), 65);
+    assert_eq!(hs256_effective_len(&[0, 0x61, 0]), 2);
+    assert_eq!(hs256_effective_len(&[0; 32]), 0);
+}
+
+#[test]
+fn test_hs256_policy() {
+    assert!(hs256_warns(&padded(1, 0)), "1 byte");
+    assert!(hs256_warns(&padded(31, 0)), "31 bytes");
+    assert!(!hs256_warns(&padded(32, 0)), "32 bytes");
+    assert!(hs256_warns(&padded(11, 21)), "11 bytes + 21 zeros (32 raw)");
+    assert!(hs256_warns(&padded(31, 33)), "31 bytes + 33 zeros (64 raw)");
+    assert!(
+        !hs256_warns(&padded(64, 1)),
+        "65 bytes ending in zero (hashed)"
+    );
+    assert!(
+        !hs256_warns(&padded(31, 34)),
+        "31 bytes + 34 zeros (65 raw, hashed)"
+    );
+
+    assert!(matches!(
+        decode_token_hs256_secret_base64(""),
+        Err(Error::EmptyHs256Secret)
+    ));
+}
+
+#[test]
+fn test_hs256_message_says_what_to_do() {
+    let msg = check_key_strength(KeyStrength::Hs256 { effective_len: 11 })
+        .unwrap()
+        .unwrap();
+    assert!(msg.contains("openssl rand -base64 32"), "{msg}");
+    assert!(
+        msg.contains("padding the existing secret does not count"),
+        "{msg}"
+    );
+    assert!(msg.contains("invalidates every token"), "{msg}");
 }

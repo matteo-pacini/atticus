@@ -167,4 +167,7 @@ token-rs256-secret-base64 = "%token_rs256_secret_base64%"
 # Set this to the base64-encoded HMAC secret key.
 # You can also set it via the `ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64`
 # environment variable.
+#
+# Use at least 32 random bytes, e.g. `openssl rand -base64 32`. Shorter
+# secrets print a warning; trailing zero bytes do not count.
 #token-hs256-secret-base64 = ""

@@ -908,7 +908,7 @@ fn check_jwt_key_strength(signing_config: &JWTSigningConfig) -> Result<Option<St
     let strength = match signing_config {
         JWTSigningConfig::RS256SignAndVerify(key) => KeyStrength::of_rs256_keypair(key),
         JWTSigningConfig::RS256VerifyOnly(key) => KeyStrength::of_rs256_pubkey(key),
-        JWTSigningConfig::HS256SignAndVerify(_) => return Ok(None),
+        JWTSigningConfig::HS256SignAndVerify(key) => KeyStrength::of_hs256(key),
     };
 
     Ok(check_key_strength(strength)?)
