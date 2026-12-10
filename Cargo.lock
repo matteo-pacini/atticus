@@ -425,6 +425,7 @@ dependencies = [
  "tokio",
  "version-compare",
  "wildmatch",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,4 +1,7 @@
 use super::*;
+use crate::api::v1::cache_config::{CacheConfig, CreateCacheRequest, KeypairConfig};
+
+const KEYPAIR: &str = "attic-test:x326WFy/JUl+MQnN1u9NPdWQPBbcVn2mwoIqSLS3DmQqZ8qT8rBSxxEnyhtl3jDouBqodlyfq6F+HsVhbTYPMA==";
 
 #[test]
 fn test_generate_key() {
@@ -164,4 +167,56 @@ fn test_generate_rejects_invalid_names() {
             Error::InvalidSigningKeyName(n) if n == name
         ));
     }
+}
+
+/// Asserts that `debug` names `KEYPAIR` and shows its public key, but holds
+/// none of its secret bytes.
+fn assert_debug_redacted(debug: &str) {
+    let keypair: NixKeypair = KEYPAIR.parse().unwrap();
+    let (_, payload) = KEYPAIR.split_once(':').unwrap();
+    let bytes = BASE64_STANDARD.decode(payload).unwrap();
+    // The payload is the 32-byte seed followed by the public key.
+    let seed = &bytes[..32];
+    let seed_bytes = seed
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    assert!(debug.contains("attic-test"), "{debug}");
+    assert!(debug.contains(&keypair.export_public_key()), "{debug}");
+
+    for secret in [
+        payload.to_string(),
+        BASE64_STANDARD.encode(seed),
+        hex::encode(seed),
+        seed_bytes,
+    ] {
+        assert!(!debug.contains(&secret), "{debug} contains {secret}");
+    }
+}
+
+#[test]
+fn test_keypair_debug_redacts_secret() {
+    let keypair: NixKeypair = KEYPAIR.parse().unwrap();
+    assert_debug_redacted(&format!("{keypair:?}"));
+}
+
+#[test]
+fn test_keypair_config_debug_redacts_secret() {
+    let config = KeypairConfig::Keypair(KEYPAIR.parse().unwrap());
+    assert_debug_redacted(&format!("{config:?}"));
+
+    let request = CreateCacheRequest {
+        keypair: KeypairConfig::Keypair(KEYPAIR.parse().unwrap()),
+        is_public: false,
+        store_dir: "/nix/store".to_string(),
+        priority: 41,
+        upstream_cache_key_names: Vec::new(),
+    };
+    assert_debug_redacted(&format!("{request:?}"));
+
+    let mut config = CacheConfig::blank();
+    config.keypair = Some(KeypairConfig::Keypair(KEYPAIR.parse().unwrap()));
+    assert_debug_redacted(&format!("{config:?}"));
 }
