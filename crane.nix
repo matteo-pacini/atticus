@@ -32,7 +32,11 @@ let
   ];
 
   src = lib.cleanSourceWith {
-    filter = name: type: !(type == "directory" && builtins.elem (baseNameOf name) ignoredPaths);
+    # Markdown files are not read by the build. Keeping them out of `src` stops
+    # a docs-only change from rebuilding every package.
+    filter = name: type:
+      !(type == "directory" && builtins.elem (baseNameOf name) ignoredPaths)
+      && !(type == "regular" && lib.hasSuffix ".md" name);
     src = lib.cleanSource ./.;
   };
 
