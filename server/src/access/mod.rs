@@ -5,3 +5,6 @@
 pub mod http;
 
 pub use attic_token::*;
+
+#[cfg(test)]
+mod tests;
