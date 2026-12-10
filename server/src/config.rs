@@ -1,16 +1,16 @@
 //! Server configuration.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use async_compression::Level as CompressionLevel;
 use attic_token::SignatureType;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use serde::{Deserialize, de};
+use serde::{Deserialize, de, de::IgnoredAny};
 use xdg::BaseDirectories;
 
 use crate::access::{
@@ -68,6 +68,11 @@ const ENV_DATABASE_URL: &str = "ATTICUS_SERVER_DATABASE_URL";
 
 /// Deprecated name of [`ENV_DATABASE_URL`].
 const ENV_DATABASE_URL_DEPRECATED: &str = "ATTIC_SERVER_DATABASE_URL";
+
+/// Unrecognized keys of a configuration table, collected with `#[serde(flatten)]`.
+///
+/// The values are discarded, so a mistyped secret is never kept.
+pub(crate) type UnknownKeys = BTreeMap<String, IgnoredAny>;
 
 /// Configuration for the Atticus Server.
 #[derive(Clone, Deserialize, derive_more::Debug)]
@@ -150,7 +155,9 @@ pub struct Config {
     pub garbage_collection: GarbageCollectionConfig,
 
     /// JSON Web Token.
-    #[serde(default = "Default::default")]
+    // No `default` here: serde deserializes a missing field through `Option`'s impl, so a
+    // missing `[jwt]` table reaches `JWTConfig`'s `TryFrom<Option<_>>` as `None` and falls
+    // back to the environment.
     pub jwt: JWTConfig,
 
     /// (Deprecated Stub)
@@ -165,29 +172,53 @@ pub struct Config {
 }
 
 /// JSON Web Token configuration.
+///
+/// If `[jwt.signing]` is not set, the signing configuration is read from the environment.
+/// Deserialization fails if it is set in neither.
 #[derive(Clone, Deserialize, derive_more::Debug)]
+#[serde(try_from = "Option<JWTConfigToml>")]
 pub struct JWTConfig {
     /// The `iss` claim of the JWT.
     ///
     /// If specified, received JWTs must have this claim, and its value must match this
     /// configuration.
-    #[serde(rename = "token-bound-issuer")]
-    #[serde(default = "Default::default")]
     pub token_bound_issuer: Option<String>,
 
     /// The `aud` claim of the JWT.
     ///
     /// If specified, received JWTs must have this claim, and must contain one of the configured
     /// values.
-    #[serde(rename = "token-bound-audiences")]
-    #[serde(default = "Default::default")]
     pub token_bound_audiences: Option<HashSet<String>>,
 
     /// JSON Web Token signing.
-    #[serde(rename = "signing")]
-    #[serde(default = "load_jwt_signing_config_from_env")]
     #[debug(skip)]
     pub signing_config: JWTSigningConfig,
+
+    /// Unrecognized keys in `[jwt]`.
+    unknown: UnknownKeys,
+}
+
+/// The `[jwt]` table as written in the configuration file.
+#[derive(Default, Deserialize)]
+struct JWTConfigToml {
+    /// See [`JWTConfig::token_bound_issuer`].
+    #[serde(rename = "token-bound-issuer")]
+    #[serde(default = "Default::default")]
+    token_bound_issuer: Option<String>,
+
+    /// See [`JWTConfig::token_bound_audiences`].
+    #[serde(rename = "token-bound-audiences")]
+    #[serde(default = "Default::default")]
+    token_bound_audiences: Option<HashSet<String>>,
+
+    /// See [`JWTConfig::signing_config`]. `None` falls back to the environment.
+    #[serde(rename = "signing")]
+    #[serde(default = "Default::default")]
+    signing_config: Option<JWTSigningConfig>,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
 /// JSON Web Token signing configuration.
@@ -216,6 +247,37 @@ pub enum JWTSigningConfig {
     HS256SignAndVerify(HS256Key),
 }
 
+impl Config {
+    /// Returns the unrecognized keys in nested tables, as dotted paths such as
+    /// `chunking.minimum-size`.
+    ///
+    /// These keys are ignored. Unrecognized top-level keys fail deserialization instead.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let storage = match &self.storage {
+            StorageConfig::Local(config) => config.unknown_keys(),
+            StorageConfig::S3(config) => config.unknown_keys(),
+        };
+        let tables = [
+            ("database", keys(&self.database.unknown)),
+            ("storage", storage),
+            ("chunking", keys(&self.chunking.unknown)),
+            ("compression", keys(&self.compression.unknown)),
+            ("garbage-collection", keys(&self.garbage_collection.unknown)),
+            ("jwt", keys(&self.jwt.unknown)),
+        ];
+
+        tables
+            .into_iter()
+            .flat_map(|(table, keys)| keys.into_iter().map(move |key| format!("{table}.{key}")))
+            .collect()
+    }
+}
+
+/// Returns the names in `unknown`.
+pub(crate) fn keys(unknown: &UnknownKeys) -> Vec<String> {
+    unknown.keys().cloned().collect()
+}
+
 impl From<JWTSigningConfig> for SignatureType {
     fn from(value: JWTSigningConfig) -> Self {
         match value {
@@ -227,17 +289,37 @@ impl From<JWTSigningConfig> for SignatureType {
 }
 
 /// Database connection configuration.
+///
+/// If `url` is not set, it is read from the environment. Deserialization fails if it is set
+/// in neither.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "DatabaseConfigToml")]
 pub struct DatabaseConfig {
     /// Connection URL.
-    #[serde(default = "load_database_url_from_env")]
     pub url: String,
 
     /// Whether to enable sending of periodic heartbeat queries.
     ///
     /// If enabled, a heartbeat query will be sent every minute.
-    #[serde(default = "default_db_heartbeat")]
     pub heartbeat: bool,
+
+    /// Unrecognized keys in `[database]`.
+    unknown: UnknownKeys,
+}
+
+/// The `[database]` table as written in the configuration file.
+#[derive(Deserialize)]
+struct DatabaseConfigToml {
+    /// See [`DatabaseConfig::url`]. `None` falls back to the environment.
+    url: Option<String>,
+
+    /// See [`DatabaseConfig::heartbeat`].
+    #[serde(default = "default_db_heartbeat")]
+    heartbeat: bool,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
 /// File storage configuration.
@@ -291,6 +373,10 @@ pub struct ChunkingConfig {
     /// The preferred maximum size of a chunk, in bytes.
     #[serde(rename = "max-size")]
     pub max_size: usize,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
 /// Compression configuration.
@@ -303,6 +389,10 @@ pub struct CompressionConfig {
     ///
     /// If unspecified, Atticus will choose a default one.
     pub level: Option<i32>,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
 /// Compression type.
@@ -346,17 +436,21 @@ pub struct GarbageCollectionConfig {
     #[serde(rename = "default-retention-period")]
     #[serde(with = "humantime_serde", default = "default_default_retention_period")]
     pub default_retention_period: Duration,
+
+    /// Unrecognized keys.
+    #[serde(flatten)]
+    unknown: UnknownKeys,
 }
 
-fn load_jwt_signing_config_from_env() -> JWTSigningConfig {
-    if let Some(config) = load_token_rs256_pubkey_from_env() {
-        config
-    } else if let Some(config) = load_token_rs256_secret_from_env() {
-        config
-    } else if let Some(config) = load_token_hs256_secret_from_env() {
-        config
+fn load_jwt_signing_config_from_env() -> Result<JWTSigningConfig> {
+    if let Some(config) = load_token_rs256_pubkey_from_env()? {
+        Ok(config)
+    } else if let Some(config) = load_token_rs256_secret_from_env()? {
+        Ok(config)
+    } else if let Some(config) = load_token_hs256_secret_from_env()? {
+        Ok(config)
     } else {
-        panic!(
+        bail!(
             "\n\
             You must configure JWT signing and verification inside your TOML \
             configuration by setting one of the following options in the \
@@ -487,62 +581,103 @@ fn read_non_empty_var(key: &str, deprecated_key: &str) -> Result<Option<String>>
     Ok(resolve_non_empty_env(key, deprecated_key, |k| env::var(k).ok()).emit())
 }
 
-fn load_token_hs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(
+fn load_token_hs256_secret_from_env() -> Result<Option<JWTSigningConfig>> {
+    let Some(s) = read_non_empty_var(
         ENV_TOKEN_HS256_SECRET_BASE64,
         ENV_TOKEN_HS256_SECRET_BASE64_DEPRECATED,
     )
-    .expect("HS256 environment cannot be read")?;
+    .context("HS256 environment cannot be read")?
+    else {
+        return Ok(None);
+    };
 
-    let secret = decode_token_hs256_secret_base64(&s).expect("HS256 secret cannot be decoded");
+    let secret = decode_token_hs256_secret_base64(&s).context("HS256 secret cannot be decoded")?;
 
-    Some(JWTSigningConfig::HS256SignAndVerify(secret))
+    Ok(Some(JWTSigningConfig::HS256SignAndVerify(secret)))
 }
 
-fn load_token_rs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(
+fn load_token_rs256_secret_from_env() -> Result<Option<JWTSigningConfig>> {
+    let Some(s) = read_non_empty_var(
         ENV_TOKEN_RS256_SECRET_BASE64,
         ENV_TOKEN_RS256_SECRET_BASE64_DEPRECATED,
     )
-    .expect("RS256 environment cannot be read")?;
+    .context("RS256 environment cannot be read")?
+    else {
+        return Ok(None);
+    };
 
-    let secret = decode_token_rs256_secret_base64(&s).expect("RS256 cannot be decoded");
+    let secret = decode_token_rs256_secret_base64(&s).context("RS256 cannot be decoded")?;
 
-    Some(JWTSigningConfig::RS256SignAndVerify(Box::new(secret)))
+    Ok(Some(JWTSigningConfig::RS256SignAndVerify(Box::new(secret))))
 }
 
-fn load_token_rs256_pubkey_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(
+fn load_token_rs256_pubkey_from_env() -> Result<Option<JWTSigningConfig>> {
+    let Some(s) = read_non_empty_var(
         ENV_TOKEN_RS256_PUBKEY_BASE64,
         ENV_TOKEN_RS256_PUBKEY_BASE64_DEPRECATED,
     )
-    .expect("RS256 pubkey environment cannot be read")?;
+    .context("RS256 pubkey environment cannot be read")?
+    else {
+        return Ok(None);
+    };
 
-    let pubkey = decode_token_rs256_pubkey_base64(&s).expect("RS256 pubkey cannot be decoded");
+    let pubkey = decode_token_rs256_pubkey_base64(&s).context("RS256 pubkey cannot be decoded")?;
 
-    Some(JWTSigningConfig::RS256VerifyOnly(pubkey))
+    Ok(Some(JWTSigningConfig::RS256VerifyOnly(pubkey)))
 }
 
-fn load_database_url_from_env() -> String {
+fn load_database_url_from_env() -> Result<String> {
     resolve_env(ENV_DATABASE_URL, ENV_DATABASE_URL_DEPRECATED, |key| {
         env::var(key).ok()
     })
     .emit()
-    .unwrap_or_else(|| {
-        panic!(
+    .with_context(|| {
+        format!(
             "Database URL must be specified in either database.url \
         or the {ENV_DATABASE_URL} environment."
         )
     })
 }
 
-impl Default for JWTConfig {
-    fn default() -> Self {
-        Self {
-            token_bound_issuer: None,
-            token_bound_audiences: None,
-            signing_config: load_jwt_signing_config_from_env(),
-        }
+impl TryFrom<Option<JWTConfigToml>> for JWTConfig {
+    type Error = String;
+
+    fn try_from(toml: Option<JWTConfigToml>) -> Result<Self, String> {
+        let JWTConfigToml {
+            token_bound_issuer,
+            token_bound_audiences,
+            signing_config,
+            unknown,
+        } = toml.unwrap_or_default();
+
+        let signing_config = match signing_config {
+            Some(config) => config,
+            None => load_jwt_signing_config_from_env().map_err(|e| format!("{e:#}"))?,
+        };
+
+        Ok(Self {
+            token_bound_issuer,
+            token_bound_audiences,
+            signing_config,
+            unknown,
+        })
+    }
+}
+
+impl TryFrom<DatabaseConfigToml> for DatabaseConfig {
+    type Error = String;
+
+    fn try_from(toml: DatabaseConfigToml) -> Result<Self, String> {
+        let url = match toml.url {
+            Some(url) => url,
+            None => load_database_url_from_env().map_err(|e| format!("{e:#}"))?,
+        };
+
+        Ok(Self {
+            url,
+            heartbeat: toml.heartbeat,
+            unknown: toml.unknown,
+        })
     }
 }
 
@@ -566,6 +701,7 @@ impl Default for CompressionConfig {
         Self {
             r#type: CompressionType::Zstd,
             level: None,
+            unknown: UnknownKeys::new(),
         }
     }
 }
@@ -586,6 +722,7 @@ impl Default for GarbageCollectionConfig {
         Self {
             interval: Duration::from_secs(43200),
             default_retention_period: Duration::ZERO,
+            unknown: UnknownKeys::new(),
         }
     }
 }
@@ -686,12 +823,30 @@ fn load_config_from_path(path: &Path) -> Result<Config> {
     tracing::info!("Using configurations: {:?}", path);
 
     let config = std::fs::read_to_string(path)?;
-    Ok(toml::from_str(&config)?)
+    parse_config(&config, &path.display().to_string())
 }
 
 fn load_config_from_str(s: &str) -> Result<Config> {
     tracing::info!("Using configurations from environment variable");
-    Ok(toml::from_str(s)?)
+    parse_config(s, "the configuration from the environment")
+}
+
+/// Parses a configuration, printing a warning to stderr for each unrecognized key.
+///
+/// `source` names where the configuration came from, for the warnings.
+fn parse_config(s: &str, source: &str) -> Result<Config> {
+    let config: Config = toml::from_str(s)?;
+    for key in config.unknown_keys() {
+        eprintln!("{}", unknown_key_warning(&key, source));
+    }
+    Ok(config)
+}
+
+fn unknown_key_warning(key: &str, source: &str) -> String {
+    format!(
+        "warning: ignoring unknown key `{key}` in {source}; \
+        unknown keys will be rejected in a future version"
+    )
 }
 
 /// Loads the configuration in the standard order.
@@ -751,110 +906,4 @@ pub fn get_deprecated_xdg_data_path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    const NEW: &str = "ATTICUS_SERVER_TEST";
-    const OLD: &str = "ATTIC_SERVER_TEST";
-
-    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let vars: HashMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        move |key| vars.get(key).cloned()
-    }
-
-    fn deprecated(old: &str, new: &str) -> Option<String> {
-        Some(format!(
-            "warning: {old} is deprecated and will be removed in a future version; use {new} instead"
-        ))
-    }
-
-    fn ignored(old: &str, new: &str) -> Option<String> {
-        Some(format!(
-            "warning: ignoring {old} because {new} is set; {old} is deprecated and will be removed in a future version"
-        ))
-    }
-
-    fn resolved(value: Option<&str>, warning: Option<String>) -> Resolved<String> {
-        Resolved {
-            value: value.map(str::to_string),
-            warning,
-        }
-    }
-
-    #[test]
-    fn test_resolve_env() {
-        let resolve = |vars| resolve_env(NEW, OLD, lookup(vars));
-
-        assert_eq!(resolve(&[(NEW, "new")]), resolved(Some("new"), None));
-        assert_eq!(
-            resolve(&[(OLD, "old")]),
-            resolved(Some("old"), deprecated(OLD, NEW))
-        );
-        assert_eq!(
-            resolve(&[(NEW, "new"), (OLD, "old")]),
-            resolved(Some("new"), ignored(OLD, NEW))
-        );
-        assert_eq!(resolve(&[]), resolved(None, None));
-        assert_eq!(resolve(&[(NEW, "")]), resolved(Some(""), None));
-        assert_eq!(
-            resolve(&[(NEW, ""), (OLD, "old")]),
-            resolved(Some(""), ignored(OLD, NEW))
-        );
-    }
-
-    #[test]
-    fn test_resolve_non_empty_env() {
-        let resolve = |vars| resolve_non_empty_env(NEW, OLD, lookup(vars));
-
-        assert_eq!(resolve(&[(NEW, "new")]), resolved(Some("new"), None));
-        assert_eq!(
-            resolve(&[(OLD, "old")]),
-            resolved(Some("old"), deprecated(OLD, NEW))
-        );
-        assert_eq!(
-            resolve(&[(NEW, "new"), (OLD, "old")]),
-            resolved(Some("new"), ignored(OLD, NEW))
-        );
-        assert_eq!(resolve(&[]), resolved(None, None));
-        assert_eq!(resolve(&[(NEW, "")]), resolved(None, None));
-        assert_eq!(
-            resolve(&[(NEW, ""), (OLD, "old")]),
-            resolved(Some("old"), deprecated(OLD, NEW))
-        );
-    }
-
-    #[test]
-    fn test_resolve_config_path() {
-        let new = Path::new("/config/atticus/server.toml");
-        let old = Path::new("/config/attic/server.toml");
-        let resolve =
-            |existing: &[&Path]| resolve_config_path(new, old, |path| existing.contains(&path));
-        let path_resolved = |value: &Path, warning| Resolved {
-            value: Some(value.to_owned()),
-            warning,
-        };
-        let (new_str, old_str) = (new.to_str().unwrap(), old.to_str().unwrap());
-
-        assert_eq!(resolve(&[new]), path_resolved(new, None));
-        assert_eq!(
-            resolve(&[old]),
-            path_resolved(old, deprecated(old_str, new_str))
-        );
-        assert_eq!(
-            resolve(&[new, old]),
-            path_resolved(new, ignored(old_str, new_str))
-        );
-        assert_eq!(
-            resolve(&[]),
-            Resolved {
-                value: None,
-                warning: None
-            }
-        );
-    }
-}
+mod tests;
