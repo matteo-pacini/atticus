@@ -20,6 +20,8 @@ use axum::response::Response;
 use serde::Serialize;
 use tokio::sync::watch;
 
+pub mod child;
+
 /// A request received by a [`FakeServer`].
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {

@@ -17,6 +17,9 @@ use crate::config::Config;
 use crate::nix_config::NixConfig;
 use crate::nix_netrc::NixNetrc;
 
+#[cfg(test)]
+mod tests;
+
 /// Atticus binary cache client.
 #[derive(Debug, Parser)]
 #[clap(name = "atticus")]
