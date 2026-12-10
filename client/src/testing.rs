@@ -235,4 +235,6 @@ impl Drop for InFlight<'_> {
     }
 }
 
+pub mod store;
+
 mod tests;
