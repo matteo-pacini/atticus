@@ -11,7 +11,7 @@ let
 in stdenv.mkDerivation {
   inherit colorizedHelp;
 
-  name = "attic-book";
+  name = "atticus-book";
 
   src = nix-gitignore.gitignoreSource [] ./.;
 
@@ -24,13 +24,13 @@ in stdenv.mkDerivation {
       if [[ -n "$colorizedHelp" ]]; then
           cat "$colorizedHelp/$command.md" >> src/reference/$command-cli.md
       else
-          echo "Error: No attic executable passed to the builder" >> src/reference/$command-cli.md
+          echo "Error: No atticus executable passed to the builder" >> src/reference/$command-cli.md
       fi
     }
 
-    emitColorizedHelp attic
-    emitColorizedHelp atticd
-    emitColorizedHelp atticadm
+    emitColorizedHelp atticus
+    emitColorizedHelp atticusd
+    emitColorizedHelp atticusadm
 
     mdbook build -d ./build
     cp -r ./build $out

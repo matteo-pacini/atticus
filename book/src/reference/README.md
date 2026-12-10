@@ -1,7 +1,7 @@
 # Reference
 
-This section contains detailed listings of options and parameters accepted by Attic:
+This section contains detailed listings of options and parameters accepted by Atticus:
 
-- [`attic` CLI](./attic-cli.md)
-- [`atticd` CLI](./atticd-cli.md)
-- [`atticadm` CLI](./atticadm-cli.md)
+- [`atticus` CLI](./atticus-cli.md)
+- [`atticusd` CLI](./atticusd-cli.md)
+- [`atticusadm` CLI](./atticusadm-cli.md)

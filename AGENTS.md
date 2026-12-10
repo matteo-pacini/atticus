@@ -23,14 +23,14 @@ built and packaged with Nix (flake-parts + crane).
 | Crate | Path | Produces | Notes |
 |---|---|---|---|
 | `attic` | `attic/` | library | Shared types (`api/`), chunking, hashing, signing, Nix store FFI (`nix_store/`). Must stay wasm32-buildable with `--no-default-features -F chunking -F io`. |
-| `attic-client` | `client/` | `attic` | CLI: login, use, push, cache, watch-store. |
-| `attic-server` | `server/` | `atticd`, `atticadm` | axum 0.8, SeaORM 2.0 (SQLite/PostgreSQL), storage `local`/`s3`. |
+| `attic-client` | `client/` | `atticus` | CLI: login, use, push, cache, watch-store. |
+| `attic-server` | `server/` | `atticusd`, `atticusadm` | axum 0.8, SeaORM 2.0 (SQLite/PostgreSQL), storage `local`/`s3`. |
 | `attic-token` | `token/` | library | JWT tokens. Must stay wasm32-buildable. |
 
 Other directories:
 
 - `integration-tests/`: NixOS VM tests.
-- `nixos/atticd.nix`: the NixOS module.
+- `nixos/atticusd.nix`: the NixOS module (`nixos/atticd.nix` is a deprecated shim that imports it).
 - `book/`: the mdBook docs.
 - `flake/` and `crane.nix`: Nix packaging.
 
@@ -58,7 +58,7 @@ dependencies, which makes it slower.
 Slower checks, for changes that warrant them:
 
 - Build the packages exactly as CI does:
-  `nix build -L .#attic .#attic-client .#attic-server`.
+  `nix build -L .#atticus .#atticus-client .#atticus-server`.
 - Run the unit tests against one Nix version, the way CI does:
   `just ci-unit-tests default`. On a cold Nix store this takes 10-20 min. The
   recipe exits non-zero if any test binary fails.
@@ -71,7 +71,7 @@ Slower checks, for changes that warrant them:
     `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
-    `client` push/pull, or `nixos/atticd.nix`. These areas have no unit tests
+    `client` push/pull, or `nixos/atticusd.nix`. These areas have no unit tests
     (see Coverage).
 
 ## Tests
@@ -123,8 +123,10 @@ VM test.
   are declared as `fn …(…) -> impl Future<Output = …> + Send`, as in
   `AtticDatabase`. The only exception is SeaORM migrations, which keep
   `#[async_trait::async_trait]` because `MigrationTrait` requires it.
-- **Logging.** Use `tracing`. Server hot paths use
-  `#[instrument(skip_all, …)]`.
+- **Logging.** Use `tracing` for runtime logs. Server hot paths use
+  `#[instrument(skip_all, …)]`. Deprecation warnings use `eprintln!` so they
+  are always visible: without `RUST_LOG`, `atticusd`'s filter shows only
+  errors, and `atticusadm` installs no subscriber.
 - **Crate-root lints.** Every crate root carries the same lint block. Note that
   it denies `deprecated`, so a dependency bump that deprecates an API breaks the
   build.
@@ -151,13 +153,13 @@ VM test.
 - **Server config.**
   - `Config` is `deny_unknown_fields`.
   - When you add or rename a key, update `server/src/config-template.toml` (the
-    first-run output) and check `nixos/atticd.nix`, which validates the config
-    with `atticd --mode check-config` at build time.
+    first-run output) and check `nixos/atticusd.nix`, which validates the config
+    with `atticusd --mode check-config` at build time.
 - **Shared API types.** Types in `attic/src/api/` are used by both client and
   server, and must still build for wasm32. Run `just ci-build-wasm` after
   changing them.
 - **CLI docs.** The book generates CLI reference pages from `--help` output. A
-  new or renamed `attic`/`atticadm` subcommand has to be added to the list in
+  new or renamed `atticus`/`atticusadm` subcommand has to be added to the list in
   `book/colorized-help.nix`. Don't hand-edit `book/src/reference/*-cli.md`.
 - **Cargo.lock.** It needs no Nix-side update: crane reads `Cargo.lock`
   directly, and there is no `cargoHash`.

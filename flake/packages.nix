@@ -74,35 +74,41 @@ in
         };
 
         packages = {
-          default = self'.packages.attic;
+          default = self'.packages.atticus;
 
-          inherit (cranePkgs)
-            attic
-            attic-client
-            attic-server
-          ;
+          atticus = cranePkgs.attic;
+          atticus-client = cranePkgs.attic-client;
+          atticus-server = cranePkgs.attic-server;
 
-          attic-static = cranePkgsStatic.attic;
-          attic-client-static = cranePkgsStatic.attic-client;
-          attic-server-static = cranePkgsStatic.attic-server;
+          atticus-static = cranePkgsStatic.attic;
+          atticus-client-static = cranePkgsStatic.attic-client;
+          atticus-server-static = cranePkgsStatic.attic-server;
+
+          # Deprecated aliases
+          attic = self'.packages.atticus;
+          attic-client = self'.packages.atticus-client;
+          attic-server = self'.packages.atticus-server;
+          attic-static = self'.packages.atticus-static;
+          attic-client-static = self'.packages.atticus-client-static;
+          attic-server-static = self'.packages.atticus-server-static;
 
           attic-ci-installer = pkgs.callPackage ../ci-installer.nix {
             inherit self;
           };
 
           book = pkgs.callPackage ../book {
-            attic = self'.packages.attic;
+            attic = self'.packages.atticus;
           };
         };
       }
 
       (lib.mkIf pkgs.stdenv.isLinux {
         packages = {
-          attic-server-image = pkgs.dockerTools.buildImage {
-            name = "attic-server";
+          atticus-server-image = pkgs.dockerTools.buildImage {
+            name = "atticus-server";
             tag = "main";
             copyToRoot = [
-              self'.packages.attic-server
+              self'.packages.atticus-server
 
               # Debugging utilities for `fly ssh console`
               pkgs.busybox
@@ -111,24 +117,30 @@ in
               pkgs.dockerTools.fakeNss
             ];
             config = {
-              Entrypoint = [ "/bin/atticd" ];
+              Entrypoint = [ "/bin/atticusd" ];
               Env = [
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];
             };
           };
+
+          # Deprecated alias
+          attic-server-image = self'.packages.atticus-server-image;
         };
       })
 
       (lib.mkIf (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         packages = {
-          attic-server-image-aarch64 = let
+          atticus-server-image-aarch64 = let
             eval = evalCross {
               system = "aarch64-linux";
               pkgs = pkgs.pkgsCross.aarch64-multiplatform;
             };
 
-          in eval.config.packages.attic-server-image;
+          in eval.config.packages.atticus-server-image;
+
+          # Deprecated alias
+          attic-server-image-aarch64 = self'.packages.atticus-server-image-aarch64;
         };
       })
     ]);

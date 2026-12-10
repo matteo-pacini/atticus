@@ -1,15 +1,16 @@
 //! Client configurations.
 //!
-//! Configuration files are stored under `$XDG_CONFIG_HOME/attic/config.toml`.
+//! Configuration files are stored under `$XDG_CONFIG_HOME/atticus/config.toml`,
+//! with `$XDG_CONFIG_HOME/attic/config.toml` read as a deprecated fallback.
 //! We automatically write modified configurations back for a good end-user
-//! experience (e.g., `attic login`).
+//! experience (e.g., `atticus login`).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions, Permissions, read_to_string};
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,15 @@ use crate::cache::{CacheName, CacheRef, ServerName};
 
 /// Application prefix in XDG base directories.
 ///
-/// This will be concatenated into `$XDG_CONFIG_HOME/attic`.
-const XDG_PREFIX: &str = "attic";
+/// This will be concatenated into `$XDG_CONFIG_HOME/atticus`.
+const XDG_PREFIX: &str = "atticus";
+
+/// Deprecated application prefix in XDG base directories, still read if
+/// no configuration exists under [`XDG_PREFIX`].
+const XDG_PREFIX_DEPRECATED: &str = "attic";
+
+/// Name of the configuration file inside the XDG prefix.
+const CONFIG_FILE: &str = "config.toml";
 
 /// The permission the configuration file should have.
 const FILE_MODE: u32 = 0o600;
@@ -218,9 +226,96 @@ impl<'a> Drop for ConfigWriteGuard<'a> {
     }
 }
 
+/// Returns the configuration file to load and write back to.
+///
+/// `$XDG_CONFIG_HOME/atticus/config.toml` is used if it exists, otherwise
+/// `$XDG_CONFIG_HOME/attic/config.toml` if that exists, with a deprecation
+/// warning on stderr either way when the latter exists. If neither exists,
+/// the directory for the former is created and its path returned.
 fn get_config_path() -> Result<PathBuf> {
     let xdg_dirs = BaseDirectories::with_prefix(XDG_PREFIX);
-    let config_path = xdg_dirs.place_config_file("config.toml")?;
+
+    // `get_config_file` creates nothing, so probing leaves no empty
+    // directories behind.
+    if let (Some(new), Some(old)) = (
+        xdg_dirs.get_config_file(CONFIG_FILE),
+        BaseDirectories::with_prefix(XDG_PREFIX_DEPRECATED).get_config_file(CONFIG_FILE),
+    ) {
+        let (path, warning) = resolve_config_path(&new, &old, Path::exists);
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        if let Some(path) = path {
+            return Ok(path);
+        }
+    }
+
+    let config_path = xdg_dirs.place_config_file(CONFIG_FILE)?;
 
     Ok(config_path)
+}
+
+/// Chooses between the current (`new`) and deprecated (`old`) config file.
+///
+/// Returns the existing file to use, or `None` if neither exists, along with
+/// a deprecation warning to print, if any. `new` wins when both exist.
+fn resolve_config_path(
+    new: &Path,
+    old: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> (Option<PathBuf>, Option<String>) {
+    match (exists(new), exists(old)) {
+        (true, false) => (Some(new.to_owned()), None),
+        (true, true) => (
+            Some(new.to_owned()),
+            Some(format!(
+                "warning: ignoring {old} because {new} is set; {old} is deprecated and will be removed in a future version",
+                old = old.display(),
+                new = new.display(),
+            )),
+        ),
+        (false, true) => (
+            Some(old.to_owned()),
+            Some(format!(
+                "warning: {old} is deprecated and will be removed in a future version; use {new} instead",
+                old = old.display(),
+                new = new.display(),
+            )),
+        ),
+        (false, false) => (None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_config_path() {
+        let new = Path::new("/c/atticus/config.toml");
+        let old = Path::new("/c/attic/config.toml");
+
+        assert_eq!(
+            resolve_config_path(new, old, |p| p == new),
+            (Some(new.to_owned()), None),
+        );
+
+        assert_eq!(
+            resolve_config_path(new, old, |p| p == old),
+            (
+                Some(old.to_owned()),
+                Some("warning: /c/attic/config.toml is deprecated and will be removed in a future version; use /c/atticus/config.toml instead".to_string()),
+            ),
+        );
+
+        assert_eq!(
+            resolve_config_path(new, old, |_| true),
+            (
+                Some(new.to_owned()),
+                Some("warning: ignoring /c/attic/config.toml because /c/atticus/config.toml is set; /c/attic/config.toml is deprecated and will be removed in a future version".to_string()),
+            ),
+        );
+
+        assert_eq!(resolve_config_path(new, old, |_| false), (None, None));
+    }
 }
