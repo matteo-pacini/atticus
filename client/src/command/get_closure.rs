@@ -6,6 +6,9 @@ use clap::Parser;
 use crate::cli::Opts;
 use attic::nix_store::NixStore;
 
+#[cfg(test)]
+mod tests;
+
 /// Returns the closure of a store path (test).
 ///
 /// This is similar to `nix-store -qR`.

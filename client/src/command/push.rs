@@ -14,6 +14,9 @@ use crate::config::Config;
 use crate::push::{PushConfig, PushSessionConfig, Pusher};
 use attic::nix_store::NixStore;
 
+#[cfg(test)]
+mod tests;
+
 /// Push closures to a binary cache.
 #[derive(Debug, Parser)]
 pub struct Push {
