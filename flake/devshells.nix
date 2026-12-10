@@ -33,10 +33,13 @@ in
   config = {
     perSystem = { self', pkgs, config, ... }: let
       cfg = config.attic.devshell;
+      toolchain = config.attic.toolchain pkgs;
     in {
       attic.devshell.packageSets = with pkgs; {
-        rustc = lib.optionals (config.attic.toolchain == null) [
+        rustc = if config.attic.toolchain == null then [
           rustc
+        ] else [
+          toolchain
         ];
 
         rust = [
@@ -48,10 +51,10 @@ in
           tokio-console
         ];
 
-        linters = [
+        linters = lib.optionals (config.attic.toolchain == null) [
           clippy
           rustfmt
-
+        ] ++ [
           editorconfig-checker
         ];
 
@@ -88,7 +91,9 @@ in
         env = {
           ATTICUS_DISTRIBUTOR = toplevel.config.attic.distributor;
 
-          RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
+          RUST_SRC_PATH = if config.attic.toolchain == null
+            then pkgs.rustPlatform.rustLibSrc
+            else "${toolchain}/lib/rustlib/src/rust/library";
 
           NIX_PATH = "nixpkgs=${pkgs.path}";
 

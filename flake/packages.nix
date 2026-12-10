@@ -33,8 +33,17 @@ in
     perSystem = mkPerSystemOption {
       options.attic = {
         toolchain = mkOption {
-          type = types.nullOr types.package;
+          type = types.nullOr (types.functionTo types.package);
           default = null;
+          description = ''
+            A function from a package set to the Rust toolchain to build and
+            develop with. It is called with each package set the build uses
+            (native, static, cross), and must return one package providing
+            `rustc`, `cargo`, `clippy` and `rustfmt` for that package set's
+            target, with the standard library source at
+            `lib/rustlib/src/rust/library`. null uses nixpkgs' default
+            toolchain.
+          '';
         };
         extraPackageArgs = mkOption {
           type = types.attrsOf types.anything;
@@ -51,7 +60,7 @@ in
         inputs.crane.mkLib
         (craneLib:
           if perSystemConfig.attic.toolchain == null then craneLib
-          else craneLib.overrideToolchain config.attic.toolchain
+          else craneLib.overrideToolchain perSystemConfig.attic.toolchain
         )
       ];
     in pkgs.callPackage ../crane.nix {
