@@ -211,6 +211,7 @@ jobs:
           nix-version: ${{ matrix.quick-install }}
       # Runs every test binary even after one fails, then fails if any did.
       - name: Run unit tests
+        id: unit-tests
         shell: bash
         env:
           NIX_KEY: ${{ matrix.nix }}
@@ -223,6 +224,32 @@ jobs:
             "$test" || status=1
           done
           exit "$status"
+      # Unexplained SIGBUS in the attic test binary: print the disk, memory
+      # and kernel state, then rerun each binary under gdb so a crash shows
+      # the signal, the faulting address's mapping and every thread's stack.
+      - name: Diagnose failed unit tests
+        if: failure() && steps.unit-tests.outcome == 'failure' && runner.os == 'Linux'
+        shell: bash
+        env:
+          NIX_KEY: ${{ matrix.nix }}
+        run: |
+          set +e -x
+          df -h
+          df -i
+          free -m
+          ls -la /dev/shm
+          sudo losetup -a
+          sudo btrfs filesystem usage /nix
+          sudo dmesg | tail -n 100
+          system=$(nix-instantiate --eval -E 'builtins.currentSystem')
+          tests=$(nix build .#internalMatrix."$system".\""$NIX_KEY"\".attic-tests --no-link --print-out-paths)
+          for test in "$tests"/bin/*; do
+            # shellcheck disable=SC2016 # $_siginfo is a gdb variable
+            nix shell --inputs-from . nixpkgs#gdb -c gdb -q -batch \
+              -ex run -ex 'p $_siginfo' -ex 'info proc mappings' -ex 'thread apply all bt' \
+              --args "$test"
+          done
+          sudo dmesg | tail -n 20
 
   vm-tests:
     name: vm-tests (${{ matrix.set }})
