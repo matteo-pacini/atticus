@@ -15,6 +15,7 @@ use attic_server::config;
 
 /// Nix binary cache server.
 #[derive(Debug, Parser)]
+#[clap(name = "atticusd")]
 #[clap(version, author = "Zhaofeng Li <hello@zhaofeng.li>")]
 #[clap(propagate_version = true)]
 struct Opts {
@@ -169,8 +170,8 @@ fn init_logging(tokio_console: bool) {
 
 fn dump_version() {
     #[cfg(debug_assertions)]
-    eprintln!("Attic Server {} (debug)", env!("CARGO_PKG_VERSION"));
+    eprintln!("Atticus Server {} (debug)", env!("CARGO_PKG_VERSION"));
 
     #[cfg(not(debug_assertions))]
-    eprintln!("Attic Server {} (release)", env!("CARGO_PKG_VERSION"));
+    eprintln!("Atticus Server {} (release)", env!("CARGO_PKG_VERSION"));
 }
