@@ -1,16 +1,19 @@
 pub mod entity;
 pub mod migration;
 
+#[cfg(test)]
+mod tests;
+
 use std::future::Future;
 use std::ops::Deref;
 
 use anyhow::anyhow;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::entity::Iterable as EnumIterable;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{JoinType, QueryOrder, QuerySelect, QueryTrait};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
+use sea_orm::{ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
 use tokio::task;
 
 use crate::error::{ErrorKind, ServerError, ServerResult};
@@ -30,6 +33,15 @@ const SELECT_CACHE: &str = "C_";
 const SELECT_NAR: &str = "N_";
 const SELECT_CHUNK: &str = "CH_";
 const SELECT_CHUNKREF: &str = "CHR_";
+
+/// The minimum interval between two writes of an object's `last_accessed_at`.
+///
+/// Without it, every download of a popular object is a database write. On
+/// SQLite, that write rate makes the WAL reach its auto-checkpoint threshold
+/// often, and each checkpoint stalls all requests on the single connection.
+/// The timestamp only feeds time-based garbage collection, whose retention
+/// periods are measured in days, so this loss of precision is harmless.
+const LAST_ACCESSED_GRANULARITY: ChronoDuration = ChronoDuration::seconds(60);
 
 pub trait AtticDatabase: Send + Sync {
     /// Retrieves an object in a binary cache by its store path hash, returning all its
@@ -313,15 +325,31 @@ impl AtticDatabase for DatabaseConnection {
 
     async fn bump_object_last_accessed(&self, object_id: i64) -> ServerResult<()> {
         let now = Utc::now();
+        let stale_before = now - LAST_ACCESSED_GRANULARITY;
 
-        Object::update(object::ActiveModel {
-            id: Set(object_id),
-            last_accessed_at: Set(Some(now)),
-            ..Default::default()
-        })
-        .exec(self)
-        .await
-        .map_err(ServerError::database_error)?;
+        let update = Object::update_many()
+            .col_expr(object::Column::LastAccessedAt, Expr::value(now))
+            .filter(object::Column::Id.eq(object_id))
+            .filter(
+                object::Column::LastAccessedAt
+                    .is_null()
+                    .or(object::Column::LastAccessedAt.lt(stale_before)),
+            )
+            .exec(self)
+            .await
+            .map_err(ServerError::database_error)?;
+
+        // No row updated means either a recent bump or a missing object, and
+        // only the latter is an error.
+        if update.rows_affected == 0
+            && Object::find_by_id(object_id)
+                .one(self)
+                .await
+                .map_err(ServerError::database_error)?
+                .is_none()
+        {
+            return Err(ServerError::database_error(DbErr::RecordNotUpdated));
+        }
 
         Ok(())
     }
