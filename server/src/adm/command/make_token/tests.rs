@@ -6,6 +6,7 @@ use clap::Parser;
 use clap::error::ErrorKind;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use uuid::{Uuid, Version};
 
 use super::{MakeToken, build_token, output};
 use crate::{Command, Opts};
@@ -107,7 +108,7 @@ fn dump_claims_lists_each_pattern_once() {
         let at = claims[claim].as_i64().unwrap();
         assert!((before..=after).contains(&at), "{claim} = {at}");
     }
-    for claim in ["jti", "iss", "aud"] {
+    for claim in ["iss", "aud"] {
         assert!(claims.get(claim).is_none(), "unexpected {claim}");
     }
 }
@@ -182,4 +183,29 @@ fn overflowing_validity_is_an_error() {
     let sub = parse(&["--sub", "alice", "--validity", "1000000000y"]).unwrap();
     assert!(build_token(&sub).is_err());
     assert!(output(&sub, &dummy_config()).is_err());
+}
+
+#[test]
+fn tokens_get_a_random_uuid_jti() {
+    let args = parse(&["--sub", "alice", "--validity", "1h", "--pull", "prod"]).unwrap();
+
+    let first = build_token(&args).unwrap();
+    let second = build_token(&args).unwrap();
+
+    let jti = first.jwt_id().unwrap();
+    assert_eq!(
+        Uuid::parse_str(jti).unwrap().get_version(),
+        Some(Version::Random)
+    );
+    assert_ne!(Some(jti), second.jwt_id());
+}
+
+#[test]
+fn dumped_claims_show_the_jti() {
+    let args = parse(&["--sub", "alice", "--validity", "1h", "--dump-claims"]).unwrap();
+    let token = build_token(&args).unwrap();
+
+    let claims = serde_json::to_value(token.opaque_claims()).unwrap();
+    assert_eq!(claims["jti"].as_str(), token.jwt_id());
+    assert_eq!(claims["sub"], "alice");
 }
