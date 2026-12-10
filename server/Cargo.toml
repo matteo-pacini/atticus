@@ -77,7 +77,7 @@ features = [
 [dependencies.sea-orm]
 version = "2.0.0-rc.41"
 features = [
-  "runtime-tokio-rustls",
+  "runtime-tokio",
   "macros",
   "sqlx-postgres",
   "sqlx-sqlite",
@@ -90,6 +90,15 @@ features = [
 
 [dependencies.sea-orm-migration]
 version = "2.0.0-rc.41"
+
+# TLS backend for sea-orm's Postgres connections: rustls with aws-lc-rs,
+# which supports the X25519MLKEM768 hybrid key exchange (ring does not).
+# sea-orm's `runtime-tokio-rustls` would select ring instead. Trust roots
+# are webpki-roots plus the database URL's `sslrootcert`.
+[dependencies.sqlx]
+version = "0.9.1"
+default-features = false
+features = ["tls-rustls-aws-lc-rs"]
 
 [dependencies.tokio]
 version = "1.46.1"
