@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use chrono::{TimeDelta, Utc};
 use sea_orm::sea_query::Query;
 use sea_orm::{
@@ -28,10 +30,18 @@ async fn total_changes(db: &DatabaseConnection) -> i64 {
     row.try_get("", "n").unwrap()
 }
 
-/// Creates a migrated database holding one cache, one NAR and one object, and
-/// returns it with the object's ID.
+/// Creates a migrated in-memory database holding one cache, one NAR and one
+/// object, and returns it with the object's ID.
 async fn database_with_object() -> (DatabaseConnection, i64) {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    database_with_object_at("sqlite::memory:").await
+}
+
+/// Like [`database_with_object`], on the empty database at `url`.
+///
+/// The cache is `test`, the NAR is `Valid` with ID 1 and no chunks, and the
+/// object's store path hash is [`object_hash`].
+async fn database_with_object_at(url: &str) -> (DatabaseConnection, i64) {
+    let db = Database::connect(url).await.unwrap();
     Migrator::up(&db, None).await.unwrap();
 
     let cache = Cache::insert(cache::ActiveModel {
@@ -757,4 +767,285 @@ async fn run_migrations_creates_the_schema() {
 
     // Running them again is a no-op.
     crate::run_migrations(config).await.unwrap();
+}
+
+/// Returns the store path hash of the object that [`database_with_object`]
+/// creates.
+fn object_hash() -> StorePathHash {
+    StorePathHash::new("0".repeat(32)).unwrap()
+}
+
+/// Looks up the object that [`database_with_object`] creates.
+async fn lookup(
+    db: &DatabaseConnection,
+    include_chunks: bool,
+) -> ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)> {
+    db.find_object_and_chunks_by_store_path_hash(
+        &cache_name("test"),
+        &object_hash(),
+        include_chunks,
+    )
+    .await
+}
+
+/// Returns the HTTP status a client would get for `result`'s error.
+fn status<T: std::fmt::Debug>(result: ServerResult<T>) -> StatusCode {
+    result.unwrap_err().into_response().status()
+}
+
+/// Returns the IDs of `chunks`, `None` for a missing one.
+fn chunk_ids(chunks: &[Option<ChunkModel>]) -> Vec<Option<i64>> {
+    chunks.iter().map(|c| c.as_ref().map(|c| c.id)).collect()
+}
+
+/// Inserts a `Valid` chunk for each of `ids`.
+async fn seed_chunks(db: &impl ConnectionTrait, ids: &[i64]) {
+    for id in ids {
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO chunk
+                (id, state, chunk_hash, chunk_size, compression, remote_file, remote_file_id,
+                 holders_count, created_at)
+            VALUES ({id}, 'V', 'sha256:{id}', 1, 'none', '{{"Local":{{"name":"{id}"}}}}',
+                '{id}', 0, CURRENT_TIMESTAMP)"#
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+/// The lookup returns the NAR's chunks in `seq` order, with a deleted chunk
+/// as `None`, and no chunks unless asked. A chunk count that differs from
+/// the NAR's is an error.
+#[tokio::test]
+async fn object_lookup_returns_chunks_in_order() {
+    let (db, _) = database_with_object().await;
+    seed_chunks(&db, &[1, 2]).await;
+    db.execute_unprepared(
+        r#"
+        UPDATE nar SET num_chunks = 3;
+        UPDATE object SET "references" = '["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep"]';
+        INSERT INTO chunkref (nar_id, seq, chunk_id) VALUES (1, 2, 1), (1, 0, 2), (1, 1, NULL);
+        "#,
+    )
+    .await
+    .unwrap();
+
+    let (object, cache, nar, chunks) = lookup(&db, true).await.unwrap();
+    assert_eq!(
+        object.references.0,
+        ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep"]
+    );
+    assert_eq!(cache.name, "test");
+    assert_eq!(nar.id, 1);
+    assert_eq!(chunk_ids(&chunks), [Some(2), None, Some(1)]);
+
+    let (_, _, _, chunks) = lookup(&db, false).await.unwrap();
+    assert!(chunks.is_empty());
+
+    db.execute_unprepared("UPDATE nar SET num_chunks = 4")
+        .await
+        .unwrap();
+    assert_eq!(
+        status(lookup(&db, true).await),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+/// A chunk that is not `Valid` is left out of the NAR's chunks: the lookup
+/// fails with a wrong chunk count, or, if no chunk is left, as absent.
+#[tokio::test]
+async fn object_lookup_skips_chunks_that_are_not_valid() {
+    let (db, _) = database_with_object().await;
+    seed_chunks(&db, &[1, 2]).await;
+    db.execute_unprepared(
+        "UPDATE nar SET num_chunks = 2;
+        UPDATE chunk SET state = 'D' WHERE id = 2;
+        INSERT INTO chunkref (nar_id, seq, chunk_id) VALUES (1, 0, 1), (1, 1, 2);",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status(lookup(&db, true).await),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    db.execute_unprepared(
+        "UPDATE nar SET num_chunks = 1;
+        DELETE FROM chunkref WHERE seq = 0;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status(lookup(&db, true).await), StatusCode::NOT_FOUND);
+}
+
+/// The object's metadata is read as one row, and each chunk row holds only
+/// the chunk's columns.
+#[tokio::test]
+async fn object_lookup_reads_metadata_once() {
+    let (db, _) = database_with_object().await;
+    seed_chunks(&db, &[1, 2, 3]).await;
+    db.execute_unprepared(
+        "UPDATE nar SET num_chunks = 3;
+        INSERT INTO chunkref (nar_id, seq, chunk_id) VALUES (1, 0, 1), (1, 1, 2), (1, 2, 3);",
+    )
+    .await
+    .unwrap();
+
+    let metadata = db
+        .query_all_raw(build_cache_object_nar_query().build(DbBackend::Sqlite))
+        .await
+        .unwrap();
+    assert_eq!(metadata.len(), 1);
+
+    let chunks = db
+        .query_all_raw(build_nar_chunks_query(1).build(DbBackend::Sqlite))
+        .await
+        .unwrap();
+    assert_eq!(chunks.len(), 3);
+    for row in &chunks {
+        for column in row.column_names() {
+            assert!(column.starts_with(SELECT_CHUNK), "{column}");
+        }
+    }
+}
+
+/// A NAR without chunk rows can be described but not downloaded.
+#[tokio::test]
+async fn object_lookup_without_chunkrefs_is_absent() {
+    let (db, _) = database_with_object().await;
+
+    for num_chunks in [0, 2] {
+        db.execute_unprepared(&format!("UPDATE nar SET num_chunks = {num_chunks}"))
+            .await
+            .unwrap();
+        lookup(&db, false).await.unwrap();
+        assert_eq!(
+            status(lookup(&db, true).await),
+            StatusCode::NOT_FOUND,
+            "num_chunks = {num_chunks}"
+        );
+    }
+}
+
+/// An object is not found under another hash or cache, through a NAR that is
+/// not `Valid`, or in a deleted cache.
+#[tokio::test]
+async fn object_lookup_of_absent_object() {
+    let (db, _) = database_with_object().await;
+    seed_chunks(&db, &[1]).await;
+    db.execute_unprepared(
+        "UPDATE nar SET num_chunks = 1;
+        INSERT INTO chunkref (nar_id, seq, chunk_id) VALUES (1, 0, 1);",
+    )
+    .await
+    .unwrap();
+    lookup(&db, true).await.unwrap();
+
+    let other_hash = StorePathHash::new("1".repeat(32)).unwrap();
+    let other_cache = CacheName::new("other".to_string()).unwrap();
+    for include_chunks in [false, true] {
+        for (cache, hash) in [
+            (&cache_name("test"), &other_hash),
+            (&other_cache, &object_hash()),
+        ] {
+            let result = db
+                .find_object_and_chunks_by_store_path_hash(cache, hash, include_chunks)
+                .await;
+            assert_eq!(status(result), StatusCode::NOT_FOUND, "{cache:?} {hash:?}");
+        }
+    }
+
+    for (break_it, fix_it) in [
+        ("UPDATE nar SET state = 'P'", "UPDATE nar SET state = 'V'"),
+        (
+            "UPDATE cache SET deleted_at = CURRENT_TIMESTAMP",
+            "UPDATE cache SET deleted_at = NULL",
+        ),
+    ] {
+        db.execute_unprepared(break_it).await.unwrap();
+        for include_chunks in [false, true] {
+            assert_eq!(
+                status(lookup(&db, include_chunks).await),
+                StatusCode::NOT_FOUND,
+                "{break_it}"
+            );
+        }
+        db.execute_unprepared(fix_it).await.unwrap();
+        lookup(&db, true).await.unwrap();
+    }
+}
+
+/// Points the object at NAR `to` and deletes NAR `from`, as a re-upload
+/// followed by garbage collection would, in one transaction on `writer`.
+async fn replace_nar(writer: &DatabaseConnection, from: i64, to: i64) {
+    let txn = writer.begin().await.unwrap();
+    txn.execute_unprepared(&format!("UPDATE object SET nar_id = {to}"))
+        .await
+        .unwrap();
+    txn.execute_unprepared(&format!("DELETE FROM nar WHERE id = {from}"))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+}
+
+/// A NAR replaced and deleted by another connection between the lookup's
+/// metadata and chunk queries does not change the lookup's result, because
+/// both read one snapshot. The same two queries without a transaction report
+/// the object as absent.
+///
+/// This runs on SQLite only, where every transaction reads one snapshot: the
+/// isolation level that `begin_snapshot` sets on PostgreSQL is not covered.
+#[tokio::test]
+async fn object_lookup_reads_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("server.db").display()
+    );
+    let (db, _) = database_with_object_at(&url).await;
+    // Without WAL, the writer could not commit while the reader's transaction
+    // is open.
+    db.execute_unprepared("PRAGMA journal_mode = WAL")
+        .await
+        .unwrap();
+    seed_chunks(&db, &[1, 2, 3, 4]).await;
+    db.execute_unprepared(
+        "UPDATE nar SET num_chunks = 2;
+        INSERT INTO nar (id, state, nar_hash, nar_size, compression, num_chunks, holders_count,
+                         created_at)
+        VALUES (2, 'V', 'sha256:2', 0, 'none', 1, 0, CURRENT_TIMESTAMP),
+               (3, 'V', 'sha256:3', 0, 'none', 1, 0, CURRENT_TIMESTAMP);
+        INSERT INTO chunkref (nar_id, seq, chunk_id) VALUES (1, 0, 1), (1, 1, 2), (2, 0, 3), (3, 0, 4);",
+    )
+    .await
+    .unwrap();
+    let writer = Database::connect(&url).await.unwrap();
+
+    // The NAR is replaced between the lookup's two queries.
+    let (_, _, nar, chunks) =
+        find_object_and_chunks(&db, &cache_name("test"), &object_hash(), true, async || {
+            replace_nar(&writer, 1, 2).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(nar.id, 1);
+    assert_eq!(chunk_ids(&chunks), [Some(1), Some(2)]);
+
+    // The NAR was replaced before the lookup.
+    let (_, _, nar, chunks) = lookup(&db, true).await.unwrap();
+    assert_eq!(nar.id, 2);
+    assert_eq!(chunk_ids(&chunks), [Some(3)]);
+
+    // The same interleaving without a transaction.
+    let (_, _, nar) = find_object(&db, &cache_name("test"), &object_hash())
+        .await
+        .unwrap();
+    replace_nar(&writer, 2, 3).await;
+    assert_eq!(
+        status(find_nar_chunks(&db, &nar).await),
+        StatusCode::NOT_FOUND
+    );
+    let (_, _, nar, chunks) = lookup(&db, true).await.unwrap();
+    assert_eq!(nar.id, 3);
+    assert_eq!(chunk_ids(&chunks), [Some(4)]);
 }

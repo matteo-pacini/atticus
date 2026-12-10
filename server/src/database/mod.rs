@@ -14,7 +14,10 @@ use sea_orm::entity::Iterable as EnumIterable;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{JoinType, QueryOrder, QuerySelect, QueryTrait};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
-use sea_orm::{ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
+use sea_orm::{
+    AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, ExprTrait,
+    FromQueryResult, IsolationLevel, TransactionTrait,
+};
 use tokio::task;
 
 use crate::error::{ErrorKind, ServerError, ServerResult};
@@ -28,12 +31,10 @@ use entity::chunkref;
 use entity::nar::{self, Entity as Nar, NarModel, NarState};
 use entity::object::{self, Entity as Object, ObjectModel};
 
-// quintuple join time
 const SELECT_OBJECT: &str = "O_";
 const SELECT_CACHE: &str = "C_";
 const SELECT_NAR: &str = "N_";
 const SELECT_CHUNK: &str = "CH_";
-const SELECT_CHUNKREF: &str = "CHR_";
 
 /// The minimum interval between two writes of an object's `last_accessed_at`.
 ///
@@ -100,36 +101,46 @@ fn prefix_column<E: EntityTrait, S: QuerySelect>(mut select: S, prefix: &str) ->
     select
 }
 
-pub fn build_cache_object_nar_query(include_chunks: bool) -> Select<Object> {
+pub fn build_cache_object_nar_query() -> Select<Object> {
     /*
         Build something like:
-
-        -- chunkrefs must exist but chunks may not exist
 
         select * from object
         inner join cache
              on object.cache_id = cache.id
         inner join nar
              on object.nar_id = nar.id
-        inner join chunkref
-            on chunkref.nar_id = nar.id
-        left join chunk
-            on chunkref.chunk_id = chunk.id
         where
             object.store_path_hash = 'fiwsv60kgwrfvib2nf9dkq9q8bk1h7qh' and
             nar.state = 'V' and
             cache.name = 'zhaofeng' and
             cache.deleted_at is null
 
-        Returns (CacheModel, ObjectModel, NarModel, Vec<Option<ChunkModel>>)
+        and then, for .nar requests, the chunks with `build_nar_chunks_query`:
+
+        -- chunkrefs must exist but chunks may not exist
+
+        select chunk.* from chunkref
+        left join chunk
+            on chunkref.chunk_id = chunk.id
+        where
+            chunkref.nar_id = 42 and
+            (chunk.state = 'V' or chunk.state is null)
+        order by chunkref.seq
+
+        The lookup returns (ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)
         where the number of elements in the Vec must be equal to `nar.num_chunks`.
 
         If any element in the chunk `Vec` is `None`, it means the chunk is missing
         for some reason (e.g., corrupted) and the full NAR cannot be reconstructed.
-        In such cases, .narinfo/.nar requests will return HTTP 503.
+        In such cases, .nar requests will return HTTP 503.
 
-        It's a quintuple join and the query plans look reasonable on SQLite
-        and Postgres. For each .narinfo/.nar request, we only submit a single query.
+        The chunks are not joined into the first query: every row of such a join
+        repeats all object, cache and NAR columns, including the object's
+        references and the cache's keypair. For a NAR with 50,000 chunks and a
+        few hundred references, that is over 1 GB of memory per request. Both
+        queries run in one transaction that reads a single snapshot (see
+        `begin_snapshot`), so they cannot disagree.
     */
     let mut query = Object::find()
         .select_only()
@@ -140,17 +151,152 @@ pub fn build_cache_object_nar_query(include_chunks: bool) -> Select<Object> {
     query = prefix_column::<cache::Entity, _>(query, SELECT_CACHE);
     query = prefix_column::<nar::Entity, _>(query, SELECT_NAR);
 
-    if include_chunks {
-        query = query
-            .join(JoinType::InnerJoin, nar::Relation::ChunkRef.def())
-            .join(JoinType::LeftJoin, chunkref::Relation::Chunk.def())
-            .order_by_asc(chunkref::Column::Seq);
+    query
+}
 
-        query = prefix_column::<chunk::Entity, _>(query, SELECT_CHUNK);
-        query = prefix_column::<chunkref::Entity, _>(query, SELECT_CHUNKREF);
+/// Builds the query for the chunks of NAR `nar_id`, one row per `chunkref`
+/// in `seq` order, with only the chunk's columns.
+///
+/// A `chunkref` whose chunk was deleted gives a row of NULLs. One whose chunk
+/// is in a state other than `Valid` gives no row.
+fn build_nar_chunks_query(nar_id: i64) -> Select<chunkref::Entity> {
+    let query = chunkref::Entity::find()
+        .select_only()
+        .join(JoinType::LeftJoin, chunkref::Relation::Chunk.def())
+        .filter(chunkref::Column::NarId.eq(nar_id))
+        .filter(
+            chunk::Column::State
+                .eq(ChunkState::Valid)
+                .or(chunk::Column::State.is_null()),
+        )
+        .order_by_asc(chunkref::Column::Seq);
+
+    prefix_column::<chunk::Entity, _>(query, SELECT_CHUNK)
+}
+
+/// Begins a read-only transaction in which every statement reads the same
+/// snapshot of the database.
+async fn begin_snapshot(db: &DatabaseConnection) -> ServerResult<DatabaseTransaction> {
+    // PostgreSQL's default, READ COMMITTED, takes a new snapshot for every
+    // statement. REPEATABLE READ only raises serialization failures on writes
+    // and row locks, so a read-only transaction never needs a retry. SQLite
+    // transactions are always serializable, and sea-orm warns if an isolation
+    // level is given.
+    let (isolation_level, access_mode) = match db.get_database_backend() {
+        DbBackend::Postgres => (
+            Some(IsolationLevel::RepeatableRead),
+            Some(AccessMode::ReadOnly),
+        ),
+        _ => (None, None),
     };
 
-    query
+    db.begin_with_config(isolation_level, access_mode)
+        .await
+        .map_err(ServerError::database_error)
+}
+
+/// Retrieves a valid object in a live binary cache by its store path hash,
+/// with its cache and NAR.
+async fn find_object(
+    conn: &impl ConnectionTrait,
+    cache: &CacheName,
+    store_path_hash: &StorePathHash,
+) -> ServerResult<(ObjectModel, CacheModel, NarModel)> {
+    let stmt = build_cache_object_nar_query()
+        .filter(cache::Column::Name.eq(cache.as_str()))
+        .filter(cache::Column::DeletedAt.is_null())
+        .filter(object::Column::StorePathHash.eq(store_path_hash.as_str()))
+        .filter(nar::Column::State.eq(NarState::Valid))
+        .build(conn.get_database_backend());
+    let row = conn
+        .query_one_raw(stmt)
+        .await
+        .map_err(ServerError::database_error)?
+        .ok_or(ErrorKind::NoSuchObject)?;
+
+    let object = object::Model::from_query_result(&row, SELECT_OBJECT)
+        .map_err(ServerError::database_error)?;
+    let cache =
+        cache::Model::from_query_result(&row, SELECT_CACHE).map_err(ServerError::database_error)?;
+    let nar =
+        nar::Model::from_query_result(&row, SELECT_NAR).map_err(ServerError::database_error)?;
+
+    Ok((object, cache, nar))
+}
+
+/// Retrieves the chunks of `nar` in order, with `None` for a missing chunk.
+///
+/// Fails with `NoSuchObject` if the NAR has no chunks to return, and with a
+/// database error if their number differs from `nar.num_chunks`.
+async fn find_nar_chunks(
+    conn: &impl ConnectionTrait,
+    nar: &NarModel,
+) -> ServerResult<Vec<Option<ChunkModel>>> {
+    let stmt = build_nar_chunks_query(nar.id).build(conn.get_database_backend());
+    let results = conn
+        .query_all_raw(stmt)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    if results.is_empty() {
+        return Err(ErrorKind::NoSuchObject.into());
+    }
+
+    if results.len() != nar.num_chunks as usize {
+        // Something went terribly wrong: there are a wrong number of `chunkref`
+        // rows, or one of them refers to a chunk that is not `Valid`.
+        return Err(ErrorKind::DatabaseError(anyhow!(
+            "Database returned the wrong number of chunks: Expected {}, got {}",
+            nar.num_chunks,
+            results.len()
+        ))
+        .into());
+    }
+
+    let mut chunks = Vec::with_capacity(results.len());
+    for chunk in &results {
+        chunks.push({
+            let chunk_id: Option<i64> = chunk
+                .try_get(SELECT_CHUNK, chunk::Column::Id.as_str())
+                .map_err(ServerError::database_error)?;
+
+            if chunk_id.is_some() {
+                Some(
+                    chunk::Model::from_query_result(chunk, SELECT_CHUNK)
+                        .map_err(ServerError::database_error)?,
+                )
+            } else {
+                None
+            }
+        });
+    }
+
+    Ok(chunks)
+}
+
+/// Implements [`AtticDatabase::find_object_and_chunks_by_store_path_hash`].
+///
+/// With `include_chunks`, runs `between_queries` after the object's query and
+/// before its chunks' query.
+async fn find_object_and_chunks(
+    db: &DatabaseConnection,
+    cache: &CacheName,
+    store_path_hash: &StorePathHash,
+    include_chunks: bool,
+    between_queries: impl AsyncFnOnce(),
+) -> ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)> {
+    if !include_chunks {
+        let (object, cache, nar) = find_object(db, cache, store_path_hash).await?;
+        return Ok((object, cache, nar, Vec::new()));
+    }
+
+    let txn = begin_snapshot(db).await?;
+    let (object, cache, nar) = find_object(&txn, cache, store_path_hash).await?;
+    between_queries().await;
+    let chunks = find_nar_chunks(&txn, &nar).await?;
+    txn.commit().await.map_err(ServerError::database_error)?;
+
+    Ok((object, cache, nar, chunks))
 }
 
 impl AtticDatabase for DatabaseConnection {
@@ -160,86 +306,7 @@ impl AtticDatabase for DatabaseConnection {
         store_path_hash: &StorePathHash,
         include_chunks: bool,
     ) -> ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)> {
-        let mut query = build_cache_object_nar_query(include_chunks)
-            .filter(cache::Column::Name.eq(cache.as_str()))
-            .filter(cache::Column::DeletedAt.is_null())
-            .filter(object::Column::StorePathHash.eq(store_path_hash.as_str()))
-            .filter(nar::Column::State.eq(NarState::Valid));
-
-        if include_chunks {
-            query = query.filter(
-                chunk::Column::State
-                    .eq(ChunkState::Valid)
-                    .or(chunk::Column::State.is_null()),
-            );
-        }
-
-        let stmt = query.build(self.get_database_backend());
-        let results = self
-            .query_all_raw(stmt)
-            .await
-            .map_err(ServerError::database_error)?;
-
-        if results.is_empty() {
-            return Err(ErrorKind::NoSuchObject.into());
-        }
-
-        let mut it = results.iter();
-        let first = it.next().unwrap();
-
-        let object = object::Model::from_query_result(first, SELECT_OBJECT)
-            .map_err(ServerError::database_error)?;
-        let cache = cache::Model::from_query_result(first, SELECT_CACHE)
-            .map_err(ServerError::database_error)?;
-        let nar = nar::Model::from_query_result(first, SELECT_NAR)
-            .map_err(ServerError::database_error)?;
-
-        let mut chunks = Vec::new();
-        if include_chunks {
-            if results.len() != nar.num_chunks as usize {
-                // Something went terribly wrong. This means there are a wrong number of `chunkref` rows.
-                return Err(ErrorKind::DatabaseError(anyhow!(
-                    "Database returned the wrong number of chunks: Expected {}, got {}",
-                    nar.num_chunks,
-                    results.len()
-                ))
-                .into());
-            }
-
-            chunks.push({
-                let chunk_id: Option<i64> = first
-                    .try_get(SELECT_CHUNK, chunk::Column::Id.as_str())
-                    .map_err(ServerError::database_error)?;
-
-                if chunk_id.is_some() {
-                    Some(
-                        chunk::Model::from_query_result(first, SELECT_CHUNK)
-                            .map_err(ServerError::database_error)?,
-                    )
-                } else {
-                    None
-                }
-            });
-
-            for chunk in it {
-                chunks.push({
-                    let chunk_id: Option<i64> = chunk
-                        .try_get(SELECT_CHUNK, chunk::Column::Id.as_str())
-                        .map_err(ServerError::database_error)?;
-
-                    if chunk_id.is_some() {
-                        Some(
-                            chunk::Model::from_query_result(chunk, SELECT_CHUNK)
-                                .map_err(ServerError::database_error)?,
-                        )
-                    } else {
-                        None
-                    }
-                });
-            }
-        }
-
-        Ok((object, cache, nar, chunks))
+        find_object_and_chunks(self, cache, store_path_hash, include_chunks, async || {}).await
     }
 
     async fn find_cache(&self, cache: &CacheName) -> ServerResult<CacheModel> {

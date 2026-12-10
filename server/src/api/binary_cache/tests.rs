@@ -1,9 +1,25 @@
 use axum::http::StatusCode;
+use sea_orm::EntityTrait;
 
-use crate::testing::{TestServer, body_string};
+use crate::database::entity::nar::Entity as Nar;
+use crate::testing::{TestServer, body_bytes, body_string};
 
 const PRESENT: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 const ABSENT: &str = "1n58xw4373jp0ljirf06d8077j15pc4j";
+
+/// Returns 256 KiB of pseudo-random bytes, which the test server's chunking
+/// configuration splits into many chunks.
+fn multi_chunk_nar() -> Vec<u8> {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..256 * 1024)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
 
 /// Returns the narinfo and NAR URIs of `hash` in `cache`.
 fn uris(cache: &str, hash: &str) -> [String; 2] {
@@ -19,7 +35,7 @@ fn uris(cache: &str, hash: &str) -> [String; 2] {
 async fn test_private_cache_hides_path_existence() {
     let server = TestServer::new().await;
     server.create_cache("private", false).await;
-    server.upload("private", b"contents", PRESENT).await;
+    server.upload("private", &multi_chunk_nar(), PRESENT).await;
     let other_cache = server.token("other", |p| p.pull = true);
     let push_only = server.token("private", |p| p.push = true);
 
@@ -53,11 +69,16 @@ async fn test_private_cache_hides_path_existence() {
 
 #[tokio::test]
 async fn test_pull_permission_sees_present_and_absent_paths() {
-    let server = TestServer::new().await;
+    // Uncompressed, so that a NAR download returns the uploaded bytes.
+    let server = TestServer::with_config("[compression]\ntype = \"none\"").await;
     server.create_cache("private", false).await;
     server.create_cache("public", true).await;
-    server.upload("private", b"contents", PRESENT).await;
-    server.upload("public", b"contents", PRESENT).await;
+    let nar = multi_chunk_nar();
+    server.upload("private", &nar, PRESENT).await;
+    server.upload("public", &nar, PRESENT).await;
+    for nar in Nar::find().all(server.db()).await.unwrap() {
+        assert!(nar.num_chunks > 1, "{nar:?}");
+    }
     let reader = server.token("private", |p| p.pull = true);
 
     for (cache, token) in [("private", Some(reader.as_str())), ("public", None)] {
@@ -66,6 +87,9 @@ async fn test_pull_permission_sees_present_and_absent_paths() {
             let res = server.get(&uri, token).await;
             assert_eq!(res.status(), StatusCode::OK, "{uri}");
             assert_eq!(visibility(&res), public.then_some("public"), "{uri}");
+            if uri.ends_with(".nar") {
+                assert!(body_bytes(res).await == nar, "{uri}");
+            }
         }
         for uri in uris(cache, ABSENT) {
             let res = server.get(&uri, token).await;
