@@ -5,7 +5,7 @@
 //! We automatically write modified configurations back for a good end-user
 //! experience (e.g., `atticus login`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions, Permissions, read_to_string};
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
@@ -57,11 +57,50 @@ pub struct ConfigData {
 }
 
 /// Configuration of a server.
+// Deserialized through `ServerConfigEntry`: a flattened untagged `Option`
+// would turn an invalid token into no token at all.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(from = "ServerConfigEntry")]
 pub struct ServerConfig {
     pub endpoint: String,
     #[serde(flatten)]
     pub token: Option<ServerTokenConfig>,
+}
+
+/// A server entry as written in the configuration file.
+#[derive(Deserialize)]
+struct ServerConfigEntry {
+    endpoint: String,
+    token: Option<String>,
+    #[serde(rename = "token-file")]
+    token_file: Option<String>,
+
+    /// Keys that are not part of a server entry.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// The server entries of a configuration file, read to find unknown keys.
+#[derive(Deserialize)]
+struct ServerEntries {
+    #[serde(default)]
+    servers: BTreeMap<String, ServerConfigEntry>,
+}
+
+impl From<ServerConfigEntry> for ServerConfig {
+    fn from(entry: ServerConfigEntry) -> Self {
+        // `token` wins if both are given.
+        let token = match (entry.token, entry.token_file) {
+            (Some(token), _) => Some(ServerTokenConfig::Raw { token }),
+            (None, Some(token_file)) => Some(ServerTokenConfig::File { token_file }),
+            (None, None) => None,
+        };
+
+        Self {
+            endpoint: entry.endpoint,
+            token,
+        }
+    }
 }
 
 impl ServerConfig {
@@ -161,11 +200,39 @@ impl ConfigData {
         {
             let contents = fs::read(path)?;
             let s = std::str::from_utf8(&contents)?;
-            let data = toml::from_str(s)?;
+            let (data, warnings) = Self::parse(s, path)?;
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
             return Ok(data);
         }
 
         Ok(ConfigData::default())
+    }
+
+    /// Parses the contents of the configuration file at `path`.
+    ///
+    /// Returns the configuration and the warnings to print. Unknown keys in a
+    /// server entry are ignored with a warning, until they are rejected in a
+    /// future version; keys with a wrong type or value are errors.
+    fn parse(s: &str, path: &Path) -> Result<(Self, Vec<String>)> {
+        let data = toml::from_str(s)?;
+
+        let entries: ServerEntries = toml::from_str(s)?;
+        let warnings = entries
+            .servers
+            .into_iter()
+            .flat_map(|(name, entry)| {
+                entry.unknown.into_keys().map(move |key| {
+                    format!(
+                        "warning: ignoring unknown key `servers.{name}.{key}` in {path}; unknown keys will be rejected in a future version",
+                        path = path.display(),
+                    )
+                })
+            })
+            .collect();
+
+        Ok((data, warnings))
     }
 
     pub fn default_server(&self) -> Result<(&ServerName, &ServerConfig)> {
@@ -317,5 +384,98 @@ mod tests {
         );
 
         assert_eq!(resolve_config_path(new, old, |_| false), (None, None));
+    }
+
+    /// Parses a configuration with a single server entry, returning it and the
+    /// warnings.
+    fn parse_server(entry: &str) -> Result<(ServerConfig, Vec<String>)> {
+        let toml = format!("[servers.demo]\nendpoint = \"https://cache.example/\"\n{entry}");
+        let (data, warnings) = ConfigData::parse(&toml, Path::new("/c/atticus/config.toml"))?;
+        Ok((data.servers.into_values().next().unwrap(), warnings))
+    }
+
+    #[test]
+    fn test_server_token_forms() {
+        let (server, warnings) = parse_server("").unwrap();
+        assert!(server.token.is_none());
+        assert!(warnings.is_empty());
+
+        let (server, warnings) = parse_server("token = \"secret\"").unwrap();
+        assert_eq!(Some("secret".to_string()), server.token().unwrap());
+        assert!(warnings.is_empty());
+
+        let (server, warnings) = parse_server("token-file = \"/run/token\"").unwrap();
+        assert!(matches!(
+            &server.token,
+            Some(ServerTokenConfig::File { token_file }) if token_file == "/run/token"
+        ));
+        assert!(warnings.is_empty());
+    }
+
+    /// What `save` writes, `load` reads back.
+    #[test]
+    fn test_server_token_round_trip() {
+        for token in [
+            ServerTokenConfig::Raw {
+                token: "secret".to_string(),
+            },
+            ServerTokenConfig::File {
+                token_file: "/run/token".to_string(),
+            },
+        ] {
+            let mut data = ConfigData::default();
+            data.servers.insert(
+                "demo".parse().unwrap(),
+                ServerConfig {
+                    endpoint: "https://cache.example/".to_string(),
+                    token: Some(token),
+                },
+            );
+
+            let serialized = toml::to_string(&data).unwrap();
+            let parsed: ConfigData = toml::from_str(&serialized).unwrap();
+            assert_eq!(
+                format!("{:?}", data.servers),
+                format!("{:?}", parsed.servers),
+                "{serialized}"
+            );
+        }
+    }
+
+    /// A token of the wrong type must not load as an unauthenticated server.
+    #[test]
+    fn test_server_token_errors() {
+        for entry in ["token = 123", "token-file = false"] {
+            let result = parse_server(entry);
+            assert!(result.is_err(), "{entry}: {result:?}");
+        }
+
+        let result = ConfigData::parse("[servers.demo]\ntoken = \"secret\"", Path::new("/c"));
+        assert!(result.is_err(), "missing endpoint: {result:?}");
+    }
+
+    /// Unknown keys, such as a misspelt `token-file`, are ignored with a
+    /// warning naming the key and the file.
+    #[test]
+    fn test_server_unknown_keys() {
+        let (server, warnings) =
+            parse_server("token_file = \"/run/token\"\ntokn = \"secret\"").unwrap();
+
+        assert!(server.token.is_none());
+        assert_eq!(
+            vec![
+                "warning: ignoring unknown key `servers.demo.token_file` in /c/atticus/config.toml; unknown keys will be rejected in a future version",
+                "warning: ignoring unknown key `servers.demo.tokn` in /c/atticus/config.toml; unknown keys will be rejected in a future version",
+            ],
+            warnings
+        );
+
+        let (server, warnings) = parse_server("token = \"secret\"\npriority = 1").unwrap();
+        assert_eq!(Some("secret".to_string()), server.token().unwrap());
+        assert_eq!(1, warnings.len());
+        assert!(
+            warnings[0].contains("`servers.demo.priority`"),
+            "{warnings:?}"
+        );
     }
 }
