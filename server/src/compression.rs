@@ -7,6 +7,9 @@ use tokio::sync::OnceCell;
 
 use attic::io::HashReader;
 
+#[cfg(test)]
+mod tests;
+
 pub type CompressorFn<C> = Box<dyn FnOnce(C) -> Box<dyn AsyncRead + Unpin + Send> + Send>;
 
 /// Applies compression to a stream, computing hashes along the way.
