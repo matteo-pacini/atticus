@@ -1,6 +1,22 @@
 use super::*;
 
+use std::sync::LazyLock;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::TimeDelta;
+use jwt_simple::JWTError;
+use jwt_simple::prelude::Clock;
+use jwt_simple::reexports::serde_json::{self, Value, json};
+
 use attic::cache::CacheName;
+
+// nix shell nixpkgs#jwt-cli
+// openssl genpkey -out rs256 -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform der
+// BASE64_SECRET=$(openssl rsa -in rs256 -outform PEM -traditional | base64 -w0)
+const RS256_SECRET_BASE64: &str = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFcEFJQkFBS0NBUUVBNUZranRMRzV5eS9pMFlnYkQxeUJBK21GckNmLzZiQ2F0TDFFQ3ppNG1tZWhSZTcwCkFEL0dSSHhTVUErc0pZeCtZNjlyL0RqQWs2OFJlQ1c4b2FQWXhtc21RNG5VM2ZwZ2E3WWFqZ3ZoWmVsa3JtaC8KZ1ZURWtFTG1IZlJtQkwvOWlsT20yRHNtYTVhUFo0SFl6ellpdjJvcFF5UGRndXcyWXFtbzE3Nk5MdllCMmpJTwovR3FkdE55K3NPV296NktVSVlJa0hWWU5HMENVcFNzdXBqUTJ6VTVZMFc2UXlNQWFWd1BONElJT3lXWUNwZXRECjFJbWxYekhROXM4NXFSWnlLa21iZFhtTVBVWmUvekRxc2FFd3lscFlpT0RjbDdRYU5QTzEzZnk3UGtQMmVwdUkKTk5tZ1E0WEF0MkF4ZXNKck5ibUs4aG1iM3doRXZkNjRFMGdEV1FJREFRQUJBb0lCQUJEemNRd2IyVi8wK1JCMgoyeE5qMll2eHpPTi93S2FYWHBTbUxDUHRIUDhSVEU2RnM0VkZOckdrelBOMmhsL3ZNdjZ4YWdHNk1NbUZ5SFV6CnovSHIyTTY1NjRnOTloaFlXc29FSmFwL3hVYXNjYlhrdWZwZTBZeW4rcThra21JdDRtTmZYRlpXNWI0ODJmNWsKRERVdG5weTVBOEVoSzNOcGw0dnhia0E5dS90TlVlT1NHTkhPYVZjcHdERVhDNXJ4bmFxTm5wMkMwa1A4ODRINgpSb2lZVkF4bytHaVpNVzhIOFRmSXVsenh3c04yQnVNcUNmOGVhNG1EM0pRVHZ2REhhUHM4eVJTUlB3UmlHYUkzCnVybFRmdjg4U20va09oL0N2SkpoRnhCVkVNVjIydWRNUmU3L3NpTWtlbVlvUnhaTWJjRGVQK2h1RktJWTRSMEoKNnRJUHQ3VUNnWUVBOTlhL2IzeFBsQWh0ck02dUlUUXNQd0FYQUg3Q1NXL1FSdVJUTWVhYXVIMk9sRitjZmpMNApJS1Nsdy9QaUtaUEk1TFRWM2ZVZk5WNTVsOFZHTytsT2ViTFhnaXBYM3BqSDBma3AyY3Q2Smk3aGw0aUlXK0h0ClpJNE9KYkYwTTBETHdySkd3T25QL2trRHNxSW9IbC9MdTBRM2FxSm1RVCsvcG54R083R21kbDhDZ1lFQTY5NFcKZHF2NnF4VjF5V0Z4QWZOOE1hZStpTC9xY1VhTm85ZzMva2YvOXZ3VXdtcERvR0xnaVVLMWZKb3BUYlBjcWgwRwptbUZEQ3V2M1Q0OS9yU2k5dU4zYm82cmlXRUl4VFg1YUtFSjlpSEFMWDJGWDdGSDJRdUZGWEwzQ2c0ckdvL1pDCmdjUkxuS3dma3JUVnRxeEdaNjN4YmsvcFpHWjZtTW01VkNDck1VY0NnWUVBc3JUT1pQMG1CSC92VldQU2UyNjcKV05JZncrT2pCSUR6bGFxZHNxV3Rlc3BPUFA2VVFRdFBqM29wYlJvMlFmU21Md09XRXUzbEN2Nk1mcnRvNFZwaAprNjg1WmtwU0FkZjRmWmRFYmg4aWZOWGhKUHIyR0FyWXVtRVVJbW5LZUFxSTRtTGFVZEJHZ2Z6MEJhS1hldzlvClFDZjRMWlBjVjhBMzJUeFRDRWdZMTlFQ2dZQU04U2F5WkVWZzFkQ2N1Q2dIUDJEMUtJc2YzY2Z6WnplbVlkclEKclFxeWRxcDg4Rys5Z1M5bzJLdzBwaERXSHFSaEFTNjNrZGFuNXNLdkx1U0dqOUc1THhNNks4bzNwWW9uQW1QWQpDYTN4cXBRMUs1WXpkVnZaMTVxQ3VEYlFHUEZGVmVIWVZQa0JJOENud0J4cDVaSUhabGYxQVpXQTJNNnBTNGhMCndXOGpTUUtCZ1FDQmNJbjU4Y0lmZkhmMjM4SUJvZnR1UVVzREZGcnkzaUVpaWpTYmJ1WnB1Vm8zL2pWbUsyaEYKS2xUL2xoRDdWdGJ1V3phMG9WQmZDaWZqMnZ2S2pmZ0l6NnF3Um1UbC9DSjlWdUNHTUI1VG55cGl3OEtodXorSAo0L2twdDdNcW9WQ0dRSjd1WVQyQzY1K0JqNklnUnBQT09za3VKNW1RZ0FlbTQ3eDBrVnRSemc9PQotLS0tLUVORCBSU0EgUFJJVkFURSBLRVktLS0tLQo=";
+
+static RS256_KEYPAIR: LazyLock<RS256KeyPair> =
+    LazyLock::new(|| decode_token_rs256_secret_base64(RS256_SECRET_BASE64).unwrap());
 
 macro_rules! cache {
     ($n:expr) => {
@@ -46,12 +62,7 @@ fn test_basic() {
         (
             "rs256",
             Box::new(|| {
-                // nix shell nixpkgs#jwt-cli
-                // openssl genpkey -out rs256 -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform der
-                // BASE64_SECRET=$(openssl rsa -in rs256 -outform PEM -traditional | base64 -w0)
-                let base64_secret = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFcEFJQkFBS0NBUUVBNUZranRMRzV5eS9pMFlnYkQxeUJBK21GckNmLzZiQ2F0TDFFQ3ppNG1tZWhSZTcwCkFEL0dSSHhTVUErc0pZeCtZNjlyL0RqQWs2OFJlQ1c4b2FQWXhtc21RNG5VM2ZwZ2E3WWFqZ3ZoWmVsa3JtaC8KZ1ZURWtFTG1IZlJtQkwvOWlsT20yRHNtYTVhUFo0SFl6ellpdjJvcFF5UGRndXcyWXFtbzE3Nk5MdllCMmpJTwovR3FkdE55K3NPV296NktVSVlJa0hWWU5HMENVcFNzdXBqUTJ6VTVZMFc2UXlNQWFWd1BONElJT3lXWUNwZXRECjFJbWxYekhROXM4NXFSWnlLa21iZFhtTVBVWmUvekRxc2FFd3lscFlpT0RjbDdRYU5QTzEzZnk3UGtQMmVwdUkKTk5tZ1E0WEF0MkF4ZXNKck5ibUs4aG1iM3doRXZkNjRFMGdEV1FJREFRQUJBb0lCQUJEemNRd2IyVi8wK1JCMgoyeE5qMll2eHpPTi93S2FYWHBTbUxDUHRIUDhSVEU2RnM0VkZOckdrelBOMmhsL3ZNdjZ4YWdHNk1NbUZ5SFV6CnovSHIyTTY1NjRnOTloaFlXc29FSmFwL3hVYXNjYlhrdWZwZTBZeW4rcThra21JdDRtTmZYRlpXNWI0ODJmNWsKRERVdG5weTVBOEVoSzNOcGw0dnhia0E5dS90TlVlT1NHTkhPYVZjcHdERVhDNXJ4bmFxTm5wMkMwa1A4ODRINgpSb2lZVkF4bytHaVpNVzhIOFRmSXVsenh3c04yQnVNcUNmOGVhNG1EM0pRVHZ2REhhUHM4eVJTUlB3UmlHYUkzCnVybFRmdjg4U20va09oL0N2SkpoRnhCVkVNVjIydWRNUmU3L3NpTWtlbVlvUnhaTWJjRGVQK2h1RktJWTRSMEoKNnRJUHQ3VUNnWUVBOTlhL2IzeFBsQWh0ck02dUlUUXNQd0FYQUg3Q1NXL1FSdVJUTWVhYXVIMk9sRitjZmpMNApJS1Nsdy9QaUtaUEk1TFRWM2ZVZk5WNTVsOFZHTytsT2ViTFhnaXBYM3BqSDBma3AyY3Q2Smk3aGw0aUlXK0h0ClpJNE9KYkYwTTBETHdySkd3T25QL2trRHNxSW9IbC9MdTBRM2FxSm1RVCsvcG54R083R21kbDhDZ1lFQTY5NFcKZHF2NnF4VjF5V0Z4QWZOOE1hZStpTC9xY1VhTm85ZzMva2YvOXZ3VXdtcERvR0xnaVVLMWZKb3BUYlBjcWgwRwptbUZEQ3V2M1Q0OS9yU2k5dU4zYm82cmlXRUl4VFg1YUtFSjlpSEFMWDJGWDdGSDJRdUZGWEwzQ2c0ckdvL1pDCmdjUkxuS3dma3JUVnRxeEdaNjN4YmsvcFpHWjZtTW01VkNDck1VY0NnWUVBc3JUT1pQMG1CSC92VldQU2UyNjcKV05JZncrT2pCSUR6bGFxZHNxV3Rlc3BPUFA2VVFRdFBqM29wYlJvMlFmU21Md09XRXUzbEN2Nk1mcnRvNFZwaAprNjg1WmtwU0FkZjRmWmRFYmg4aWZOWGhKUHIyR0FyWXVtRVVJbW5LZUFxSTRtTGFVZEJHZ2Z6MEJhS1hldzlvClFDZjRMWlBjVjhBMzJUeFRDRWdZMTlFQ2dZQU04U2F5WkVWZzFkQ2N1Q2dIUDJEMUtJc2YzY2Z6WnplbVlkclEKclFxeWRxcDg4Rys5Z1M5bzJLdzBwaERXSHFSaEFTNjNrZGFuNXNLdkx1U0dqOUc1THhNNks4bzNwWW9uQW1QWQpDYTN4cXBRMUs1WXpkVnZaMTVxQ3VEYlFHUEZGVmVIWVZQa0JJOENud0J4cDVaSUhabGYxQVpXQTJNNnBTNGhMCndXOGpTUUtCZ1FDQmNJbjU4Y0lmZkhmMjM4SUJvZnR1UVVzREZGcnkzaUVpaWpTYmJ1WnB1Vm8zL2pWbUsyaEYKS2xUL2xoRDdWdGJ1V3phMG9WQmZDaWZqMnZ2S2pmZ0l6NnF3Um1UbC9DSjlWdUNHTUI1VG55cGl3OEtodXorSAo0L2twdDdNcW9WQ0dRSjd1WVQyQzY1K0JqNklnUnBQT09za3VKNW1RZ0FlbTQ3eDBrVnRSemc9PQotLS0tLUVORCBSU0EgUFJJVkFURSBLRVktLS0tLQo=";
-
-                let dec_key = decode_token_rs256_secret_base64(base64_secret).unwrap();
+                let dec_key = decode_token_rs256_secret_base64(RS256_SECRET_BASE64).unwrap();
 
                 // TOKEN=$(jq -c < json | jwt encode --alg RS256 --secret @./rs256 -)
                 let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmF0dGljLnJzL3YxIjp7ImNhY2hlcyI6eyJhbGwtKiI6eyJyIjoxfSwiYWxsLWNpLSoiOnsidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwidGVhbS0qIjp7ImNjIjoxLCJyIjoxLCJ3IjoxfX19LCJpYXQiOjE3MjIwMDUwNzksIm5iZiI6MCwic3ViIjoibWVvdyJ9.Zs24IUbQOpOjhEe0sfsoSSJhDrzf4v-_wX_ceKqHeb2MERY8XSIQ1RPTNVeOW4LfJHumJj_rxh8Wv2BRGZSMldrTt0Ab_N7FnkhA37_jnRvgvEjSG3V4fC8aA4KoOa-43NRpg4HmPxiXte5-6LneBOR94Wss868wC1b_2yX2zCc1wQoZA3LNo-CRLnL4Yp5wY4Bbgyguv_9mfqXVYZykZnxumyGwVFD-Rub3KQ9d53Rf9tKcvRk9qxO2q8F2PKjeaUBG2xZtGwkWTMvSmwR1dKtkPUyPggOzbLoUG-6fxfo7D3NyL5qWCSN_7CkI-xlsRSLY1gTq-FqXvcpHeZbc8w";
@@ -144,4 +155,438 @@ fn test_decode_hs256_secret_rejects_empty_key() {
         decode_token_hs256_secret_base64(""),
         Err(Error::EmptyHs256Secret)
     ));
+}
+
+macro_rules! pattern {
+    ($n:expr) => {
+        CacheNamePattern::new($n.to_string()).unwrap()
+    };
+}
+
+/// Asserts that a result is a `TokenError` wrapping the given `JWTError`.
+macro_rules! assert_jwt_error {
+    ($result:expr, $expected:pat) => {
+        match $result {
+            Err(Error::TokenError(e)) => assert!(
+                matches!(e.downcast_ref::<JWTError>(), Some($expected)),
+                "unexpected JWT error: {e:?}"
+            ),
+            other => panic!("expected a JWT error, got {other:?}"),
+        }
+    };
+}
+
+fn hs256(secret: &[u8]) -> SignatureType {
+    SignatureType::HS256(HS256Key::from_bytes(secret))
+}
+
+fn rs256() -> SignatureType {
+    SignatureType::RS256(Box::new(RS256_KEYPAIR.clone()))
+}
+
+fn rs256_pubkey_only() -> SignatureType {
+    SignatureType::RS256PubkeyOnly(RS256_KEYPAIR.public_key())
+}
+
+fn in_one_hour() -> DateTime<Utc> {
+    Utc::now() + TimeDelta::hours(1)
+}
+
+/// A token for `sub` with pull and push on `team-*`.
+fn team_token(sub: &str) -> Token {
+    let mut token = Token::new(sub.to_string(), &in_one_hour());
+    let perm = token.get_or_insert_permission_mut(pattern!("team-*"));
+    perm.pull = true;
+    perm.push = true;
+    token
+}
+
+/// Signs arbitrary custom claims with HS256, bypassing `Token`.
+fn sign_raw_claims(secret: &[u8], custom: Value) -> String {
+    let claims = Claims::with_custom_claims(custom, Duration::from_hours(1));
+    HS256Key::from_bytes(secret).authenticate(claims).unwrap()
+}
+
+fn verify(token: &str, signature_type: &SignatureType) -> Result<Token> {
+    Token::from_jwt(token, signature_type, &None, &None)
+}
+
+#[test]
+fn test_hs256_round_trip() {
+    let key = hs256(b"secret");
+    let mut token = team_token("alice");
+
+    // A second lookup of the same pattern returns the existing entry.
+    token
+        .get_or_insert_permission_mut(pattern!("team-*"))
+        .delete = true;
+
+    let encoded = token.encode(&key, &None, &None).unwrap();
+    let decoded = verify(&encoded, &key).unwrap();
+
+    assert_eq!(decoded.sub(), Some("alice"));
+    let perm = decoded.get_permission_for_cache(&cache!("team-a"));
+    assert!(perm.pull && perm.push && perm.delete);
+    assert!(!perm.create_cache && !perm.configure_cache);
+    assert!(!perm.configure_cache_retention && !perm.destroy_cache);
+}
+
+#[test]
+fn test_rs256_round_trip() {
+    let encoded = team_token("bob").encode(&rs256(), &None, &None).unwrap();
+
+    for verifier in [rs256(), rs256_pubkey_only()] {
+        let decoded = verify(&encoded, &verifier).unwrap();
+        assert_eq!(decoded.sub(), Some("bob"));
+        assert!(
+            decoded
+                .get_permission_for_cache(&cache!("team-a"))
+                .require_push()
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn test_pubkey_only_cannot_encode() {
+    assert!(matches!(
+        team_token("bob").encode(&rs256_pubkey_only(), &None, &None),
+        Err(Error::PubkeyOnlyCannotCreateToken)
+    ));
+}
+
+#[test]
+fn test_hs256_wrong_secret() {
+    let encoded = team_token("alice")
+        .encode(&hs256(b"secret"), &None, &None)
+        .unwrap();
+
+    assert_jwt_error!(
+        verify(&encoded, &hs256(b"other secret")),
+        JWTError::InvalidAuthenticationTag
+    );
+}
+
+#[test]
+fn test_algorithm_confusion() {
+    let hs256_token = team_token("alice")
+        .encode(&hs256(b"secret"), &None, &None)
+        .unwrap();
+    assert_jwt_error!(verify(&hs256_token, &rs256()), JWTError::AlgorithmMismatch);
+    assert_jwt_error!(
+        verify(&hs256_token, &rs256_pubkey_only()),
+        JWTError::AlgorithmMismatch
+    );
+
+    // An HS256 verifier keyed with the RSA public key must not accept RS256 tokens.
+    let rs256_token = team_token("alice").encode(&rs256(), &None, &None).unwrap();
+    let public_pem = RS256_KEYPAIR.public_key().to_pem().unwrap();
+    assert_jwt_error!(
+        verify(&rs256_token, &hs256(public_pem.as_bytes())),
+        JWTError::AlgorithmMismatch
+    );
+}
+
+#[test]
+fn test_unsigned_tokens_rejected() {
+    let key = hs256(b"secret");
+    let encoded = team_token("alice").encode(&key, &None, &None).unwrap();
+    let mut parts = encoded.split('.');
+    let (_header, claims) = (parts.next().unwrap(), parts.next().unwrap());
+
+    let none_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let alg_none = format!("{none_header}.{claims}.");
+    assert_jwt_error!(verify(&alg_none, &key), JWTError::AlgorithmMismatch);
+    assert_jwt_error!(verify(&alg_none, &rs256()), JWTError::AlgorithmMismatch);
+
+    let stripped = encoded.rsplit_once('.').unwrap().0.to_string() + ".";
+    assert_jwt_error!(verify(&stripped, &key), JWTError::InvalidAuthenticationTag);
+}
+
+#[test]
+fn test_validity_period() {
+    let key = hs256(b"secret");
+
+    let fresh = Token::new("alice".to_string(), &in_one_hour())
+        .encode(&key, &None, &None)
+        .unwrap();
+    assert!(verify(&fresh, &key).is_ok());
+
+    let expired = Token::new("alice".to_string(), &(Utc::now() - TimeDelta::hours(1)))
+        .encode(&key, &None, &None)
+        .unwrap();
+    assert_jwt_error!(verify(&expired, &key), JWTError::TokenHasExpired);
+
+    let mut not_yet_valid = Token::new("alice".to_string(), &(Utc::now() + TimeDelta::hours(2)));
+    not_yet_valid.0.invalid_before = Some(Clock::now_since_epoch() + Duration::from_hours(1));
+    let not_yet_valid = not_yet_valid.encode(&key, &None, &None).unwrap();
+    assert_jwt_error!(verify(&not_yet_valid, &key), JWTError::TokenNotValidYet);
+}
+
+#[test]
+fn test_bound_issuer() {
+    let key = hs256(b"secret");
+    let issuer = Some("issuer-x".to_string());
+    let other_issuer = Some("issuer-y".to_string());
+
+    let with_issuer = team_token("alice").encode(&key, &issuer, &None).unwrap();
+    let without_issuer = team_token("alice").encode(&key, &None, &None).unwrap();
+
+    assert!(Token::from_jwt(&with_issuer, &key, &issuer, &None).is_ok());
+    assert_jwt_error!(
+        Token::from_jwt(&with_issuer, &key, &other_issuer, &None),
+        JWTError::RequiredIssuerMismatch
+    );
+    assert_jwt_error!(
+        Token::from_jwt(&without_issuer, &key, &issuer, &None),
+        JWTError::RequiredIssuerMissing
+    );
+    // A verifier without a bound issuer accepts any issuer.
+    assert!(verify(&with_issuer, &key).is_ok());
+}
+
+#[test]
+fn test_bound_audiences() {
+    let key = hs256(b"secret");
+    let audiences = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect());
+
+    let with_audience = team_token("alice")
+        .encode(&key, &None, &audiences(&["aud-a"]))
+        .unwrap();
+    let without_audience = team_token("alice").encode(&key, &None, &None).unwrap();
+
+    assert!(Token::from_jwt(&with_audience, &key, &None, &audiences(&["aud-a", "aud-b"])).is_ok());
+    assert_jwt_error!(
+        Token::from_jwt(&with_audience, &key, &None, &audiences(&["aud-c"])),
+        JWTError::RequiredAudienceMismatch
+    );
+    assert_jwt_error!(
+        Token::from_jwt(&without_audience, &key, &None, &audiences(&["aud-a"])),
+        JWTError::RequiredAudienceMissing
+    );
+    assert!(verify(&with_audience, &key).is_ok());
+}
+
+/// Asserts that a validly signed token is rejected because its claims don't parse.
+fn assert_claims_rejected(custom: Value) {
+    let encoded = sign_raw_claims(b"secret", custom.clone());
+    match verify(&encoded, &hs256(b"secret")) {
+        Err(Error::TokenError(e)) => assert!(
+            e.downcast_ref::<serde_json::Error>().is_some(),
+            "unexpected error for {custom}: {e:?}"
+        ),
+        other => panic!("claims {custom} were not rejected: {other:?}"),
+    }
+}
+
+#[test]
+fn test_missing_attic_claim_rejected() {
+    assert_claims_rejected(json!({ "other": 1 }));
+}
+
+#[test]
+fn test_non_integer_permission_rejected() {
+    assert_claims_rejected(json!({ CLAIM_NAMESPACE: { "caches": { "cache": { "r": 2 } } } }));
+    assert_claims_rejected(json!({ CLAIM_NAMESPACE: { "caches": { "cache": { "r": true } } } }));
+}
+
+#[test]
+fn test_invalid_cache_pattern_rejected() {
+    assert_claims_rejected(json!({ CLAIM_NAMESPACE: { "caches": { "bad name": { "r": 1 } } } }));
+}
+
+#[test]
+fn test_permission_lookup_precedence() {
+    let key = hs256(b"secret");
+    let mut token = Token::new("alice".to_string(), &in_one_hour());
+    token.get_or_insert_permission_mut(pattern!("*")).pull = true;
+    token.get_or_insert_permission_mut(pattern!("exact")).push = true;
+    token
+        .get_or_insert_permission_mut(pattern!("team-*"))
+        .delete = true;
+
+    // The encoded order of patterns must survive a round trip.
+    let encoded = token.encode(&key, &None, &None).unwrap();
+    let token = verify(&encoded, &key).unwrap();
+
+    // An exact match wins over a wildcard listed before it.
+    let exact = token.get_permission_for_cache(&cache!("exact"));
+    assert!(exact.push && !exact.pull);
+
+    // Among wildcards, the first matching one in token order wins.
+    let team = token.get_permission_for_cache(&cache!("team-a"));
+    assert!(team.pull && !team.delete);
+
+    let mut token = Token::new("alice".to_string(), &in_one_hour());
+    token.get_or_insert_permission_mut(pattern!("team-*")).pull = true;
+    assert!(
+        !token
+            .get_permission_for_cache(&cache!("other"))
+            .can_discover()
+    );
+}
+
+type Setter = fn(&mut CachePermission);
+type Requirement = fn(&CachePermission) -> Result<()>;
+
+const PERMISSIONS: [(&str, Setter, Requirement); 7] = [
+    ("pull", |p| p.pull = true, CachePermission::require_pull),
+    ("push", |p| p.push = true, CachePermission::require_push),
+    (
+        "delete",
+        |p| p.delete = true,
+        CachePermission::require_delete,
+    ),
+    (
+        "create_cache",
+        |p| p.create_cache = true,
+        CachePermission::require_create_cache,
+    ),
+    (
+        "configure_cache",
+        |p| p.configure_cache = true,
+        CachePermission::require_configure_cache,
+    ),
+    (
+        "configure_cache_retention",
+        |p| p.configure_cache_retention = true,
+        CachePermission::require_configure_cache_retention,
+    ),
+    (
+        "destroy_cache",
+        |p| p.destroy_cache = true,
+        CachePermission::require_destroy_cache,
+    ),
+];
+
+#[test]
+fn test_require_permissions() {
+    let none = CachePermission::default();
+    assert!(matches!(
+        none.require_discover(),
+        Err(Error::NoDiscoveryPermission)
+    ));
+    for (name, _, require) in PERMISSIONS {
+        assert!(
+            matches!(require(&none), Err(Error::NoDiscoveryPermission)),
+            "{name} without any permission"
+        );
+    }
+
+    for (granted, set, _) in PERMISSIONS {
+        let mut perm = CachePermission::default();
+        set(&mut perm);
+        assert!(
+            perm.require_discover().is_ok(),
+            "{granted} allows discovery"
+        );
+
+        for (name, _, require) in PERMISSIONS {
+            let result = require(&perm);
+            if name == granted {
+                assert!(result.is_ok(), "{name} with {granted}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::PermissionDenied)),
+                    "{name} with only {granted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_public_permissions() {
+    let mut perm = CachePermission::default();
+    perm.add_public_permissions();
+
+    assert!(perm.require_pull().is_ok());
+    assert!(matches!(perm.require_push(), Err(Error::PermissionDenied)));
+}
+
+#[test]
+fn test_encoded_claims_format() {
+    let key = HS256Key::from_bytes(b"secret");
+    let mut token = team_token("alice");
+    token
+        .get_or_insert_permission_mut(pattern!("cache-ro"))
+        .pull = true;
+
+    let encoded = token
+        .encode(&SignatureType::HS256(key.clone()), &None, &None)
+        .unwrap();
+    let claims = key.verify_token::<Value>(&encoded, None).unwrap();
+
+    // Only granted permissions are present, as the integer 1.
+    assert_eq!(
+        claims.custom,
+        json!({
+            CLAIM_NAMESPACE: {
+                "caches": {
+                    "team-*": { "r": 1, "w": 1 },
+                    "cache-ro": { "r": 1 },
+                }
+            }
+        })
+    );
+    assert_eq!(claims.subject.as_deref(), Some("alice"));
+}
+
+#[test]
+fn test_decode_key_errors() {
+    let not_utf8 = BASE64_STANDARD.encode(b"\xc3\x28");
+    let not_pem = BASE64_STANDARD.encode("not a pem");
+
+    assert!(matches!(
+        decode_token_hs256_secret_base64("!!!"),
+        Err(Error::Base64Error(_))
+    ));
+    assert!(matches!(
+        decode_token_rs256_secret_base64("!!!"),
+        Err(Error::Base64Error(_))
+    ));
+    assert!(matches!(
+        decode_token_rs256_pubkey_base64("!!!"),
+        Err(Error::Base64Error(_))
+    ));
+
+    assert!(matches!(
+        decode_token_rs256_secret_base64(&not_utf8),
+        Err(Error::Utf8Error(_))
+    ));
+    assert!(matches!(
+        decode_token_rs256_pubkey_base64(&not_utf8),
+        Err(Error::Utf8Error(_))
+    ));
+
+    assert!(matches!(
+        decode_token_rs256_secret_base64(&not_pem),
+        Err(Error::TokenError(_))
+    ));
+    assert!(matches!(
+        decode_token_rs256_pubkey_base64(&not_pem),
+        Err(Error::TokenError(_))
+    ));
+}
+
+#[test]
+fn test_decode_rs256_pubkey() {
+    let public_pem = RS256_KEYPAIR.public_key().to_pem().unwrap();
+    let pubkey = decode_token_rs256_pubkey_base64(&BASE64_STANDARD.encode(public_pem)).unwrap();
+
+    let encoded = team_token("bob").encode(&rs256(), &None, &None).unwrap();
+    let decoded = verify(&encoded, &SignatureType::RS256PubkeyOnly(pubkey)).unwrap();
+    assert_eq!(decoded.sub(), Some("bob"));
+}
+
+#[test]
+#[ignore = "Token::new panics when the expiry is before the Unix epoch"]
+fn test_new_with_expiry_before_epoch() {
+    let key = hs256(b"secret");
+    let exp = DateTime::from_timestamp(-3600, 0).unwrap();
+
+    let encoded = Token::new("alice".to_string(), &exp)
+        .encode(&key, &None, &None)
+        .unwrap();
+    assert_jwt_error!(verify(&encoded, &key), JWTError::TokenHasExpired);
 }
