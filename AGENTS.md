@@ -181,8 +181,8 @@ VM test.
   `scripts/wiki-cli-help.sh`, which builds `.#atticus` and prints one page to
   stdout. When a change adds, removes or renames a subcommand, flag or `--mode`,
   or edits a clap doc comment, regenerate the page for each binary it touches,
-  e.g. `bash scripts/wiki-cli-help.sh atticusadm > CLI-atticusadm.md` from the
-  repo root, and put the full page in the PR's `## Wiki` section. Don't
-  hand-edit those pages.
+  e.g. `bash scripts/wiki-cli-help.sh atticusadm > "${TMPDIR:-/tmp}/CLI-atticusadm.md"`
+  from the repo root, and put the full page in the PR's `## Wiki` section.
+  Don't hand-edit those pages.
 - **Cargo.lock.** It needs no Nix-side update: crane reads `Cargo.lock`
   directly, and there is no `cargoHash`.
