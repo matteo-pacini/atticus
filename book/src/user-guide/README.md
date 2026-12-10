@@ -17,6 +17,23 @@ To select the `foo` cache from server `central`, use one of the following:
 To configure the default server, set `default-server` in `~/.config/atticus/config.toml`.
 If that file does not exist but `~/.config/attic/config.toml` does, `atticus` reads the latter, prints a deprecation warning, and writes any changes back to it (see [Migrating from Attic](../migrating-from-attic.md)).
 
+Use `NIX_SSL_CERT_FILE` to select a PEM CA bundle for HTTPS, overriding the
+default trust roots and `SSL_CERT_FILE`.
+When it is set and non-empty, `atticus` trusts only the certificates in that bundle.
+If the file cannot be read, contains no certificates, or contains an invalid certificate, `atticus` fails with an error and does not fall back to other roots.
+An empty value is treated as unset.
+
+When `NIX_SSL_CERT_FILE` is unset, `atticus` uses the operating system's trust roots:
+
+- On Linux, the files named by `SSL_CERT_FILE` or `SSL_CERT_DIR`, or else the system bundle. On NixOS, that bundle follows `security.pki`.
+- On macOS, the Keychain.
+
+On macOS, Nix's shell profile and nix-darwin set `NIX_SSL_CERT_FILE`, so `atticus` uses the same bundle as `nix` rather than the Keychain.
+A CA that exists only in the Keychain, such as one installed by MDM, must be added to that bundle, for example with nix-darwin's `security.pki.certificateFiles`.
+
+`atticus` does not read the `ssl-cert-file` setting from `nix.conf`.
+`NIX_SSL_CERT_FILE` affects only the `atticus` client, not `atticusd`.
+
 ## Enabling a cache
 
 To configure Nix to automatically use cache `foo`:
