@@ -78,6 +78,7 @@
     deny(unused_imports, unused_mut, unused_variables)
 )]
 
+pub mod strength;
 pub mod util;
 
 #[cfg(test)]
@@ -237,6 +238,12 @@ pub enum Error {
 
     /// The HS256 secret is empty
     EmptyHs256Secret,
+
+    /// The RS256 key is {bits} bits; keys shorter than 1024 bits are refused. Generate a new key, e.g. with `openssl genrsa -traditional 4096`. Replacing the key invalidates every token issued with the old one.
+    WeakRs256Key {
+        /// Bit length of the RSA modulus.
+        bits: usize,
+    },
 }
 
 /// The supported JWT signature types.

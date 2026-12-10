@@ -156,6 +156,10 @@ interval = "12 hours"
 # Set this to the base64-encoded private half of an RSA PEM PKCS1 key.
 # You can also set it via the `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64`
 # environment variable.
+#
+# Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
+# Keys shorter than 2048 bits are deprecated and print a warning; keys
+# shorter than 1024 bits are refused.
 token-rs256-secret-base64 = "%token_rs256_secret_base64%"
 
 # JWT HS256 secret key
