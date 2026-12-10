@@ -137,3 +137,11 @@ fn test_basic() {
         );
     }
 }
+
+#[test]
+fn test_decode_hs256_secret_rejects_empty_key() {
+    assert!(matches!(
+        decode_token_hs256_secret_base64(""),
+        Err(Error::EmptyHs256Secret)
+    ));
+}
