@@ -11,6 +11,9 @@ use attic::api::v1::cache_config::{
     CacheConfig, CreateCacheRequest, KeypairConfig, RetentionPeriodConfig,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Manage caches on an Atticus server.
 #[derive(Debug, Parser)]
 pub struct Cache {
@@ -202,6 +205,22 @@ async fn configure_cache(sub: Configure) -> Result<()> {
     let config = Config::load()?;
 
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
+    let patch = build_patch(&sub)?;
+
+    let api = ApiClient::from_server_config(server.clone())?;
+    api.configure_cache(cache, &patch).await?;
+
+    eprintln!(
+        "✅ Configured \"{}\" on \"{}\"",
+        cache.as_str(),
+        server_name.as_str()
+    );
+
+    Ok(())
+}
+
+/// Builds the configuration patch that `configure` sends for the given flags.
+fn build_patch(sub: &Configure) -> Result<CacheConfig> {
     let mut patch = CacheConfig::blank();
 
     if sub.public && sub.private {
@@ -224,7 +243,7 @@ async fn configure_cache(sub: Configure) -> Result<()> {
 
     if let Some(period) = sub.retention_period {
         patch.retention_period = Some(RetentionPeriodConfig::Period(period.as_secs() as u32));
-    } else {
+    } else if sub.reset_retention_period {
         patch.retention_period = Some(RetentionPeriodConfig::Global);
     }
 
@@ -232,20 +251,11 @@ async fn configure_cache(sub: Configure) -> Result<()> {
         patch.keypair = Some(KeypairConfig::Generate);
     }
 
-    patch.store_dir = sub.store_dir;
+    patch.store_dir = sub.store_dir.clone();
     patch.priority = sub.priority;
-    patch.upstream_cache_key_names = sub.upstream_cache_key_names;
+    patch.upstream_cache_key_names = sub.upstream_cache_key_names.clone();
 
-    let api = ApiClient::from_server_config(server.clone())?;
-    api.configure_cache(cache, &patch).await?;
-
-    eprintln!(
-        "✅ Configured \"{}\" on \"{}\"",
-        cache.as_str(),
-        server_name.as_str()
-    );
-
-    Ok(())
+    Ok(patch)
 }
 
 async fn destroy_cache(sub: Destroy) -> Result<()> {
