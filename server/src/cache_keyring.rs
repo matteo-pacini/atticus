@@ -33,8 +33,12 @@ use zeroize::Zeroizing;
 
 use attic::signing::NixKeypair;
 
+mod load;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use load::parse_kek;
+pub use load::{CREDENTIAL_CURRENT, CREDENTIAL_PREVIOUS_PREFIX, LoadError, RawKek};
 
 /// Prefix of a v1 envelope, including the separator before the kid.
 const ENVELOPE_V1_PREFIX: &str = "atticus-enc-v1.";
