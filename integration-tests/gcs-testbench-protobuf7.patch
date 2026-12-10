@@ -1,0 +1,20 @@
+diff --git a/testbench/grpc_server.py b/testbench/grpc_server.py
+index 3a301eb..1039fae 100644
+--- a/testbench/grpc_server.py
++++ b/testbench/grpc_server.py
+@@ -224,13 +224,13 @@ def _trim_content_fields(message):
+             field.name == "content"
+             and field.type == pb_descriptor.FieldDescriptor.TYPE_BYTES
+         ):
+-            if field.label == pb_descriptor.FieldDescriptor.LABEL_REPEATED:
++            if field.is_repeated:
+                 message.content = [_trimmed_content(v) for v in value]
+             else:
+                 message.content = _trimmed_content(value)
+             continue
+ 
+-        if field.label == pb_descriptor.FieldDescriptor.LABEL_REPEATED:
++        if field.is_repeated:
+             vals = value
+         else:
+             vals = [value]
