@@ -50,8 +50,7 @@ mod mpsc {
 ///
 /// The writer dumps the store on a blocking thread, usually faster than the reader
 /// uploads. Once the channel is full the writer waits for the reader, so a slow reader
-/// holds at most this many writes in memory rather than most of the NAR. Each message
-/// is one Nix write, of at most 64 KiB, so this is at most about 4 MiB per dump.
+/// holds at most this many writes in memory rather than most of the NAR.
 const CHANNEL_CAPACITY: usize = 64;
 
 /// Async write request.
