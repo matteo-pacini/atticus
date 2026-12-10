@@ -1083,3 +1083,39 @@ fn test_oobe_first_run() {
     runtime.block_on(load_config(None, true)).unwrap();
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), written);
 }
+
+/// Test-only keys from the token crate's key-strength tests.
+const TEST_ONLY_RSA_1023: &str = include_str!("../../../token/src/strength/test-keys/rsa-1023.pem");
+const TEST_ONLY_RSA_1024: &str = include_str!("../../../token/src/strength/test-keys/rsa-1024.pem");
+
+#[test]
+fn test_check_jwt_key_strength_rs256() {
+    for pem in [TEST_ONLY_RSA_1023, TEST_ONLY_RSA_1024] {
+        let keypair = RS256KeyPair::from_pem(pem).unwrap();
+        let pubkey = keypair.public_key();
+
+        let configs = [
+            JWTSigningConfig::RS256SignAndVerify(Box::new(keypair)),
+            JWTSigningConfig::RS256VerifyOnly(pubkey),
+        ];
+        for config in &configs {
+            let result = check_jwt_key_strength(config);
+            if pem == TEST_ONLY_RSA_1023 {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().unwrap().contains("1024 bits"));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_check_jwt_key_strength_hs256() {
+    let config = |secret: &[u8]| JWTSigningConfig::HS256SignAndVerify(HS256Key::from_bytes(secret));
+
+    let warning = check_jwt_key_strength(&config(b"test secret")).unwrap();
+    assert!(warning.unwrap().contains("11 bytes"));
+
+    let warning = check_jwt_key_strength(&config(b"atticus-check-config-dummy-key!!")).unwrap();
+    assert_eq!(warning, None);
+}

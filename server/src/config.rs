@@ -13,6 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, de, de::IgnoredAny};
 use xdg::BaseDirectories;
 
+use crate::access::strength::{KeyStrength, check_key_strength};
 use crate::access::{
     HS256Key, RS256KeyPair, RS256PublicKey, decode_token_hs256_secret_base64,
     decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
@@ -869,8 +870,11 @@ fn unknown_key_warning(key: &str, source: &str) -> String {
 }
 
 /// Loads the configuration in the standard order.
+///
+/// Refuses to load a configuration whose JWT key is too weak to use, and
+/// prints a warning to stderr if the key is below the recommended size.
 pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result<Config> {
-    if let Some(config_path) = config_path {
+    let config = if let Some(config_path) = config_path {
         load_config_from_path(config_path)
     } else if let Some(config_env) =
         resolve_env(ENV_CONFIG_BASE64, ENV_CONFIG_BASE64_DEPRECATED, |key| {
@@ -890,7 +894,24 @@ pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result
         }
 
         load_config_from_path(&config_path)
+    }?;
+
+    if let Some(warning) = check_jwt_key_strength(&config.jwt.signing_config)? {
+        eprintln!("warning: {warning}");
     }
+    Ok(config)
+}
+
+/// Applies the key-strength policy of [`check_key_strength`] to a signing
+/// config, returning the warning to print, if any.
+fn check_jwt_key_strength(signing_config: &JWTSigningConfig) -> Result<Option<String>> {
+    let strength = match signing_config {
+        JWTSigningConfig::RS256SignAndVerify(key) => KeyStrength::of_rs256_keypair(key),
+        JWTSigningConfig::RS256VerifyOnly(key) => KeyStrength::of_rs256_pubkey(key),
+        JWTSigningConfig::HS256SignAndVerify(key) => KeyStrength::of_hs256(key),
+    };
+
+    Ok(check_key_strength(strength)?)
 }
 
 /// Returns the path of the configuration file in `$XDG_CONFIG_HOME`.
