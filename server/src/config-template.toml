@@ -131,6 +131,43 @@ interval = "12 hours"
 # disabled by default. You can enable it on a per-cache basis.
 #default-retention-period = "6 months"
 
+# Encryption of cache signing keys at rest
+#
+# With a key encryption key (KEK), the signing keys of caches are stored
+# encrypted in the database. A KEK is the base64 encoding of 32 random
+# bytes; generate one with:
+#
+#   openssl rand -base64 32 > /run/keys/atticus-cache-kek
+#
+# Keep the KEK apart from the database and its backups.
+#
+# The current KEK can also be set with the `ATTICUS_SERVER_CACHE_KEK_FILE`
+# or `ATTICUS_SERVER_CACHE_KEK_BASE64` environment variable, or as the
+# systemd credential `atticus-cache-kek`. Previous KEKs can also be set as
+# systemd credentials named `atticus-cache-kek-previous-*`. Set each of
+# the two in one place only.
+#[cache-key-encryption]
+# File holding the current KEK, which encrypts and decrypts
+#kek-file = "/run/keys/atticus-cache-kek"
+
+# The current KEK, inline
+#
+# Do not use this if others can read this file (e.g., in the Nix store).
+# Set at most one of `kek-file` and `kek-base64`.
+#kek-base64 = ""
+
+# Files holding previous KEKs, which only decrypt
+#
+# Keep a KEK here after replacing it, until no key is encrypted with it.
+#previous-kek-files = []
+
+# Whether to refuse cache signing keys that are stored unencrypted
+#require-encrypted = false
+
+# Whether to store cache signing keys unencrypted without a warning when no
+# KEK is configured
+#allow-plaintext = false
+
 [jwt]
 # WARNING: Changing _anything_ in this section will break any existing
 # tokens. If you need to regenerate them, ensure that you use the the
