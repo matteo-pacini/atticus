@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use displaydoc::Display;
 
+#[cfg(test)]
+mod tests;
+
 pub type AtticResult<T> = Result<T, AtticError>;
 
 /// An error.
