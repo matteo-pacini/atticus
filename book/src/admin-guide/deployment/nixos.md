@@ -1,6 +1,6 @@
 # Deploying to NixOS
 
-Attic provides [a NixOS module](https://github.com/zhaofengli/attic/blob/main/nixos/atticd.nix) that allows you to deploy the Attic Server on a NixOS machine.
+Atticus provides [a NixOS module](https://github.com/matteo-pacini/atticus/blob/main/nixos/atticusd.nix) that allows you to deploy the Atticus Server on a NixOS machine.
 
 ## Prerequisites
 
@@ -20,8 +20,10 @@ nix run nixpkgs#openssl -- genrsa -traditional 4096 | base64 -w0
 Create a file on the server containing the following contents:
 
 ```
-ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64="output from above"
+ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64="output from above"
 ```
+
+The older `ATTIC_SERVER_*` variable names are still accepted but deprecated: `atticusd` prints a deprecation warning when it reads one.
 
 Ensure the file is only accessible by root.
 
@@ -29,8 +31,14 @@ Ensure the file is only accessible by root.
 
 You can import the module in one of two ways:
 
-- Ad-hoc: Import the `nixos/atticd.nix` from [the repository](https://github.com/zhaofengli/attic).
-- Flakes: Add `github:zhaofengli/attic` as an input, then import `attic.nixosModules.atticd`.
+- Ad-hoc: Import the `nixos/atticusd.nix` from [the repository](https://github.com/matteo-pacini/atticus).
+- Flakes: Add `github:matteo-pacini/atticus` as an input, then import `atticus.nixosModules.atticusd`.
+
+Importing `nixosModules.atticusd` (or the deprecated `nixosModules.atticd`, or `nixos/atticusd.nix` by path) disables the `services.atticd` module that ships with nixpkgs.
+You cannot use both.
+Existing `services.atticd.*` settings are redirected to `services.atticusd.*` with a rename warning.
+To keep using nixpkgs' own module instead, do not import this module.
+Applying this flake's overlay together with nixpkgs' module is unsupported: its `attic-server` no longer has `bin/atticadm`, so nixpkgs' `atticd-atticadm` breaks.
 
 ## Configuration
 
@@ -38,11 +46,11 @@ You can import the module in one of two ways:
 
 ```nix
 {
-  services.atticd = {
+  services.atticusd = {
     enable = true;
 
     # Replace with absolute path to your environment file
-    environmentFile = "/etc/atticd.env";
+    environmentFile = "/etc/atticusd.env";
 
     settings = {
       listen = "[::]:8080";
@@ -76,10 +84,14 @@ You can import the module in one of two ways:
 }
 ```
 
-After the new configuration is deployed, the Attic Server will be accessible on port 8080.
+After the new configuration is deployed, the Atticus Server will be accessible on port 8080.
 It's highly recommended to place it behind a reverse proxy like [NGINX](https://nixos.wiki/wiki/Nginx) to provide HTTPS.
 
 ## Operations
 
-The NixOS module installs the `atticd-atticadm` wrapper which runs the `atticadm` command as the `atticd` user.
-Use this command to [generate new tokens](../../reference/atticadm-cli.md#atticadm-make-token) to be distributed to users.
+The NixOS module installs the `atticusd-atticusadm` wrapper which runs the `atticusadm` command as the `atticd` user.
+Use this command to [generate new tokens](../../reference/atticusadm-cli.md#atticusadm-make-token) to be distributed to users.
+The `atticd-atticadm` wrapper is still installed, but it is deprecated: it prints a warning and runs `atticusd-atticusadm`.
+
+The service keeps the `atticd` names, so existing deployments keep their data: the systemd unit is `atticd.service`, it runs as the `atticd` user and group, and its default state lives in `/var/lib/atticd`.
+Use `systemctl status atticd` and `journalctl -u atticd` to inspect it.
