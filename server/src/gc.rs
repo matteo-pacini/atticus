@@ -8,8 +8,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{QueryOrder, QuerySelect};
-use sea_orm::sea_query::{LockBehavior, LockType, Query};
-use sea_orm::{ConnectionTrait, ExprTrait, FromQueryResult};
+use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
+use sea_orm::{Condition, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
 use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,7 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
+use crate::database::entity::pin_object::{self, Entity as PinObject};
 use crate::storage::{StorageBackend, StorageBackendImpl};
 
 /// The most batches of Deleted chunks one garbage collection run reaps.
@@ -126,29 +127,73 @@ async fn run_time_based_garbage_collection(state: &State, now: DateTime<Utc>) ->
     let mut objects_deleted = 0;
 
     for (cache, cutoff) in caches {
-        let deletion = Object::delete_many()
-            .filter(object::Column::CacheId.eq(cache.id))
-            .filter(object::Column::CreatedAt.lt(cutoff))
-            .filter(
-                object::Column::LastAccessedAt
-                    .is_null()
-                    .or(object::Column::LastAccessedAt.lt(cutoff)),
-            )
-            .exec(db)
-            .await?;
+        let (deleted, pinned) = delete_expired_objects(db, cache.id, cutoff).await?;
 
+        if pinned > 0 {
+            tracing::info!(
+                "Not deleting {} pinned objects from {} (ID {})",
+                pinned,
+                cache.name,
+                cache.id
+            );
+        }
         tracing::info!(
             "Deleted {} objects from {} (ID {})",
-            deletion.rows_affected,
+            deleted,
             cache.name,
             cache.id
         );
-        objects_deleted += deletion.rows_affected;
+        objects_deleted += deleted;
     }
 
     tracing::info!("Deleted {} objects in total", objects_deleted);
 
     Ok(())
+}
+
+/// Deletes the objects of cache `cache_id` that were neither created nor
+/// accessed since `cutoff`, except those that a pin keeps.
+///
+/// Pins of a soft-deleted cache keep nothing. Returns the number of objects
+/// deleted and the number kept by pins.
+async fn delete_expired_objects(
+    db: &DatabaseConnection,
+    cache_id: i64,
+    cutoff: DateTime<Utc>,
+) -> Result<(u64, u64)> {
+    let expired = Condition::all()
+        .add(object::Column::CacheId.eq(cache_id))
+        .add(object::Column::CreatedAt.lt(cutoff))
+        .add(
+            object::Column::LastAccessedAt
+                .is_null()
+                .or(object::Column::LastAccessedAt.lt(cutoff)),
+        );
+
+    let pinned_hashes = Query::select()
+        .from(PinObject)
+        .column((PinObject, pin_object::Column::StorePathHash))
+        .inner_join(
+            Cache,
+            Expr::col((Cache, cache::Column::Id)).equals((PinObject, pin_object::Column::CacheId)),
+        )
+        .and_where(Expr::col((PinObject, pin_object::Column::CacheId)).eq(cache_id))
+        .and_where(Expr::col((Cache, cache::Column::DeletedAt)).is_null())
+        .to_owned();
+
+    let pinned = Object::find()
+        .filter(expired.clone())
+        .filter(object::Column::StorePathHash.in_subquery(pinned_hashes.clone()))
+        .count(db)
+        .await?;
+
+    let deletion = Object::delete_many()
+        .filter(expired)
+        .filter(object::Column::StorePathHash.not_in_subquery(pinned_hashes))
+        .exec(db)
+        .await?;
+
+    Ok((deletion.rows_affected, pinned))
 }
 
 #[instrument(skip_all)]
