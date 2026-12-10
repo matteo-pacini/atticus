@@ -32,9 +32,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # docs_only=true only if every changed file is *.md (any depth) or under
-      # book/. Any error, an empty list or a new-branch push gives false, and
-      # the step still succeeds: a false answer only runs more jobs.
+      # docs_only=true only if every changed file is *.md (any depth). Any
+      # error, an empty list or a new-branch push gives false, and the step
+      # still succeeds: a false answer only runs more jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -76,7 +76,7 @@ jobs:
             while IFS= read -r -d '' f; do
               n=$((n + 1))
               case "$f" in
-                book/* | *.md) printf 'docs  %q\n' "$f" ;;
+                *.md) printf 'docs  %q\n' "$f" ;;
                 *) printf 'code  %q\n' "$f"; return 1 ;;
               esac
             done <"$list"
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
       - name: nix build
-        run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server .#book
+        run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server
 
   build:
     name: build (${{ matrix.system }})

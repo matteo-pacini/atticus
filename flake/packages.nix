@@ -99,10 +99,6 @@ in
           attic-static = self'.packages.atticus-static;
           attic-client-static = self'.packages.atticus-client-static;
           attic-server-static = self'.packages.atticus-server-static;
-
-          book = pkgs.callPackage ../book {
-            attic = self'.packages.atticus;
-          };
         };
       }
 
