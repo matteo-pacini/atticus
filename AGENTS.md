@@ -11,7 +11,11 @@ built and packaged with Nix (flake-parts + crane).
   bridge found via pkg-config (Nix >= 2.24, C++23). Outside the shell the build
   fails in `attic/build.rs`.
 - The toolchain is nixpkgs `rustc`. There is no rustup and no
-  `rust-toolchain.toml`.
+  `rust-toolchain.toml`. To pin another one for the packages and the dev shell,
+  set `perSystem.attic.toolchain` to a function of the package set (contract in
+  `flake/packages.nix`): normally built from nixpkgs' `rust_1_XX`, or, when a
+  Rust newer than nixpkgs is needed, from a `rust-toolchain.toml` through
+  rust-overlay, which adds a flake input.
 - The MSRV is `rust-version` in the root `[workspace.package]`. It equals the
   rustc of the flake's `nixpkgs-stable` input; raise both together.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. Do not export `RUSTFLAGS`:
