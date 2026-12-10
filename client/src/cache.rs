@@ -75,3 +75,6 @@ impl FromStr for ServerName {
         Ok(Self(CacheName::from_str(s)?))
     }
 }
+
+#[cfg(test)]
+mod tests;
