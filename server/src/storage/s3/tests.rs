@@ -272,3 +272,90 @@ fn instance_credentials_are_fetched_once() {
     let fetches = requests.iter().filter(|r| r.contains(&role_path)).count();
     assert_eq!(fetches, 1, "IMDS requests: {requests:#?}");
 }
+
+/// Presigns a download and splits the URL into the part before `?` and its query pairs.
+async fn presign(backend: &S3Backend, file: &RemoteFile) -> (String, Vec<(String, String)>) {
+    let Download::Url(url) = backend.download_file_db(file, false).await.unwrap() else {
+        panic!("prefer_stream = false must return a presigned URL");
+    };
+    let (base, query) = url.split_once('?').unwrap();
+    let pairs = query
+        .split('&')
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap();
+            (k.to_owned(), v.to_owned())
+        })
+        .collect();
+    (base.to_owned(), pairs)
+}
+
+fn param<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("missing query parameter {key} in {pairs:?}"))
+}
+
+/// The credential scope without its date: `<key id>/<region>/<service>/aws4_request`.
+fn scope_without_date(pairs: &[(String, String)]) -> String {
+    let parts: Vec<_> = param(pairs, "X-Amz-Credential").split("%2F").collect();
+    assert_eq!(parts.len(), 5, "{parts:?}");
+    [parts[0], parts[2], parts[3], parts[4]].join("/")
+}
+
+#[tokio::test]
+async fn presigned_url_is_path_style_on_endpoint() {
+    let backend = S3Backend::new(backend_config()).await.unwrap();
+
+    let (base, pairs) = presign(
+        &backend,
+        &s3_file("eu-west-1", "configured-bucket", "dir/abc.chunk"),
+    )
+    .await;
+
+    assert_eq!(base, "http://127.0.0.1:9/configured-bucket/dir/abc.chunk");
+    assert_eq!(param(&pairs, "X-Amz-Expires"), "600");
+    assert_eq!(param(&pairs, "X-Amz-Algorithm"), "AWS4-HMAC-SHA256");
+    assert_eq!(param(&pairs, "X-Amz-SignedHeaders"), "host");
+    assert_eq!(scope_without_date(&pairs), "AKID/eu-west-1/s3/aws4_request");
+    assert_eq!(param(&pairs, "X-Amz-Signature").len(), 64);
+}
+
+#[tokio::test]
+async fn presign_uses_region_and_bucket_of_the_file() {
+    let backend = S3Backend::new(backend_config()).await.unwrap();
+
+    let (base, pairs) = presign(&backend, &s3_file("us-west-2", "other-bucket", "k")).await;
+
+    assert_eq!(base, "http://127.0.0.1:9/other-bucket/k");
+    assert_eq!(scope_without_date(&pairs), "AKID/us-west-2/s3/aws4_request");
+
+    // The cross-region client must not replace the backend's own client.
+    let (_, pairs) = presign(&backend, &s3_file("eu-west-1", "configured-bucket", "k")).await;
+    assert_eq!(scope_without_date(&pairs), "AKID/eu-west-1/s3/aws4_request");
+}
+
+#[tokio::test]
+async fn foreign_remote_files_are_rejected() {
+    let backend = S3Backend::new(backend_config()).await.unwrap();
+    let foreign = [
+        RemoteFile::Local(crate::storage::LocalRemoteFile {
+            name: "abc".to_owned(),
+        }),
+        RemoteFile::Http(crate::storage::HttpRemoteFile {
+            url: "https://example.com/abc".to_owned(),
+        }),
+    ];
+
+    for file in &foreign {
+        for prefer_stream in [false, true] {
+            let Err(e) = backend.download_file_db(file, prefer_stream).await else {
+                panic!("{file:?} must be rejected");
+            };
+            assert!(e.to_string().starts_with("Storage error:"), "{e}");
+        }
+        let e = backend.delete_file_db(file).await.unwrap_err();
+        assert!(e.to_string().starts_with("Storage error:"), "{e}");
+    }
+}
