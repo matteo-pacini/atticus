@@ -98,9 +98,10 @@ pub struct Config {
     /// API endpoint is synthesized from the client's `Host` header which may
     /// be insecure.
     ///
-    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/atticus/`
-    /// not `https://domain.tld/atticus`).
+    /// A trailing slash is appended if missing, so `https://domain.tld/atticus`
+    /// becomes `https://domain.tld/atticus/`.
     #[serde(rename = "api-endpoint")]
+    #[serde(default, deserialize_with = "deserialize_endpoint")]
     pub api_endpoint: Option<String>,
 
     /// The canonical Nix Binary Cache endpoint of this server.
@@ -109,7 +110,10 @@ pub struct Config {
     /// to a different value.
     ///
     /// If unconfigured, it's assumed to be the same as `api_endpoint`.
+    ///
+    /// A trailing slash is appended if missing.
     #[serde(rename = "substituter-endpoint")]
+    #[serde(default, deserialize_with = "deserialize_endpoint")]
     pub substituter_endpoint: Option<String>,
 
     /// Whether to soft-delete caches.
@@ -749,6 +753,21 @@ where
             token-hs256-secret-base64 = \"your token\"\n\
             ",
     ))
+}
+
+/// Deserializes an optional endpoint URL, appending a trailing slash if missing.
+fn deserialize_endpoint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let endpoint = Option::<String>::deserialize(deserializer)?;
+
+    Ok(endpoint.map(|mut endpoint| {
+        if !endpoint.ends_with('/') {
+            endpoint.push('/');
+        }
+        endpoint
+    }))
 }
 
 fn deserialize_token_hs256_secret_base64<'de, D>(deserializer: D) -> Result<HS256Key, D::Error>

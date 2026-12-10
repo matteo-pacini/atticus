@@ -477,3 +477,36 @@ fn test_deprecated_env_names_are_used() {
         JWTSigningConfig::HS256SignAndVerify(_)
     ));
 }
+
+#[test]
+fn test_endpoints_end_with_slash() {
+    let config = config_with_storage(LOCAL_STORAGE);
+    let load = |api: &str, substituter: &str| {
+        let toml =
+            format!("api-endpoint = \"{api}\"\nsubstituter-endpoint = \"{substituter}\"\n{config}");
+        let config = load_config_from_str(&toml).unwrap();
+        (
+            config.api_endpoint.unwrap(),
+            config.substituter_endpoint.unwrap(),
+        )
+    };
+
+    assert_eq!(
+        load("https://host/prefix", "https://cdn.test"),
+        (
+            "https://host/prefix/".to_owned(),
+            "https://cdn.test/".to_owned()
+        )
+    );
+    assert_eq!(
+        load("https://host/prefix/", "https://cdn.test/"),
+        (
+            "https://host/prefix/".to_owned(),
+            "https://cdn.test/".to_owned()
+        )
+    );
+
+    let config = load_config_from_str(&config).unwrap();
+    assert_eq!(config.api_endpoint, None);
+    assert_eq!(config.substituter_endpoint, None);
+}
