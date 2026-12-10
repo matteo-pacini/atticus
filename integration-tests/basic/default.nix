@@ -28,6 +28,24 @@ let
     chmod +x $name
   '';
 
+  # `root` references `dep`; `absent` is never pushed.
+  pinClosure = pkgs.writeText "pin-closure.nix" ''
+    let
+      mk = name: script: derivation {
+        inherit name;
+        builder = "/bin/sh";
+        args = [ "-c" script ];
+        system = builtins.currentSystem;
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+      };
+    in rec {
+      dep = mk "pin-dep" "echo dep > $out";
+      root = mk "pin-root" "echo ''${dep} > $out";
+      absent = mk "pin-absent" "echo absent > $out";
+    }
+  '';
+
   databaseModules = {
     sqlite = {
       query = "${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db";
@@ -422,13 +440,15 @@ in {
 
       root_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --push '*' --pull '*' --delete '*' --create-cache '*' --destroy-cache '*' --configure-cache '*' --configure-cache-retention '*' </dev/null").strip()
       readonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-readonly' --validity '1 month' --pull 'test' --pull 'private-cache' </dev/null").strip()
+      pushonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-push' --validity '1 month' --pull 'test' --push 'test' </dev/null").strip()
 
       client.succeed(f"atticus login --set-default root http://server:8080 {root_token}")
       client.succeed(f"atticus login readonly http://server:8080 {readonly_token}")
+      client.succeed(f"atticus login pushonly http://server:8080 {pushonly_token}")
       client.succeed("atticus login anon http://server:8080")
 
       with subtest("Check that we can list configured servers"):
-          servers = "anon\nreadonly\nroot\n"
+          servers = "anon\npushonly\nreadonly\nroot\n"
           assert client.succeed("atticus server list") == servers
           assert client.succeed("atticus server ls") == servers
 
@@ -649,13 +669,57 @@ in {
           client.succeed(f"ls {stdin_drv}")
           client.succeed(f"grep hello {stdin_out}")
 
-      with subtest("Check that we can trigger garbage collection"):
+      with subtest("Check that we can pin a path with its closure"):
+          pinned_root = client.succeed("nix-build --no-out-link ${pinClosure} -A root").strip()
+          pinned_dep = client.succeed("nix-build --no-out-link ${pinClosure} -A dep").strip()
+          absent = client.succeed("nix-build --no-out-link ${pinClosure} -A absent").strip()
+          assert pinned_dep in client.succeed(f"nix-store -q --references {pinned_root}")
+          client.succeed(f"atticus push test {pinned_root}")
+
+          assert client.succeed("atticus pin --list test").strip() == ""
+          client.succeed(f"atticus pin test keep {pinned_root}")
+          assert client.succeed("atticus pin --list test").strip() == f"keep -> {pinned_root}"
+
+          # Pinning the same path again needs no delete permission.
+          client.succeed(f"atticus pin pushonly:test keep {pinned_root}")
+          client.succeed("atticus pin pushonly:test --list")
+
+      with subtest("Check that we cannot pin or unpin without required permissions"):
+          for remote in ["readonly:test", "anon:test"]:
+              client.fail(f"atticus pin --list {remote}")
+              client.fail(f"atticus pin {remote} other {pinned_root}")
+              client.fail(f"atticus unpin {remote} keep")
+
+          # Re-pointing a pin and unpinning need the delete permission.
+          for command in [f"atticus pin pushonly:test keep {test_file}", "atticus unpin pushonly:test keep"]:
+              output = client.fail(f"{command} 2>&1")
+              assert "User does not have permission" in output, output
+
+          output = client.fail(f"atticus pin test other {absent} 2>&1")
+          assert "NoSuchObject" in output, output
+          assert client.succeed("atticus pin --list test").strip() == f"keep -> {pinned_root}"
+
+      with subtest("Check that garbage collection keeps pinned closures"):
           test_file_hash = test_file.removeprefix("/nix/store/")[:32]
-          client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
+          pinned_hashes = [p.removeprefix("/nix/store/")[:32] for p in [pinned_root, pinned_dep]]
+          for h in [test_file_hash, *pinned_hashes]:
+              client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{h}.narinfo")
           client.succeed("atticus cache configure test --retention-period 1s")
           time.sleep(2)
-          server.succeed("${cmd.atticusd} --mode garbage-collector-once")
+          gc_log = server.succeed("export RUST_LOG=info && ${cmd.atticusd} --mode garbage-collector-once 2>&1")
+          assert "Not deleting 2 pinned objects" in gc_log, gc_log
           client.fail(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
+          for h in pinned_hashes:
+              client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{h}.narinfo")
+
+      with subtest("Check that garbage collection collects paths once unpinned"):
+          client.succeed("atticus unpin test keep")
+          client.succeed("atticus unpin test keep")
+          assert client.succeed("atticus pin --list test").strip() == ""
+          time.sleep(2)
+          server.succeed("${cmd.atticusd} --mode garbage-collector-once")
+          for h in pinned_hashes:
+              client.fail(f"curl -sL --fail-with-body http://server:8080/test/{h}.narinfo")
 
       ${lib.optionalString (config.storage == "local") ''
       with subtest("Check that all chunks are actually deleted after GC"):
@@ -687,6 +751,7 @@ in {
           client.succeed(f"nix-store -r {test2_file}")
 
       with subtest("Check that we can destroy the cache"):
+          client.succeed(f"atticus pin test last {test2_file}")
           client.succeed("atticus cache info test")
           client.succeed("atticus cache destroy --no-confirm test")
           client.fail("atticus cache info test")
