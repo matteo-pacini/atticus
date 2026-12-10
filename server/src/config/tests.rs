@@ -156,6 +156,14 @@ const S3_STORAGE: &str = r#"
     credentials = { access_key_id = "id", secret_access_key = "secret" }
 "#;
 
+const GCS_STORAGE: &str = r#"
+    type = "gcs"
+    bucket = "bucket"
+    credentials-file = "/run/credentials/atticd.service/gcs.json"
+    endpoint = "http://127.0.0.1"
+    grpc-endpoint = "http://127.0.0.1:8888"
+"#;
+
 fn config_with_storage(storage: &str) -> String {
     BASE_CONFIG.replace("{storage}", storage)
 }
@@ -239,6 +247,10 @@ fn test_valid_config() {
     let config = load_config_from_str(&config_with_storage(S3_STORAGE)).unwrap();
     assert!(matches!(config.storage, StorageConfig::S3(_)));
     assert!(config.unknown_keys().is_empty());
+
+    let config = load_config_from_str(&config_with_storage(GCS_STORAGE)).unwrap();
+    assert!(matches!(config.storage, StorageConfig::Gcs(_)));
+    assert!(config.unknown_keys().is_empty());
 }
 
 #[test]
@@ -259,6 +271,7 @@ fn test_template_is_valid() {
 fn test_unknown_nested_keys_are_ignored() {
     let local = config_with_storage(LOCAL_STORAGE);
     let s3 = config_with_storage(S3_STORAGE);
+    let gcs = config_with_storage(GCS_STORAGE);
     let cases = [
         (
             &local,
@@ -272,6 +285,12 @@ fn test_unknown_nested_keys_are_ignored() {
             "type = \"s3\"",
             "endpoint-url = \"x\"",
             "storage.endpoint-url",
+        ),
+        (
+            &gcs,
+            "type = \"gcs\"",
+            "credentials_file = \"x\"",
+            "storage.credentials_file",
         ),
         (
             &local,
@@ -778,8 +797,8 @@ fn test_storage_type_is_required() {
         "missing field `type`",
     );
     assert_rejected(
-        &config_with_storage("type = \"gcs\"\nbucket = \"bucket\""),
-        "unknown variant `gcs`",
+        &config_with_storage("type = \"azure\"\nbucket = \"bucket\""),
+        "unknown variant `azure`",
     );
 
     let s3 = config_with_storage(S3_STORAGE);

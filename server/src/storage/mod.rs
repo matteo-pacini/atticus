@@ -1,5 +1,6 @@
 //! Remote file storage.
 
+mod gcs;
 mod local;
 mod s3;
 
@@ -9,6 +10,7 @@ use tokio::io::AsyncRead;
 
 use crate::error::ServerResult;
 
+pub(crate) use self::gcs::{GcsBackend, GcsRemoteFile, GcsStorageConfig};
 pub(crate) use self::local::{LocalBackend, LocalRemoteFile, LocalStorageConfig};
 pub(crate) use self::s3::{S3Backend, S3RemoteFile, S3StorageConfig};
 
@@ -22,6 +24,10 @@ pub(crate) use self::s3::{S3Backend, S3RemoteFile, S3StorageConfig};
 pub enum RemoteFile {
     /// File in an S3-compatible storage bucket.
     S3(S3RemoteFile),
+
+    /// File in a Google Cloud Storage bucket.
+    #[serde(rename = "GCS")]
+    Gcs(GcsRemoteFile),
 
     /// File in local storage.
     Local(LocalRemoteFile),
@@ -43,9 +49,18 @@ pub enum Download {
 
 #[enum_dispatch(StorageBackend)]
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a single instance is created and shared behind an Arc"
+)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "enum_dispatch names each variant after the backend type it holds"
+)]
 pub(crate) enum StorageBackendImpl {
     LocalBackend,
     S3Backend,
+    GcsBackend,
 }
 
 // TODO: Maybe make RemoteFile the one true reference instead of having two sets of APIs?
@@ -88,6 +103,7 @@ impl RemoteFile {
     pub fn remote_file_id(&self) -> String {
         match self {
             Self::S3(f) => format!("s3:{}/{}/{}", f.region, f.bucket, f.key),
+            Self::Gcs(f) => format!("gcs:{}/{}", f.bucket, f.name),
             Self::Http(f) => format!("http:{}", f.url),
             Self::Local(f) => format!("local:{}", f.name),
         }
