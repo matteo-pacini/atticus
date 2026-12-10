@@ -1,5 +1,6 @@
 mod cache_config;
 mod get_missing_paths;
+mod pins;
 mod upload_path;
 
 use axum::{
@@ -34,5 +35,12 @@ pub(crate) fn get_router() -> Router {
         .route(
             "/_api/v1/cache-config/{cache}",
             delete(cache_config::destroy_cache),
+        )
+        .route("/_api/v1/pins/{cache}", get(pins::list_pins))
+        .route(
+            "/_api/v1/pins/{cache}/{name}",
+            get(pins::get_pin)
+                .put(pins::create_pin)
+                .delete(pins::delete_pin),
         )
 }
