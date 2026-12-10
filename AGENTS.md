@@ -11,7 +11,7 @@ built and packaged with Nix (flake-parts + crane).
   bridge found via pkg-config (Nix >= 2.24, C++23). Outside the shell the build
   fails in `attic/build.rs`.
 - The toolchain is nixpkgs `rustc`. There is no rustup and no
-  `rust-toolchain.toml`. The `wasm32-unknown-unknown` std is already included.
+  `rust-toolchain.toml`.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. Do not export `RUSTFLAGS`:
   it replaces that setting and forces a full rebuild.
 - The `nix_store` unit tests talk to the real nix-daemon. They need
@@ -22,10 +22,10 @@ built and packaged with Nix (flake-parts + crane).
 
 | Crate | Path | Produces | Notes |
 |---|---|---|---|
-| `attic` | `attic/` | library | Shared types (`api/`), chunking, hashing, signing, Nix store FFI (`nix_store/`). Must stay wasm32-buildable with `--no-default-features -F chunking -F io`. |
+| `attic` | `attic/` | library | Shared types (`api/`), chunking, hashing, signing, Nix store FFI (`nix_store/`). |
 | `attic-client` | `client/` | `atticus` | CLI: login, use, push, cache, watch-store. |
 | `attic-server` | `server/` | `atticusd`, `atticusadm` | axum 0.8, SeaORM 2.0 (SQLite/PostgreSQL), storage `local`/`s3`. |
-| `attic-token` | `token/` | library | JWT tokens. Must stay wasm32-buildable. |
+| `attic-token` | `token/` | library | JWT tokens. |
 
 Other directories:
 
@@ -44,8 +44,7 @@ Run these from the repo root, in order. Warm times on a 72-core machine; a first
 | 2 | `cargo clippy --workspace --all-targets -- -D warnings` | always | ~1s | no, but keep it green |
 | 3 | `cargo test --workspace` | always | ~35s | yes, as a release build in Nix |
 | 4 | `cargo check --workspace --tests --release` | always | ~1s | yes, implicitly (see below) |
-| 5 | `just ci-build-wasm` | when touching `attic/` or `token/` | ~1s | yes (Linux) |
-| 6 | `cargo doc --workspace --no-deps` | when touching doc comments; add no new warnings | ~1s | no |
+| 5 | `cargo doc --workspace --no-deps` | when touching doc comments; add no new warnings | ~1s | no |
 
 Step 4 exists because CI compiles everything in release. Every crate root has
 `#![cfg_attr(not(debug_assertions), deny(unused_imports, unused_mut, unused_variables))]`,
@@ -156,8 +155,7 @@ VM test.
     first-run output) and check `nixos/atticusd.nix`, which validates the config
     with `atticusd --mode check-config` at build time.
 - **Shared API types.** Types in `attic/src/api/` are used by both client and
-  server, and must still build for wasm32. Run `just ci-build-wasm` after
-  changing them.
+  server.
 - **CLI docs.** The book generates CLI reference pages from `--help` output. A
   new or renamed `atticus`/`atticusadm` subcommand has to be added to the list in
   `book/colorized-help.nix`. Don't hand-edit `book/src/reference/*-cli.md`.

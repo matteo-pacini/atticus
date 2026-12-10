@@ -122,11 +122,6 @@ jobs:
         run: |
           .ci/run just ci-unit-tests ${{ matrix.nix }}
 
-      - name: Build WebAssembly crates
-        if: runner.os == 'Linux'
-        run: |
-          .ci/run just ci-build-wasm
-
       # TODO: Just take a diff of the list of store paths, also abstract all of this out
       - name: Push build artifacts
         run: |
