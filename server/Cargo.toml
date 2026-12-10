@@ -28,7 +28,10 @@ async-stream = "0.3.6"
 async-trait = "0.1.88"
 aws-config = "1.8.1"
 aws-lc-rs = { version = "1.17.0", default-features = false, features = ["aws-lc-sys"] }
-aws-sdk-s3 = "1.135.0"
+# The default features minus `rustls`, which only adds the legacy hyper 0.14 /
+# rustls 0.21 connector. Behavior versions from v2026_01_12 on use
+# `default-https-client` (rustls 0.23 with aws-lc-rs) instead.
+aws-sdk-s3 = { version = "1.135.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 axum = "0.8.9"
 axum-macros = "0.5.1"
 base64 = "0.22.1"
