@@ -1,0 +1,330 @@
+name: CI
+
+on:
+  # No branch filter: an upper layer of a stack may target another branch.
+  # ready_for_review starts the FULL run; converted_to_draft starts nothing.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Mode. FULL: a push, or a PR that is not a draft. DRAFT: a draft PR.
+# Every job derives it from the github context with the same expression:
+#   github.event_name == 'push' || !github.event.pull_request.draft
+# On push, github.event.pull_request is null, so the left operand decides.
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # docs_only=true only if every changed file is *.md (any depth) or under
+      # book/. Any error, an empty list or a new-branch push gives false, and
+      # the step still succeeds: a false answer only runs more jobs.
+      - name: Classify the change
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -u
+          list=$(mktemp)
+          resolve_range() {
+            case "${EVENT_NAME:-}" in
+              pull_request)
+                [ -n "${BASE_SHA:-}" ] && [ -n "${HEAD_SHA:-}" ] || return 1
+                from=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || return 1
+                to=$HEAD_SHA
+                ;;
+              push)
+                [ -n "${BEFORE_SHA:-}" ] && [ -n "${AFTER_SHA:-}" ] || return 1
+                case "$BEFORE_SHA" in
+                  *[!0]*) ;;
+                  *) echo "before is all zeros (new branch)"; return 1 ;;
+                esac
+                from=$BEFORE_SHA
+                to=$AFTER_SHA
+                ;;
+              *) echo "unexpected event: ${EVENT_NAME:-}"; return 1 ;;
+            esac
+          }
+          classify() {
+            resolve_range || return 1
+            echo "range: $from..$to"
+            # --no-renames: a rename must list its old path too, or moving
+            # foo.rs to foo.md would read as docs-only.
+            git diff --no-renames --name-only -z "$from" "$to" -- >"$list" || return 1
+            n=0
+            while IFS= read -r -d '' f; do
+              n=$((n + 1))
+              case "$f" in
+                book/* | *.md) printf 'docs  %q\n' "$f" ;;
+                *) printf 'code  %q\n' "$f"; return 1 ;;
+              esac
+            done <"$list"
+            [ "$n" -gt 0 ] || { echo "empty file list"; return 1; }
+          }
+          docs_only=false
+          if classify; then docs_only=true; fi
+          echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
+      - name: rustfmt
+        run: nix develop -c cargo fmt --check
+      - name: actionlint
+        run: nix shell --inputs-from . nixpkgs#actionlint nixpkgs#shellcheck -c actionlint
+
+  rust:
+    name: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      # holster: every other protocol deletes ~/.cargo in a background
+      # purge, which races cargo's registry (CARGO_HOME) during the build.
+      - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
+      - name: Realise the dev shell
+        run: nix develop -c true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop -c {0}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: clippy
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: nix develop -c cargo test --workspace
+      # Draft runs skip unit-tests, whose release build is otherwise the only
+      # place the crate-root deny(unused_*) applies.
+      - name: cargo check (release)
+        run: nix develop -c cargo check --workspace --tests --release
+      # Not RUSTDOCFLAGS: it replaces build.rustdocflags from
+      # .cargo/config.toml (--cfg tokio_unstable). A --config array is
+      # appended to it instead.
+      - name: rustdoc
+        run: nix develop -c cargo doc --workspace --no-deps --config 'build.rustdocflags=["-D","warnings"]'
+
+  build-x86_64-linux:
+    name: build (x86_64-linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - name: nix build
+        run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server .#book
+
+  build:
+    name: build (${{ matrix.system }})
+    if: github.event_name == 'push' || !github.event.pull_request.draft
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+            attrs: .#atticus .#atticus-client .#atticus-server
+            timeout: 90
+          # Cross-compiled on x86_64: there is no hosted riscv64 runner and
+          # cache.nixos.org has no native riscv64 substitutes.
+          - system: riscv64-linux
+            runner: ubuntu-24.04
+            attrs: .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus-client .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus-server
+            timeout: 90
+          - system: aarch64-darwin
+            runner: macos-latest
+            attrs: .#atticus .#atticus-client .#atticus-server
+            timeout: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - name: nix build
+        env:
+          ATTRS: ${{ matrix.attrs }}
+        run: |
+          read -ra attrs <<<"$ATTRS"
+          nix build -L --no-link "${attrs[@]}"
+
+  unit-tests:
+    name: unit-tests (${{ matrix.runner }}, nix ${{ matrix.nix }})
+    needs: changes
+    # != 'true', not == 'false': a missing output must run the tests.
+    if: (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keys are flake/nix-versions.nix attribute names; quick-install gets
+        # the closest release it ships. "default" is omitted while it is the
+        # same derivation as "2.34".
+        include:
+          - { runner: ubuntu-24.04, nix: "2.28", quick-install: "2.28.8" }
+          - { runner: ubuntu-24.04, nix: "2.30", quick-install: "2.30.6" }
+          - { runner: ubuntu-24.04, nix: "2.31", quick-install: "2.31.6" }
+          - { runner: ubuntu-24.04, nix: "2.34", quick-install: "2.34.9" }
+          - { runner: ubuntu-24.04-arm, nix: "2.34", quick-install: "2.34.9" }
+          - { runner: macos-latest, nix: "2.34", quick-install: "2.34.9" }
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          nix-version: ${{ matrix.quick-install }}
+      - name: just ci-unit-tests
+        env:
+          NIX_KEY: ${{ matrix.nix }}
+        run: nix shell --inputs-from . nixpkgs#just -c just ci-unit-tests "$NIX_KEY"
+
+  vm-tests:
+    name: vm-tests (${{ matrix.set }})
+    needs: changes
+    if: (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - set: nixpkgs
+            checks: basic-sqlite-local basic-sqlite-garage basic-postgres-local basic-postgres-garage https module-aliases
+          - set: nixpkgs-stable
+            checks: stable-basic-sqlite-local stable-basic-sqlite-garage stable-basic-postgres-local stable-basic-postgres-garage stable-https
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          witness-carnage: "true"
+      - name: Check KVM
+        run: test -w /dev/kvm
+      - name: nix build checks
+        env:
+          CHECKS: ${{ matrix.checks }}
+        run: |
+          attrs=()
+          for c in $CHECKS; do attrs+=(".#checks.x86_64-linux.$c"); done
+          nix build -L --no-link "${attrs[@]}"
+
+  vm-draft:
+    name: vm-draft (basic-sqlite-local)
+    needs: changes
+    if: ${{ !(github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          witness-carnage: "true"
+      - name: Check KVM
+        run: test -w /dev/kvm
+      - name: nix build checks
+        run: nix build -L --no-link .#checks.x86_64-linux.basic-sqlite-local
+
+  # The only required status check is "ci-ok". A DRAFT run names this job
+  # "ci-draft" so that it never leaves a green "ci-ok" on a head SHA that a
+  # later ready_for_review run (same SHA) has yet to validate in full.
+  aggregate:
+    name: ${{ (github.event_name == 'push' || !github.event.pull_request.draft) && 'ci-ok' || 'ci-draft' }}
+    if: always()
+    needs: [changes, lint, rust, build-x86_64-linux, build, unit-tests, vm-tests, vm-draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check job results
+        shell: bash
+        env:
+          FULL: ${{ github.event_name == 'push' || !github.event.pull_request.draft }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          R_CHANGES: ${{ needs.changes.result }}
+          R_LINT: ${{ needs.lint.result }}
+          R_RUST: ${{ needs.rust.result }}
+          R_BUILD_X86_64_LINUX: ${{ needs.build-x86_64-linux.result }}
+          R_BUILD: ${{ needs.build.result }}
+          R_UNIT_TESTS: ${{ needs.unit-tests.result }}
+          R_VM_TESTS: ${{ needs.vm-tests.result }}
+          R_VM_DRAFT: ${{ needs.vm-draft.result }}
+        run: |
+          set -u
+          fail=0
+          # A gated job may be skipped only when changes said docs_only=true.
+          gated=success
+          if [ "${DOCS_ONLY:-}" = true ]; then gated='success|skipped'; fi
+          row() { printf '%-20s %-18s %-10s %s\n' "$@"; }
+          expect() {
+            local job=$1 allowed=$2 actual=$3 verdict=FAIL alt
+            IFS='|' read -ra alts <<<"$allowed"
+            for alt in "${alts[@]}"; do
+              if [ "$actual" = "$alt" ]; then verdict=ok; fi
+            done
+            row "$job" "$allowed" "${actual:-<empty>}" "$verdict"
+            if [ "$verdict" != ok ]; then fail=1; fi
+          }
+          case "${FULL:-}" in
+            true) mode=FULL ;;
+            false) mode=DRAFT ;;
+            *) mode="unknown (${FULL:-<empty>})"; fail=1 ;;
+          esac
+          echo "mode=$mode docs_only=${DOCS_ONLY:-<empty>}"
+          row job expected actual verdict
+          expect changes success "${R_CHANGES:-}"
+          expect lint success "${R_LINT:-}"
+          expect rust success "${R_RUST:-}"
+          expect build-x86_64-linux success "${R_BUILD_X86_64_LINUX:-}"
+          case "$mode" in
+            FULL)
+              expect build success "${R_BUILD:-}"
+              expect unit-tests "$gated" "${R_UNIT_TESTS:-}"
+              expect vm-tests "$gated" "${R_VM_TESTS:-}"
+              expect vm-draft skipped "${R_VM_DRAFT:-}"
+              ;;
+            DRAFT)
+              expect build skipped "${R_BUILD:-}"
+              expect unit-tests skipped "${R_UNIT_TESTS:-}"
+              expect vm-tests skipped "${R_VM_TESTS:-}"
+              expect vm-draft "$gated" "${R_VM_DRAFT:-}"
+              ;;
+          esac
+          exit "$fail"
