@@ -35,7 +35,7 @@ mod tests;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::{
@@ -53,12 +53,16 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 
 use access::http::{AuthState, apply_auth};
+use access::revocation::{REFRESH_INTERVAL, Revocations};
 use attic::cache::CacheName;
 use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
 use storage::{GcsBackend, LocalBackend, S3Backend, StorageBackendImpl};
+
+/// How long one refresh of the token revocation list may take.
+const REVOCATION_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shared handle to the global server state.
 ///
@@ -77,6 +81,9 @@ pub struct StateInner {
 
     /// Handle to the storage backend.
     storage: OnceCell<Arc<StorageBackendImpl>>,
+
+    /// The cached token revocation list.
+    revocations: Revocations,
 }
 
 /// Request state.
@@ -113,6 +120,7 @@ impl StateInner {
             config,
             database: OnceCell::new(),
             storage: OnceCell::new(),
+            revocations: Revocations::default(),
         })
     }
 
@@ -154,6 +162,31 @@ impl StateInner {
         loop {
             let _ = db.execute_raw(stmt.clone()).await;
             time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    /// Refreshes the cached token revocation list.
+    async fn refresh_revocations(&self) -> ServerResult<()> {
+        let db = self.database().await?;
+        self.revocations.refresh(db, Instant::now()).await
+    }
+
+    /// Refreshes the cached token revocation list every [`REFRESH_INTERVAL`].
+    async fn run_revocation_refresh(&self) {
+        let mut interval =
+            time::interval_at(time::Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+
+        loop {
+            interval.tick().await;
+            // Without a bound, one hung query would stop every later refresh.
+            match time::timeout(REVOCATION_REFRESH_TIMEOUT, self.refresh_revocations()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("Failed to refresh the token revocation list: {}", e)
+                }
+                Err(_) => tracing::warn!("Timed out refreshing the token revocation list"),
+            }
         }
     }
 }
@@ -247,6 +280,24 @@ pub async fn run_api_server(
 
     let listener = TcpListener::bind(&listen).await?;
 
+    // Loaded before serving, so that requests see an unloaded list only if
+    // this load fails.
+    match time::timeout(Duration::from_secs(10), state.refresh_revocations()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::error!(
+            "Failed to load the token revocation list, so every token is treated as anonymous until it loads. If the database has not been migrated, run `atticusd --mode db-migrations`. Error: {}",
+            e
+        ),
+        Err(_) => tracing::error!(
+            "Timed out loading the token revocation list, so every token is treated as anonymous until it loads"
+        ),
+    }
+
+    let revocation_handle = {
+        let state_clone = state.clone();
+        tokio::spawn(async move { state_clone.run_revocation_refresh().await })
+    };
+
     let server = axum::serve(listener, rest);
 
     let heartbeat_handle = if state.config.database.heartbeat {
@@ -266,6 +317,9 @@ pub async fn run_api_server(
         handle.abort();
         let _ = handle.await;
     }
+
+    revocation_handle.abort();
+    let _ = revocation_handle.await;
 
     server_result?;
 

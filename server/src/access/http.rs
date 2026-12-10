@@ -1,11 +1,14 @@
 //! HTTP middlewares for access control.
 
+use std::time::Instant;
+
 use attic::cache::CacheName;
 use attic_token::util::parse_authorization_header;
 use axum::{extract::Request, middleware::Next, response::Response};
 use sea_orm::DatabaseConnection;
 use tokio::sync::OnceCell;
 
+use crate::access::revocation::TokenStatus;
 use crate::access::{CachePermission, Token};
 use crate::database::{AtticDatabase, entity::cache::CacheModel};
 use crate::error::ServerResult;
@@ -99,6 +102,9 @@ impl AuthState {
 }
 
 /// Performs auth.
+///
+/// A request whose token is invalid, expired or revoked, or cannot be checked
+/// against the revocation list, is handled as one without a token.
 pub async fn apply_auth(req: Request, next: Next) -> Response {
     let token: Option<Token> = req
         .headers()
@@ -121,6 +127,24 @@ pub async fn apply_auth(req: Request, next: Next) -> Response {
             }
 
             res_token.ok()
+        })
+        .filter(|token| {
+            let state = req.extensions().get::<State>().unwrap();
+            match state.revocations.check(token, Instant::now()) {
+                TokenStatus::Valid => true,
+                TokenStatus::Revoked => {
+                    tracing::info!(
+                        sub = token.sub(),
+                        jti = token.jwt_id(),
+                        "Ignoring revoked JWT token"
+                    );
+                    false
+                }
+                TokenStatus::Unverified => {
+                    tracing::debug!("Ignoring JWT token: the revocation list is not current");
+                    false
+                }
+            }
         });
 
     if let Some(token) = token {

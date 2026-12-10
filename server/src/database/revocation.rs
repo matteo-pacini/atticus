@@ -9,6 +9,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use displaydoc::Display;
 use sea_orm::entity::prelude::*;
@@ -80,6 +82,32 @@ pub struct Snapshot {
     pub revocations: Vec<token_revocation::Model>,
 }
 
+/// A revocation list indexed for checking tokens.
+///
+/// Checking a token against it takes a constant number of lookups, whatever
+/// the number of revocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedSnapshot {
+    /// The revocation list.
+    snapshot: Snapshot,
+
+    /// The index of `snapshot.revocations`.
+    index: Index,
+}
+
+/// Positions in a list of revocations, by what they apply to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Index {
+    /// The revocation of every token.
+    all: Option<usize>,
+
+    /// The revocations of subjects, by `sub`.
+    by_subject: HashMap<String, usize>,
+
+    /// The revocations of single tokens, by `jti`.
+    by_jwt_id: HashMap<String, usize>,
+}
+
 /// An invalid revocation cutoff.
 #[derive(Debug, Display)]
 pub enum CutoffError {
@@ -126,30 +154,115 @@ impl Snapshot {
         iat: Option<i64>,
         nbf: Option<i64>,
     ) -> Option<&token_revocation::Model> {
+        Index::new(&self.revocations, None).revoked_by(&self.revocations, sub, jti, iat, nbf)
+    }
+}
+
+impl IndexedSnapshot {
+    /// Indexes a revocation list at `now`, in unix seconds.
+    ///
+    /// Revocations of single tokens that expired before `now` are left out:
+    /// those tokens are rejected anyway.
+    pub fn new(snapshot: Snapshot, now: i64) -> Self {
+        let index = Index::new(&snapshot.revocations, Some(now));
+        Self { snapshot, index }
+    }
+
+    /// Returns the version of the revocation list.
+    pub fn version(&self) -> i64 {
+        self.snapshot.version
+    }
+
+    /// Returns whether this list revokes a token with these claims.
+    ///
+    /// See [`Snapshot::revoked_by`] for the rule.
+    pub fn is_revoked(
+        &self,
+        sub: Option<&str>,
+        jti: Option<&str>,
+        iat: Option<i64>,
+        nbf: Option<i64>,
+    ) -> bool {
+        self.index
+            .revoked_by(&self.snapshot.revocations, sub, jti, iat, nbf)
+            .is_some()
+    }
+}
+
+impl Index {
+    /// Indexes `rows`, leaving out `jti` revocations that expired before
+    /// `now`, if given.
+    fn new(rows: &[token_revocation::Model], now: Option<i64>) -> Self {
+        let mut index = Self {
+            all: None,
+            by_subject: HashMap::new(),
+            by_jwt_id: HashMap::new(),
+        };
+        // Targets are unique in the table, but a caller can add a row to a
+        // snapshot. Of two cutoffs for one target, the later revokes more.
+        let cutoff = |i: usize| rows[i].revoked_before.unwrap_or(i64::MAX);
+        let keep_later = |slot: &mut usize, i: usize| {
+            if cutoff(i) > cutoff(*slot) {
+                *slot = i;
+            }
+        };
+
+        for (i, row) in rows.iter().enumerate() {
+            match row.scope {
+                RevocationScope::All => match &mut index.all {
+                    Some(slot) => keep_later(slot, i),
+                    None => index.all = Some(i),
+                },
+                RevocationScope::Subject => {
+                    index
+                        .by_subject
+                        .entry(row.target.clone())
+                        .and_modify(|slot| keep_later(slot, i))
+                        .or_insert(i);
+                }
+                RevocationScope::JwtId => {
+                    let expired = now
+                        .zip(row.expires_at)
+                        .is_some_and(|(now, expires_at)| expires_at < now);
+                    if !expired {
+                        index.by_jwt_id.entry(row.target.clone()).or_insert(i);
+                    }
+                }
+            }
+        }
+
+        index
+    }
+
+    /// Returns the row of `rows` that revokes a token with these claims, if
+    /// any, by the rule of [`Snapshot::revoked_by`].
+    ///
+    /// `rows` must be the rows this index was built from.
+    fn revoked_by<'a>(
+        &self,
+        rows: &'a [token_revocation::Model],
+        sub: Option<&str>,
+        jti: Option<&str>,
+        iat: Option<i64>,
+        nbf: Option<i64>,
+    ) -> Option<&'a token_revocation::Model> {
         let issue_time = match (iat, nbf) {
             (Some(iat), Some(nbf)) => Some(Ord::min(iat, nbf)),
             (time, None) | (None, time) => time,
         };
-        let applies = |row: &token_revocation::Model| match row.scope {
-            RevocationScope::JwtId => jti == Some(row.target.as_str()),
-            RevocationScope::Subject if sub != Some(row.target.as_str()) => false,
-            RevocationScope::Subject | RevocationScope::All => {
-                let cutoff = row.revoked_before.unwrap_or(i64::MAX);
-                issue_time.is_none_or(|time| time < cutoff)
-            }
+        let issued_before_cutoff = |i: &usize| {
+            let cutoff = rows[*i].revoked_before.unwrap_or(i64::MAX);
+            issue_time.is_none_or(|time| time < cutoff)
         };
 
-        [
-            RevocationScope::JwtId,
-            RevocationScope::Subject,
-            RevocationScope::All,
-        ]
-        .into_iter()
-        .find_map(|scope| {
-            self.revocations
-                .iter()
-                .find(|row| row.scope == scope && applies(row))
-        })
+        let by_jwt_id = jti.and_then(|jti| self.by_jwt_id.get(jti)).copied();
+        let by_subject = sub
+            .and_then(|sub| self.by_subject.get(sub))
+            .copied()
+            .filter(issued_before_cutoff);
+        let all = self.all.filter(issued_before_cutoff);
+
+        by_jwt_id.or(by_subject).or(all).map(|i| &rows[i])
     }
 }
 
