@@ -40,7 +40,11 @@ ci-unit-tests matrix:
 
 	system=$(nix-instantiate --eval -E 'builtins.currentSystem')
 	tests=$(nix build .#internalMatrix."$system".\"{{ matrix }}\".attic-tests --no-link --print-out-paths -L)
-	find "$tests/bin" -exec {} \;
+	status=0
+	for test in "$tests"/bin/*; do
+		"$test" || status=1
+	done
+	exit $status
 
 # (CI) Run rustfmt check
 ci-rustfmt:
