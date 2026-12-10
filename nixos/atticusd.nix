@@ -283,8 +283,10 @@ in
     # Persisted state: unit name referenced by existing deployments and tooling.
     systemd.services.atticd = {
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ] ++ lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
-      requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
+      # postgresql.target, not postgresql.service: only the target waits for
+      # postgresql-setup.service, which creates ensureUsers and ensureDatabases.
+      after = [ "network-online.target" ] ++ lib.optionals hasLocalPostgresDB [ "postgresql.target" ];
+      requires = lib.optionals hasLocalPostgresDB [ "postgresql.target" ];
       wants = [ "network-online.target" ];
 
       serviceConfig = sharedServiceConfig // {

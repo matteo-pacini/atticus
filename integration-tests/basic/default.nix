@@ -201,6 +201,19 @@ in {
       ${storageModules.${config.storage}.testScript or ""}
 
       server.wait_for_unit('atticd.service')
+
+      ${lib.optionalString (config.database == "postgres") ''
+      with subtest("Check that atticd started on first boot without a restart"):
+          # The unit is active as soon as the process starts; the port opens only
+          # after the database connection succeeded, so a failed first attempt
+          # has crashed and been logged by then.
+          server.wait_for_open_port(8080)
+          restarts = server.succeed("systemctl show -p NRestarts --value atticd.service").strip()
+          journal = server.succeed("journalctl -b -u atticd.service --no-pager")
+          assert restarts == "0", f"atticd.service restarted {restarts} time(s):\n{journal}"
+          assert "does not exist" not in journal, f"atticd.service logged a missing database object:\n{journal}"
+      ''}
+
       client.wait_until_succeeds("curl -sL http://server:8080", timeout=40)
 
       ${lib.optionalString (config.database == "sqlite") ''
