@@ -51,7 +51,7 @@ async fn default_retention_beyond_i32_seconds_keeps_young_objects() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 
@@ -78,7 +78,7 @@ async fn default_retention_of_2_pow_32_seconds_still_collects() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 
@@ -103,7 +103,7 @@ async fn default_retention_before_earliest_time_keeps_everything() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 

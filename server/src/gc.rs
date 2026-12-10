@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::QuerySelect;
@@ -70,7 +70,7 @@ pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
     tracing::info!("Running garbage collection...");
 
     let state = StateInner::new(config).await;
-    run_time_based_garbage_collection(&state).await?;
+    run_time_based_garbage_collection(&state, Utc::now()).await?;
     run_reap_orphan_nars(&state).await?;
     run_reap_orphan_chunks(&state).await?;
 
@@ -78,9 +78,8 @@ pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
 }
 
 #[instrument(skip_all)]
-async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
+async fn run_time_based_garbage_collection(state: &State, now: DateTime<Utc>) -> Result<()> {
     let db = state.database().await?;
-    let now = Utc::now();
 
     // The default is applied here rather than in SQL: it does not fit the
     // column's 32-bit integer type in general.
