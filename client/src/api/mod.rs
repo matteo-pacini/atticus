@@ -26,6 +26,9 @@ use attic::api::v1::upload_path::{
 use attic::cache::CacheName;
 use attic::nix_store::StorePathHash;
 
+#[cfg(test)]
+mod tests;
+
 /// The User-Agent string of Atticus.
 const ATTIC_USER_AGENT: &str =
     formatcp!("Atticus/{} ({})", env!("CARGO_PKG_NAME"), ATTIC_DISTRIBUTOR);
@@ -66,14 +69,14 @@ impl ApiClient {
         let client = build_http_client(config.token()?.as_deref())?;
 
         Ok(Self {
-            endpoint: Url::parse(&config.endpoint)?,
+            endpoint: parse_endpoint(&config.endpoint)?,
             client,
         })
     }
 
     /// Sets the API endpoint of this client.
     pub fn set_endpoint(&mut self, endpoint: &str) -> Result<()> {
-        self.endpoint = Url::parse(endpoint)?;
+        self.endpoint = parse_endpoint(endpoint)?;
         Ok(())
     }
 
@@ -231,6 +234,20 @@ impl fmt::Display for StructuredApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.error, self.message)
     }
+}
+
+/// Parses the base endpoint of the API, making its path end with `/`.
+///
+/// [`Url::join`] replaces the last path segment of a base that doesn't end
+/// with `/`, so `https://host/prefix` would send requests to
+/// `https://host/_api/…` instead of `https://host/prefix/_api/…`.
+fn parse_endpoint(endpoint: &str) -> Result<Url> {
+    let mut url = Url::parse(endpoint)?;
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
 }
 
 fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
