@@ -13,6 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use xdg::BaseDirectories;
 
@@ -80,11 +81,18 @@ struct ServerConfigEntry {
     unknown: BTreeMap<String, toml::Value>,
 }
 
-/// The server entries of a configuration file, read to find unknown keys.
+/// The keys of a configuration file, read to find unknown ones.
 #[derive(Deserialize)]
-struct ServerEntries {
+struct ConfigKeys {
+    #[serde(rename = "default-server")]
+    _default_server: Option<IgnoredAny>,
+
     #[serde(default)]
     servers: BTreeMap<String, ServerConfigEntry>,
+
+    /// Top-level keys that are not part of the configuration.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
 }
 
 impl From<ServerConfigEntry> for ServerConfig {
@@ -212,23 +220,29 @@ impl ConfigData {
 
     /// Parses the contents of the configuration file at `path`.
     ///
-    /// Returns the configuration and the warnings to print. Unknown keys in a
-    /// server entry are ignored with a warning, until they are rejected in a
-    /// future version; keys with a wrong type or value are errors.
+    /// Returns the configuration and the warnings to print. Unknown keys, at
+    /// the top level or in a server entry, are ignored with a warning, until
+    /// they are rejected in a future version; keys with a wrong type or value
+    /// are errors.
     fn parse(s: &str, path: &Path) -> Result<(Self, Vec<String>)> {
         let data = toml::from_str(s)?;
 
-        let entries: ServerEntries = toml::from_str(s)?;
-        let warnings = entries
-            .servers
-            .into_iter()
-            .flat_map(|(name, entry)| {
-                entry.unknown.into_keys().map(move |key| {
-                    format!(
-                        "warning: ignoring unknown key `servers.{name}.{key}` in {path}; unknown keys will be rejected in a future version",
-                        path = path.display(),
-                    )
-                })
+        let keys: ConfigKeys = toml::from_str(s)?;
+        let server_keys = keys.servers.into_iter().flat_map(|(name, entry)| {
+            entry
+                .unknown
+                .into_keys()
+                .map(move |key| format!("servers.{name}.{key}"))
+        });
+        let warnings = keys
+            .unknown
+            .into_keys()
+            .chain(server_keys)
+            .map(|key| {
+                format!(
+                    "warning: ignoring unknown key `{key}` in {path}; unknown keys will be rejected in a future version",
+                    path = path.display(),
+                )
             })
             .collect();
 
@@ -410,6 +424,35 @@ mod tests {
             Some(ServerTokenConfig::File { token_file }) if token_file == "/run/token"
         ));
         assert!(warnings.is_empty());
+    }
+
+    /// Unknown top-level keys, such as a misspelt `default-server`, are
+    /// ignored with a warning naming the key and the file.
+    #[test]
+    fn test_unknown_top_level_keys() {
+        let toml = "default_server = \"demo\"\n\n[servers.demo]\nendpoint = \"https://cache.example/\"\ntokn = \"secret\"\n";
+        let (data, warnings) =
+            ConfigData::parse(toml, Path::new("/c/atticus/config.toml")).unwrap();
+
+        assert!(data.default_server.is_none());
+        assert!(data.servers.contains_key(&"demo".parse().unwrap()));
+        assert_eq!(
+            vec![
+                "warning: ignoring unknown key `default_server` in /c/atticus/config.toml; unknown keys will be rejected in a future version",
+                "warning: ignoring unknown key `servers.demo.tokn` in /c/atticus/config.toml; unknown keys will be rejected in a future version",
+            ],
+            warnings
+        );
+
+        let toml =
+            "default-server = \"demo\"\n\n[servers.demo]\nendpoint = \"https://cache.example/\"\n";
+        let (data, warnings) =
+            ConfigData::parse(toml, Path::new("/c/atticus/config.toml")).unwrap();
+        assert_eq!(
+            Some("demo"),
+            data.default_server.as_deref().map(|s| s.as_str())
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// What `save` writes, `load` reads back.
