@@ -14,7 +14,7 @@ use attic_server::config::Config;
 /// to any cache starting with `dev-` and read-only access to `prod`,
 /// expiring in 2 years:
 ///
-/// $ atticadm make-token --sub "alice" --validity "2y" --pull "dev-*" --push "dev-*" --pull "prod"
+/// $ atticusadm make-token --sub "alice" --validity "2y" --pull "dev-*" --push "dev-*" --pull "prod"
 #[derive(Debug, Parser)]
 pub struct MakeToken {
     /// The subject of the JWT token.
