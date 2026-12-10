@@ -40,9 +40,8 @@ use axum::{
     extract::Extension,
     http::{Uri, uri::Scheme},
 };
-use sea_orm::{
-    ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType, query::Statement,
-};
+use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, query::Statement};
 use tokio::net::TcpListener;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -255,32 +254,22 @@ pub async fn run_api_server(
 
 /// Connects to the configured database.
 ///
-/// On SQLite, this also applies performance pragmas to the connection.
+/// On SQLite, every connection the pool opens gets the performance pragmas
+/// and a 5 s busy timeout. A connection whose pragmas fail is not handed out.
 pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseConnection> {
-    let db = Database::connect(&config.url)
-        .await
-        .map_err(ServerError::database_error);
-    if let Ok(db_conn) = &db
-        && let DatabaseConnectionType::SqlxSqlitePoolConnection(conn) = &db_conn.inner
-    {
-        // execute some sqlite-specific performance optimizations
-        // see https://phiresky.github.io/blog/2020/sqlite-performance-tuning/ for
-        // more details
-        // intentionally ignore errors from this: this is purely for performance,
-        // not for correctness, so we can live without this
-        _ = conn
-            .execute_unprepared(
-                "
-            pragma journal_mode=WAL;
-            pragma synchronous=normal;
-            pragma temp_store=memory;
-            pragma mmap_size = 30000000000;
-            ",
-            )
-            .await;
-    }
+    let mut options = ConnectOptions::new(config.url.clone());
+    // See https://phiresky.github.io/blog/2020/sqlite-performance-tuning/
+    options.map_sqlx_sqlite_opts(|opts| {
+        opts.journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("temp_store", "memory")
+            .pragma("mmap_size", "30000000000")
+            .busy_timeout(Duration::from_secs(5))
+    });
 
-    db
+    Database::connect(options)
+        .await
+        .map_err(ServerError::database_error)
 }
 
 /// Runs database migrations.
