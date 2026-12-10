@@ -1,9 +1,9 @@
 [book]
-authors = ["Zhaofeng Li"]
+authors = ["Zhaofeng Li", "Matteo Pacini"]
 language = "en"
 src = "src"
-title = "Attic"
+title = "Atticus"
 
 [output.html]
-git-repository-url = "https://github.com/zhaofengli/attic"
-edit-url-template = "https://github.com/zhaofengli/attic/edit/main/book/{path}"
+git-repository-url = "https://github.com/matteo-pacini/atticus"
+edit-url-template = "https://github.com/matteo-pacini/atticus/edit/main/book/{path}"

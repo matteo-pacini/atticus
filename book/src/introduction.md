@@ -1,9 +1,12 @@
 # Introduction
 
-**Attic** is a self-hostable Nix Binary Cache server backed by an S3-compatible storage provider.
+**Atticus** is a self-hostable Nix Binary Cache server backed by an S3-compatible storage provider.
 It has support for global deduplication and garbage collection.
 
-Attic is still an early prototype and is looking for more testers. Want to jump in? [Start your own Attic server](./tutorial.md) in 15 minutes.
+Atticus is a fork of [Attic](https://github.com/zhaofengli/attic) by Zhaofeng Li, wire-compatible with Attic servers and clients.
+If you are coming from Attic, read [Migrating from Attic](./migrating-from-attic.md).
+
+Atticus is still an early prototype and is looking for more testers. Want to jump in? [Start your own Atticus server](./tutorial.md) in 15 minutes.
 
 ```
 ⚙️ Pushing 5 paths to "demo" on "local" (566 already cached, 2001 in upstream)...
@@ -19,5 +22,5 @@ Attic is still an early prototype and is looking for more testers. Want to jump 
 - **Multi-Tenancy**: Create a private cache for yourself, and one for friends and co-workers. Tenants are mutually untrusting and cannot pollute the views of other caches.
 - **Global Deduplication**: Individual caches (tenants) are simply restricted views of the content-addressed NAR Store and Chunk Store. When paths are uploaded, a mapping is created to grant the local cache access to the global NAR.
 - **Managed Signing**: Signing is done on-the-fly by the server when store paths are fetched. The user pushing store paths does not have access to the signing key.
-- **Scalability**: Attic can be easily replicated. It's designed to be deployed to serverless platforms like fly.io but also works nicely in a single-machine setup.
+- **Scalability**: Atticus can be easily replicated. It's designed to be deployed to serverless platforms like fly.io but also works nicely in a single-machine setup.
 - **Garbage Collection**: Unused store paths can be garbage-collected in an LRU manner.
