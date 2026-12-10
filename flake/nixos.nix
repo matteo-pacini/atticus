@@ -1,4 +1,5 @@
-{ config, ... }:
+{ overlay }:
+
 let
   # The keys let NixOS deduplicate these modules when both are imported,
   # so the overlay is applied once.
@@ -12,24 +13,22 @@ let
     services.atticusd.useFlakeCompatOverlay = false;
 
     nixpkgs.overlays = [
-      config.flake.overlays.default
+      overlay
     ];
   };
 in
 {
-  flake.nixosModules = {
-    inherit atticusd;
+  inherit atticusd;
 
-    atticd = {
-      key = "atticus#nixosModules.atticd";
+  atticd = {
+    key = "atticus#nixosModules.atticd";
 
-      imports = [
-        atticusd
-      ];
+    imports = [
+      atticusd
+    ];
 
-      warnings = [
-        "nixosModules.atticd is deprecated and will be removed in a future version; use nixosModules.atticusd (services.atticusd) instead."
-      ];
-    };
+    warnings = [
+      "nixosModules.atticd is deprecated and will be removed in a future version; use nixosModules.atticusd (services.atticusd) instead."
+    ];
   };
 }
