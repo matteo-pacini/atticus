@@ -22,6 +22,7 @@
 //! from and to the canonical format.
 
 use std::convert::TryInto;
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, de, ser};
@@ -36,7 +37,9 @@ use crate::error::AtticResult;
 mod tests;
 
 /// An ed25519 keypair for signing.
-#[derive(Debug)]
+///
+/// Its `Debug` output shows the key name and the public key, never the
+/// secret key.
 pub struct NixKeypair {
     /// Name of this key.
     name: String,
@@ -151,6 +154,15 @@ impl NixKeypair {
             .pk
             .verify(message, &signature)
             .map_err(|e| Error::SignatureError(e).into())
+    }
+}
+
+impl fmt::Debug for NixKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NixKeypair")
+            .field("name", &self.name)
+            .field("public_key", &self.export_public_key())
+            .finish_non_exhaustive()
     }
 }
 
