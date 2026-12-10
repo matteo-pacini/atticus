@@ -22,30 +22,54 @@ use crate::storage::{LocalStorageConfig, S3StorageConfig};
 
 /// Application prefix in XDG base directories.
 ///
-/// This will be concatenated into `$XDG_CONFIG_HOME/attic`.
-const XDG_PREFIX: &str = "attic";
+/// This will be concatenated into `$XDG_CONFIG_HOME/atticus` and `$XDG_DATA_HOME/atticus`.
+const XDG_PREFIX: &str = "atticus";
+
+/// Deprecated application prefix in XDG base directories.
+///
+/// A configuration in `$XDG_CONFIG_HOME/attic` is still loaded if none exists under
+/// [`XDG_PREFIX`].
+const XDG_PREFIX_DEPRECATED: &str = "attic";
+
+/// Name of the configuration file in the XDG configuration directory.
+const XDG_CONFIG_FILE: &str = "server.toml";
 
 /// Environment variable storing the Base64-encoded TOML configuration.
 ///
 /// This is useful for deploying to certain application platforms like Fly.io
-const ENV_CONFIG_BASE64: &str = "ATTIC_SERVER_CONFIG_BASE64";
+const ENV_CONFIG_BASE64: &str = "ATTICUS_SERVER_CONFIG_BASE64";
+
+/// Deprecated name of [`ENV_CONFIG_BASE64`].
+const ENV_CONFIG_BASE64_DEPRECATED: &str = "ATTIC_SERVER_CONFIG_BASE64";
 
 /// Environment variable storing the base64-encoded HMAC secret (used for signing and verifying
 /// received JWTs).
-const ENV_TOKEN_HS256_SECRET_BASE64: &str = "ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64";
+const ENV_TOKEN_HS256_SECRET_BASE64: &str = "ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64";
+
+/// Deprecated name of [`ENV_TOKEN_HS256_SECRET_BASE64`].
+const ENV_TOKEN_HS256_SECRET_BASE64_DEPRECATED: &str = "ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64";
 
 /// Environment variable storing the base64-encoded RSA PEM PKCS1 private key (used for signing and
 /// verifying received JWTs).
-const ENV_TOKEN_RS256_SECRET_BASE64: &str = "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64";
+const ENV_TOKEN_RS256_SECRET_BASE64: &str = "ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64";
+
+/// Deprecated name of [`ENV_TOKEN_RS256_SECRET_BASE64`].
+const ENV_TOKEN_RS256_SECRET_BASE64_DEPRECATED: &str = "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64";
 
 /// Environment variable storing the base64-encoded RSA PEM PKCS1 public key (used for verifying
 /// received JWTs only).
-const ENV_TOKEN_RS256_PUBKEY_BASE64: &str = "ATTIC_SERVER_TOKEN_RS256_PUBKEY_BASE64";
+const ENV_TOKEN_RS256_PUBKEY_BASE64: &str = "ATTICUS_SERVER_TOKEN_RS256_PUBKEY_BASE64";
+
+/// Deprecated name of [`ENV_TOKEN_RS256_PUBKEY_BASE64`].
+const ENV_TOKEN_RS256_PUBKEY_BASE64_DEPRECATED: &str = "ATTIC_SERVER_TOKEN_RS256_PUBKEY_BASE64";
 
 /// Environment variable storing the database connection string.
-const ENV_DATABASE_URL: &str = "ATTIC_SERVER_DATABASE_URL";
+const ENV_DATABASE_URL: &str = "ATTICUS_SERVER_DATABASE_URL";
 
-/// Configuration for the Attic Server.
+/// Deprecated name of [`ENV_DATABASE_URL`].
+const ENV_DATABASE_URL_DEPRECATED: &str = "ATTIC_SERVER_DATABASE_URL";
+
+/// Configuration for the Atticus Server.
 #[derive(Clone, Deserialize, derive_more::Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -69,8 +93,8 @@ pub struct Config {
     /// API endpoint is synthesized from the client's `Host` header which may
     /// be insecure.
     ///
-    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/attic/`
-    /// not `https://domain.tld/attic`).
+    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/atticus/`
+    /// not `https://domain.tld/atticus`).
     #[serde(rename = "api-endpoint")]
     pub api_endpoint: Option<String>,
 
@@ -241,7 +265,7 @@ pub enum StorageConfig {
 /// since the cutpoints will be different. As a result, the
 /// deduplication ratio will suffer for a while after the change.
 ///
-/// `atticadm test-chunking` provides a way to test chunking
+/// `atticusadm test-chunking` provides a way to test chunking
 /// on a set of files so you can fine-tune the values.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkingConfig {
@@ -277,7 +301,7 @@ pub struct CompressionConfig {
 
     /// Compression level.
     ///
-    /// If unspecified, Attic will choose a default one.
+    /// If unspecified, Atticus will choose a default one.
     pub level: Option<i32>,
 }
 
@@ -307,7 +331,7 @@ pub struct GarbageCollectionConfig {
     /// The frequency to run garbage collection at.
     ///
     /// If zero, automatic garbage collection is disabled, but
-    /// it can still be run manually with `atticd --mode garbage-collector-once`.
+    /// it can still be run manually with `atticusd --mode garbage-collector-once`.
     #[serde(with = "humantime_serde", default = "default_gc_interval")]
     pub interval: Duration,
 
@@ -369,24 +393,106 @@ fn load_jwt_signing_config_from_env() -> JWTSigningConfig {
     }
 }
 
-fn read_non_empty_var(key: &str) -> Result<Option<String>> {
-    let value = match env::var(key) {
-        Err(env::VarError::NotPresent) => {
-            return Ok(None);
-        }
-        r => r?,
-    };
+/// A value looked up under a primary name with a deprecated fallback name.
+#[derive(Debug, PartialEq, Eq)]
+struct Resolved<T> {
+    /// The value found, if any.
+    value: Option<T>,
 
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(value))
+    /// The deprecation warning to print, if the deprecated name was present.
+    warning: Option<String>,
+}
+
+impl<T> Resolved<T> {
+    /// Prints the deprecation warning, if any, to stderr and returns the value.
+    fn emit(self) -> Option<T> {
+        if let Some(warning) = &self.warning {
+            eprintln!("{warning}");
+        }
+        self.value
     }
 }
 
+/// Picks `new` over `old`, with a warning whenever `old` is present.
+///
+/// `new_name` and `old_name` are what the warning calls them.
+fn resolve_fallback<T>(
+    new_name: &str,
+    new: Option<T>,
+    old_name: &str,
+    old: Option<T>,
+) -> Resolved<T> {
+    let warning = match (&new, &old) {
+        (Some(_), Some(_)) => Some(format!(
+            "warning: ignoring {old_name} because {new_name} is set; \
+            {old_name} is deprecated and will be removed in a future version"
+        )),
+        (None, Some(_)) => Some(format!(
+            "warning: {old_name} is deprecated and will be removed in a future version; \
+            use {new_name} instead"
+        )),
+        _ => None,
+    };
+
+    Resolved {
+        value: new.or(old),
+        warning,
+    }
+}
+
+/// Looks up the environment variable `new`, falling back to the deprecated `old`.
+///
+/// Like [`env::var`], a variable that is set to the empty string counts as set.
+fn resolve_env(new: &str, old: &str, lookup: impl Fn(&str) -> Option<String>) -> Resolved<String> {
+    resolve_fallback(new, lookup(new), old, lookup(old))
+}
+
+/// Like [`resolve_env`], but a variable that is set to the empty string counts as unset.
+fn resolve_non_empty_env(
+    new: &str,
+    old: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Resolved<String> {
+    resolve_env(new, old, |key| {
+        lookup(key).filter(|value| !value.is_empty())
+    })
+}
+
+/// Picks the configuration file at `new` over the deprecated one at `old`.
+///
+/// The value is `None` if neither exists.
+fn resolve_config_path(
+    new: &Path,
+    old: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Resolved<PathBuf> {
+    resolve_fallback(
+        &new.display().to_string(),
+        exists(new).then(|| new.to_owned()),
+        &old.display().to_string(),
+        exists(old).then(|| old.to_owned()),
+    )
+}
+
+/// Reads the environment variable `key`, falling back to the deprecated `deprecated_key`.
+///
+/// Empty variables count as unset. Fails if either variable is not valid Unicode.
+fn read_non_empty_var(key: &str, deprecated_key: &str) -> Result<Option<String>> {
+    for k in [key, deprecated_key] {
+        if let Err(e @ env::VarError::NotUnicode(_)) = env::var(k) {
+            return Err(e.into());
+        }
+    }
+
+    Ok(resolve_non_empty_env(key, deprecated_key, |k| env::var(k).ok()).emit())
+}
+
 fn load_token_hs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_HS256_SECRET_BASE64)
-        .expect("HS256 environment cannot be read")?;
+    let s = read_non_empty_var(
+        ENV_TOKEN_HS256_SECRET_BASE64,
+        ENV_TOKEN_HS256_SECRET_BASE64_DEPRECATED,
+    )
+    .expect("HS256 environment cannot be read")?;
 
     let secret = decode_token_hs256_secret_base64(&s).expect("HS256 secret cannot be decoded");
 
@@ -394,8 +500,11 @@ fn load_token_hs256_secret_from_env() -> Option<JWTSigningConfig> {
 }
 
 fn load_token_rs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_RS256_SECRET_BASE64)
-        .expect("RS256 environment cannot be read")?;
+    let s = read_non_empty_var(
+        ENV_TOKEN_RS256_SECRET_BASE64,
+        ENV_TOKEN_RS256_SECRET_BASE64_DEPRECATED,
+    )
+    .expect("RS256 environment cannot be read")?;
 
     let secret = decode_token_rs256_secret_base64(&s).expect("RS256 cannot be decoded");
 
@@ -403,8 +512,11 @@ fn load_token_rs256_secret_from_env() -> Option<JWTSigningConfig> {
 }
 
 fn load_token_rs256_pubkey_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_RS256_PUBKEY_BASE64)
-        .expect("RS256 pubkey environment cannot be read")?;
+    let s = read_non_empty_var(
+        ENV_TOKEN_RS256_PUBKEY_BASE64,
+        ENV_TOKEN_RS256_PUBKEY_BASE64_DEPRECATED,
+    )
+    .expect("RS256 pubkey environment cannot be read")?;
 
     let pubkey = decode_token_rs256_pubkey_base64(&s).expect("RS256 pubkey cannot be decoded");
 
@@ -412,7 +524,11 @@ fn load_token_rs256_pubkey_from_env() -> Option<JWTSigningConfig> {
 }
 
 fn load_database_url_from_env() -> String {
-    env::var(ENV_DATABASE_URL).unwrap_or_else(|_| {
+    resolve_env(ENV_DATABASE_URL, ENV_DATABASE_URL_DEPRECATED, |key| {
+        env::var(key).ok()
+    })
+    .emit()
+    .unwrap_or_else(|| {
         panic!(
             "Database URL must be specified in either database.url \
         or the {ENV_DATABASE_URL} environment."
@@ -582,7 +698,12 @@ fn load_config_from_str(s: &str) -> Result<Config> {
 pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result<Config> {
     if let Some(config_path) = config_path {
         load_config_from_path(config_path)
-    } else if let Ok(config_env) = env::var(ENV_CONFIG_BASE64) {
+    } else if let Some(config_env) =
+        resolve_env(ENV_CONFIG_BASE64, ENV_CONFIG_BASE64_DEPRECATED, |key| {
+            env::var(key).ok()
+        })
+        .emit()
+    {
         let decoded = String::from_utf8(BASE64_STANDARD.decode(config_env.as_bytes())?)?;
         load_config_from_str(&decoded)
     } else {
@@ -591,18 +712,30 @@ pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result
 
         if allow_oobe {
             // Special OOBE sequence
-            crate::oobe::run_oobe().await?;
+            crate::oobe::run_oobe(&config_path).await?;
         }
 
         load_config_from_path(&config_path)
     }
 }
 
+/// Returns the path of the configuration file in `$XDG_CONFIG_HOME`.
+///
+/// This is `atticus/server.toml` if it exists, otherwise the deprecated `attic/server.toml`
+/// if that exists, with a warning on stderr. If neither exists, it is `atticus/server.toml`,
+/// whose parent directory is created.
 pub fn get_xdg_config_path() -> anyhow::Result<PathBuf> {
     let xdg_dirs = BaseDirectories::with_prefix(XDG_PREFIX);
-    let config_path = xdg_dirs.place_config_file("server.toml")?;
+    let new = xdg_dirs.get_config_file(XDG_CONFIG_FILE);
+    let old = BaseDirectories::with_prefix(XDG_PREFIX_DEPRECATED).get_config_file(XDG_CONFIG_FILE);
 
-    Ok(config_path)
+    if let (Some(new), Some(old)) = (new, old)
+        && let Some(path) = resolve_config_path(&new, &old, Path::exists).emit()
+    {
+        return Ok(path);
+    }
+
+    Ok(xdg_dirs.place_config_file(XDG_CONFIG_FILE)?)
 }
 
 pub fn get_xdg_data_path() -> anyhow::Result<PathBuf> {
@@ -610,4 +743,118 @@ pub fn get_xdg_data_path() -> anyhow::Result<PathBuf> {
     let data_path = xdg_dirs.create_data_directory("")?;
 
     Ok(data_path)
+}
+
+/// Returns the deprecated data directory, `$XDG_DATA_HOME/attic`, without creating it.
+pub fn get_deprecated_xdg_data_path() -> Option<PathBuf> {
+    BaseDirectories::with_prefix(XDG_PREFIX_DEPRECATED).get_data_home()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const NEW: &str = "ATTICUS_SERVER_TEST";
+    const OLD: &str = "ATTIC_SERVER_TEST";
+
+    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key| vars.get(key).cloned()
+    }
+
+    fn deprecated(old: &str, new: &str) -> Option<String> {
+        Some(format!(
+            "warning: {old} is deprecated and will be removed in a future version; use {new} instead"
+        ))
+    }
+
+    fn ignored(old: &str, new: &str) -> Option<String> {
+        Some(format!(
+            "warning: ignoring {old} because {new} is set; {old} is deprecated and will be removed in a future version"
+        ))
+    }
+
+    fn resolved(value: Option<&str>, warning: Option<String>) -> Resolved<String> {
+        Resolved {
+            value: value.map(str::to_string),
+            warning,
+        }
+    }
+
+    #[test]
+    fn test_resolve_env() {
+        let resolve = |vars| resolve_env(NEW, OLD, lookup(vars));
+
+        assert_eq!(resolve(&[(NEW, "new")]), resolved(Some("new"), None));
+        assert_eq!(
+            resolve(&[(OLD, "old")]),
+            resolved(Some("old"), deprecated(OLD, NEW))
+        );
+        assert_eq!(
+            resolve(&[(NEW, "new"), (OLD, "old")]),
+            resolved(Some("new"), ignored(OLD, NEW))
+        );
+        assert_eq!(resolve(&[]), resolved(None, None));
+        assert_eq!(resolve(&[(NEW, "")]), resolved(Some(""), None));
+        assert_eq!(
+            resolve(&[(NEW, ""), (OLD, "old")]),
+            resolved(Some(""), ignored(OLD, NEW))
+        );
+    }
+
+    #[test]
+    fn test_resolve_non_empty_env() {
+        let resolve = |vars| resolve_non_empty_env(NEW, OLD, lookup(vars));
+
+        assert_eq!(resolve(&[(NEW, "new")]), resolved(Some("new"), None));
+        assert_eq!(
+            resolve(&[(OLD, "old")]),
+            resolved(Some("old"), deprecated(OLD, NEW))
+        );
+        assert_eq!(
+            resolve(&[(NEW, "new"), (OLD, "old")]),
+            resolved(Some("new"), ignored(OLD, NEW))
+        );
+        assert_eq!(resolve(&[]), resolved(None, None));
+        assert_eq!(resolve(&[(NEW, "")]), resolved(None, None));
+        assert_eq!(
+            resolve(&[(NEW, ""), (OLD, "old")]),
+            resolved(Some("old"), deprecated(OLD, NEW))
+        );
+    }
+
+    #[test]
+    fn test_resolve_config_path() {
+        let new = Path::new("/config/atticus/server.toml");
+        let old = Path::new("/config/attic/server.toml");
+        let resolve =
+            |existing: &[&Path]| resolve_config_path(new, old, |path| existing.contains(&path));
+        let path_resolved = |value: &Path, warning| Resolved {
+            value: Some(value.to_owned()),
+            warning,
+        };
+        let (new_str, old_str) = (new.to_str().unwrap(), old.to_str().unwrap());
+
+        assert_eq!(resolve(&[new]), path_resolved(new, None));
+        assert_eq!(
+            resolve(&[old]),
+            path_resolved(old, deprecated(old_str, new_str))
+        );
+        assert_eq!(
+            resolve(&[new, old]),
+            path_resolved(new, ignored(old_str, new_str))
+        );
+        assert_eq!(
+            resolve(&[]),
+            Resolved {
+                value: None,
+                warning: None
+            }
+        );
+    }
 }
