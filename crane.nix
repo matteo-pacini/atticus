@@ -1,5 +1,5 @@
 # For distribution from this repository as well as CI, we use Crane to build
-# Attic.
+# Atticus.
 
 { stdenv
 , lib
@@ -60,7 +60,7 @@ let
   extraArgs = crossArgs // extraPackageArgs;
 
   cargoArtifacts = craneLib.buildDepsOnly ({
-    pname = "attic";
+    pname = "atticus";
     inherit src version nativeBuildInputs buildInputs;
 
     # By default it's "use-symlink", which causes Crane's `inheritCargoArtifactsHook`
@@ -77,10 +77,10 @@ let
   }: let
     cargoPackageArgs = map (p: "-p ${p}") packages;
   in craneLib.buildPackage ({
-    pname = "attic";
+    pname = "atticus";
     inherit src version nativeBuildInputs buildInputs cargoArtifacts;
 
-    ATTIC_DISTRIBUTOR = "attic";
+    ATTICUS_DISTRIBUTOR = "atticus";
 
     # See comment in `attic-tests`
     doCheck = false;
@@ -88,21 +88,21 @@ let
     cargoExtraArgs = lib.concatStringsSep " " cargoPackageArgs;
 
     postInstall = lib.optionalString (stdenv.hostPlatform == stdenv.buildPlatform) ''
-      if [[ -f $out/bin/attic ]]; then
-        installShellCompletion --cmd attic \
-          --bash <($out/bin/attic gen-completions bash) \
-          --zsh <($out/bin/attic gen-completions zsh) \
-          --fish <($out/bin/attic gen-completions fish)
+      if [[ -f $out/bin/atticus ]]; then
+        installShellCompletion --cmd atticus \
+          --bash <($out/bin/atticus gen-completions bash) \
+          --zsh <($out/bin/atticus gen-completions zsh) \
+          --fish <($out/bin/atticus gen-completions fish)
       fi
     '';
 
     meta = with lib; {
       description = "Multi-tenant Nix binary cache system";
-      homepage = "https://github.com/zhaofengli/attic";
+      homepage = "https://github.com/matteo-pacini/atticus";
       license = licenses.asl20;
       maintainers = with maintainers; [ zhaofengli ];
       platforms = platforms.linux ++ platforms.darwin;
-      mainProgram = "attic";
+      mainProgram = "atticus";
     };
 
     passthru = {
@@ -123,13 +123,13 @@ let
   #
   # Because of Cargo's feature unification, the common `attic` crate always
   # has the `nix_store` feature enabled if the client and server are built
-  # together, leading to `atticd` linking against `libnixstore` as well. This
+  # together, leading to `atticusd` linking against `libnixstore` as well. This
   # package is slimmer with more optimization.
   #
   # We don't enable fat LTO in the default `attic` package since it
   # dramatically increases build time.
   attic-server = craneLib.buildPackage ({
-    pname = "attic-server";
+    pname = "atticus-server";
 
     # We don't pull in the common cargoArtifacts because the feature flags
     # and LTO configs are different
@@ -144,11 +144,11 @@ let
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
 
     meta = {
-      mainProgram = "atticd";
+      mainProgram = "atticusd";
     };
   } // extraArgs);
 
-  # Attic interacts with Nix directly and its tests require trusted-user access
+  # Atticus interacts with Nix directly and its tests require trusted-user access
   # to nix-daemon to import NARs, which is not possible in the build sandbox.
   # In the CI pipeline, we build the test executable inside the sandbox, then
   # run it outside.

@@ -17,28 +17,28 @@ let
   format = pkgs.formats.toml { };
 
   checkedConfigFile =
-    pkgs.runCommand "checked-attic-server.toml"
+    pkgs.runCommand "checked-atticus-server.toml"
       {
         configFile = cfg.configFile;
       }
       ''
         cat $configFile
 
-        export ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
-        export ATTIC_SERVER_DATABASE_URL="sqlite://:memory:"
+        export ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
+        export ATTICUS_SERVER_DATABASE_URL="sqlite://:memory:"
         ${lib.getExe cfg.package} --mode check-config -f $configFile
         cat <$configFile >$out
       '';
 
-  atticadmShim = pkgs.writeShellScript "atticadm" ''
-    if [ -n "$ATTICADM_PWD" ]; then
-      cd "$ATTICADM_PWD"
+  atticadmShim = pkgs.writeShellScript "atticusadm" ''
+    if [ -n "$ATTICUSADM_PWD" ]; then
+      cd "$ATTICUSADM_PWD"
       if [ "$?" != "0" ]; then
-        >&2 echo "Warning: Failed to change directory to $ATTICADM_PWD"
+        >&2 echo "Warning: Failed to change directory to $ATTICUSADM_PWD"
       fi
     fi
 
-    exec ${cfg.package}/bin/atticadm -f ${checkedConfigFile} "$@"
+    exec ${cfg.package}/bin/atticusadm -f ${checkedConfigFile} "$@"
   '';
 
   atticadmWrapper = pkgs.writeShellScriptBin "atticusd-atticusadm" ''
@@ -52,7 +52,7 @@ let
       --property=EnvironmentFile=${cfg.environmentFile} \
       --property=DynamicUser=yes \
       --property=User=${cfg.user} \
-      --property=Environment=ATTICADM_PWD=$(pwd) \
+      --property=Environment=ATTICUSADM_PWD=$(pwd) \
       --working-directory / \
       -- \
       ${atticadmShim} "$@"

@@ -89,7 +89,7 @@ in
         packages = lib.flatten (lib.attrValues cfg.packageSets);
 
         env = {
-          ATTIC_DISTRIBUTOR = toplevel.config.attic.distributor;
+          ATTICUS_DISTRIBUTOR = toplevel.config.attic.distributor;
 
           RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
 
@@ -105,7 +105,7 @@ in
 
         shellHook = ''
           >&2 echo
-          >&2 echo '🚀 Run `atticd` to get started!'
+          >&2 echo '🚀 Run `atticusd` to get started!'
           >&2 echo
         '';
       };

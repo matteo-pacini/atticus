@@ -4,7 +4,7 @@ with builtins;
 
 let
   commands = {
-    attic = [
+    atticus = [
       null
       "login"
       "use"
@@ -16,10 +16,10 @@ let
       "cache destroy"
       "cache info"
     ];
-    atticd = [
+    atticusd = [
       null
     ];
-    atticadm = [
+    atticusadm = [
       null
       "make-token"
     ];
@@ -39,6 +39,6 @@ let
     TERM=xterm-256color CLICOLOR_FORCE=1 ${fullCommand} --help | ansi2html -p
     echo '</div></pre>'
   '';
-in runCommand "attic-colorized-help" {
+in runCommand "atticus-colorized-help" {
   nativeBuildInputs = [ attic ansi2html ];
 } (concatStringsSep "\n" (lib.mapAttrsToList renderMarkdown commands))

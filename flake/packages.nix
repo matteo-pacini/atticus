@@ -105,7 +105,7 @@ in
       (lib.mkIf pkgs.stdenv.isLinux {
         packages = {
           atticus-server-image = pkgs.dockerTools.buildImage {
-            name = "attic-server";
+            name = "atticus-server";
             tag = "main";
             copyToRoot = [
               self'.packages.atticus-server
@@ -117,7 +117,7 @@ in
               pkgs.dockerTools.fakeNss
             ];
             config = {
-              Entrypoint = [ "/bin/atticd" ];
+              Entrypoint = [ "/bin/atticusd" ];
               Env = [
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               ];

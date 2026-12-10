@@ -14,8 +14,9 @@ use crate::command::push::{self, Push};
 use crate::command::r#use::{self, Use};
 use crate::command::watch_store::{self, WatchStore};
 
-/// Attic binary cache client.
+/// Atticus binary cache client.
 #[derive(Debug, Parser)]
+#[clap(name = "atticus")]
 #[clap(version)]
 #[clap(propagate_version = true)]
 pub struct Opts {
@@ -66,7 +67,12 @@ async fn gen_completions(shell: Option<String>) -> Result<()> {
         .parse()
         .unwrap();
 
-    clap_complete::generate(shell, &mut Opts::command(), "attic", &mut std::io::stdout());
+    clap_complete::generate(
+        shell,
+        &mut Opts::command(),
+        "atticus",
+        &mut std::io::stdout(),
+    );
 
     Ok(())
 }
