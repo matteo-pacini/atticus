@@ -10,8 +10,10 @@ use enum_as_inner::EnumAsInner;
 use crate::command::cache::{self, Cache};
 use crate::command::get_closure::{self, GetClosure};
 use crate::command::login::{self, Login};
+use crate::command::pin::{self, Pin};
 use crate::command::push::{self, Push};
 use crate::command::server::{self, Server};
+use crate::command::unpin::{self, Unpin};
 use crate::command::r#use::{self, Use};
 use crate::command::watch_store::{self, WatchStore};
 use crate::config::Config;
@@ -38,6 +40,8 @@ pub enum Command {
     Push(Push),
     Cache(Cache),
     Server(Server),
+    Pin(Pin),
+    Unpin(Unpin),
     WatchStore(WatchStore),
 
     #[clap(hide = true)]
@@ -73,6 +77,8 @@ pub async fn run() -> Result<()> {
         Command::Push(_) => push::run(opts, Config::load).await,
         Command::Cache(_) => cache::run(opts, Config::load()?).await,
         Command::Server(_) => server::run(opts).await,
+        Command::Pin(_) => pin::run(opts, Config::load()?).await,
+        Command::Unpin(_) => unpin::run(opts, Config::load()?).await,
         Command::WatchStore(_) => watch_store::run(opts, Config::load).await,
         Command::GetClosure(_) => get_closure::run(opts).await,
     }

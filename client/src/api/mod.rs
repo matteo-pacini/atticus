@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use attic::api::v1::upload_path::{
 };
 use attic::cache::CacheName;
 use attic::nix_store::StorePathHash;
+use attic::pin::PinName;
 
 #[cfg(test)]
 mod tests;
@@ -59,7 +61,6 @@ pub enum ApiError {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StructuredApiError {
-    #[allow(dead_code)]
     code: u16,
     error: String,
     message: String,
@@ -241,6 +242,72 @@ impl ApiClient {
             Err(api_error.into())
         }
     }
+
+    /// Returns the URL of the pins of a cache, or of one pin.
+    fn pin_endpoint(&self, cache: &CacheName, pin: Option<&PinName>) -> Result<Url> {
+        let path = match pin {
+            Some(pin) => format!("_api/v1/pins/{cache}/{pin}"),
+            None => format!("_api/v1/pins/{cache}"),
+        };
+        Ok(self.endpoint.join(&path)?)
+    }
+
+    /// Returns the pins of a cache, as a map from name to store path.
+    pub async fn list_pins(&self, cache: &CacheName) -> Result<BTreeMap<PinName, String>> {
+        let endpoint = self.pin_endpoint(cache, None)?;
+
+        let res = self.client.get(endpoint).send().await?;
+
+        if res.status().is_success() {
+            Ok(res.json().await?)
+        } else {
+            Err(pin_api_error(res).await)
+        }
+    }
+
+    /// Pins a full store path under a name, replacing the pin's old path.
+    pub async fn create_pin(
+        &self,
+        cache: &CacheName,
+        pin: &PinName,
+        store_path: &str,
+    ) -> Result<()> {
+        let endpoint = self.pin_endpoint(cache, Some(pin))?;
+
+        let res = self.client.put(endpoint).json(store_path).send().await?;
+
+        if res.status().is_success() {
+            Ok(())
+        } else {
+            Err(pin_api_error(res).await)
+        }
+    }
+
+    /// Removes a pin. Removing a pin that does not exist succeeds.
+    pub async fn delete_pin(&self, cache: &CacheName, pin: &PinName) -> Result<()> {
+        let endpoint = self.pin_endpoint(cache, Some(pin))?;
+
+        let res = self.client.delete(endpoint).send().await?;
+
+        if res.status().is_success() {
+            Ok(())
+        } else {
+            Err(pin_api_error(res).await)
+        }
+    }
+}
+
+/// Converts an error response from a pin endpoint into an error.
+///
+/// A server without pins answers these endpoints like any unknown URL.
+async fn pin_api_error(res: Response) -> anyhow::Error {
+    match ApiError::try_from_response(res).await {
+        Ok(api_error) if api_error.is_unknown_url() => {
+            anyhow!("The server does not support pins: {api_error}")
+        }
+        Ok(api_error) => api_error.into(),
+        Err(e) => e,
+    }
 }
 
 impl StdError for ApiError {}
@@ -253,6 +320,11 @@ impl ApiError {
             Ok(s) => Ok(Self::Structured(s)),
             Err(_) => Ok(Self::Unstructured(status, text)),
         }
+    }
+
+    /// Returns whether the server does not know the requested URL.
+    fn is_unknown_url(&self) -> bool {
+        matches!(self, Self::Structured(e) if e.code == 404 && e.error == "NotFound")
     }
 }
 

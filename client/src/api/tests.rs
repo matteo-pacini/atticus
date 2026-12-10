@@ -707,3 +707,41 @@ fn invalid_token_is_an_error() {
         );
     }
 }
+
+#[test]
+fn test_pin_endpoints() {
+    let api = client("https://cache.example/prefix");
+    let cache: CacheName = "demo".parse().unwrap();
+    let pin: PinName = "keep".parse().unwrap();
+
+    assert_eq!(
+        "https://cache.example/prefix/_api/v1/pins/demo",
+        api.pin_endpoint(&cache, None).unwrap().as_str()
+    );
+    assert_eq!(
+        "https://cache.example/prefix/_api/v1/pins/demo/keep",
+        api.pin_endpoint(&cache, Some(&pin)).unwrap().as_str()
+    );
+}
+
+/// The fallback route of a server without pins answers with `NotFound`;
+/// a server with pins answers a missing pin or cache with other errors.
+#[test]
+fn test_unknown_url_error() {
+    let structured = |json: &str| ApiError::Structured(serde_json::from_str(json).unwrap());
+
+    let unknown = structured(
+        r#"{"code":404,"error":"NotFound","message":"The URL you requested was not found."}"#,
+    );
+    assert!(unknown.is_unknown_url());
+
+    for known in [
+        structured(
+            r#"{"code":404,"error":"NoSuchCache","message":"The requested cache does not exist."}"#,
+        ),
+        structured(r#"{"code":401,"error":"Unauthorized","message":"Unauthorized."}"#),
+        ApiError::Unstructured(StatusCode::NOT_FOUND, "Not Found".to_string()),
+    ] {
+        assert!(!known.is_unknown_url(), "{known}");
+    }
+}
