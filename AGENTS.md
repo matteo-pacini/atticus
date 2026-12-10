@@ -123,8 +123,10 @@ VM test.
   are declared as `fn …(…) -> impl Future<Output = …> + Send`, as in
   `AtticDatabase`. The only exception is SeaORM migrations, which keep
   `#[async_trait::async_trait]` because `MigrationTrait` requires it.
-- **Logging.** Use `tracing`. Server hot paths use
-  `#[instrument(skip_all, …)]`.
+- **Logging.** Use `tracing` for runtime logs. Server hot paths use
+  `#[instrument(skip_all, …)]`. Deprecation warnings use `eprintln!` so they
+  are always visible: without `RUST_LOG`, `atticusd`'s filter shows only
+  errors, and `atticusadm` installs no subscriber.
 - **Crate-root lints.** Every crate root carries the same lint block. Note that
   it denies `deprecated`, so a dependency bump that deprecates an API breaks the
   build.
