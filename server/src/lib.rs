@@ -25,6 +25,8 @@ mod narinfo;
 pub mod nix_manifest;
 pub mod oobe;
 mod storage;
+#[cfg(test)]
+mod tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -282,6 +284,7 @@ pub async fn run_migrations(config: Config) -> Result<()> {
     let state = StateInner::new(config).await;
     let db = state.database().await?;
     Migrator::up(db, None).await?;
+    db.close_by_ref().await?;
 
     Ok(())
 }
