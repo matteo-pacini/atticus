@@ -28,7 +28,9 @@ fn test_basic() {
       }
     */
 
-    let tokens: &[(&str, Box<dyn Fn() -> Token>)] = &[
+    type MakeToken = Box<dyn Fn() -> Token>;
+
+    let tokens: &[(&str, MakeToken)] = &[
         (
             "hs256",
             Box::new(|| {
