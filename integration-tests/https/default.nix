@@ -115,12 +115,16 @@ in {
             error="certificate",
         )
 
+    with subtest("An empty NIX_SSL_CERT_FILE is treated as unset"):
+        check_cache("system", NIX_SSL_CERT_FILE="")
+        check_cache("custom", NIX_SSL_CERT_FILE="", error="certificate")
+        check_cache("custom", NIX_SSL_CERT_FILE="", SSL_CERT_FILE=custom_ca)
+
     with subtest("Invalid overrides fail without falling back to other roots"):
-        for path in ["", "/missing.pem"]:
-            check_cache(
-                "system", NIX_SSL_CERT_FILE=path, SSL_CERT_FILE=system_ca,
-                error="Failed to read NIX_SSL_CERT_FILE",
-            )
+        check_cache(
+            "system", NIX_SSL_CERT_FILE="/missing.pem", SSL_CERT_FILE=system_ca,
+            error="Failed to read NIX_SSL_CERT_FILE",
+        )
 
         for path in ["/etc/empty.pem", "/etc/non-certificate.pem"]:
             check_cache("system", NIX_SSL_CERT_FILE=path, error="contains no certificates")

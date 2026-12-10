@@ -245,7 +245,7 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
 
     let mut builder = HttpClient::builder().default_headers(headers);
 
-    if let Some(path) = std::env::var_os("NIX_SSL_CERT_FILE") {
+    if let Some(path) = std::env::var_os("NIX_SSL_CERT_FILE").filter(|path| !path.is_empty()) {
         let certificates = load_certificate_bundle(Path::new(&path))?;
         builder = builder.tls_certs_only(certificates);
     }
