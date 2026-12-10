@@ -162,11 +162,15 @@ Lockstep changes:
   above.
 - **Action pins.** Actions are pinned to full commit SHAs, with the version as
   a comment (`@<sha> # v7.0.0`). Update both together. The repo requires
-  full-SHA pins: an action referenced by tag fails the run. Dependabot
-  (`.github/dependabot.yml`) opens one grouped `.github: Bump …` PR a week for
-  the workflows and `.github/actions/*`, updating each SHA and its version
-  comment. A new composite action outside `.github/actions/` needs its own
-  `directories` entry there.
+  full-SHA pins: an action referenced by tag fails the run.
+- **Dependabot.** `.github/dependabot.yml` opens up to two grouped PRs a week:
+  `.github: Bump …` for the actions in the workflows and `.github/actions/*`,
+  updating each SHA and its version comment, and `cargo: Bump …` for every
+  minor and patch Cargo update. Each major Cargo update gets its own PR.
+  Security updates are enabled: they arrive when an alert fires, one PR per
+  dependency, outside the schedule. A new composite action outside
+  `.github/actions/` needs its own `directories` entry. `flake.lock` is not
+  covered: bump it by hand.
 - **Workflow edits.** Run
   `nix shell --inputs-from . nixpkgs#actionlint nixpkgs#shellcheck -c actionlint`.
 
