@@ -91,6 +91,17 @@ pub struct S3StorageConfig {
     /// ECS/EKS container credentials, then the EC2 instance metadata service.
     credentials: Option<S3CredentialsConfig>,
 
+    /// Whether to stream NARs through atticusd instead of redirecting
+    /// clients to presigned S3 URLs.
+    ///
+    /// When false (the default), a single-object download is a redirect
+    /// to a presigned URL, so clients must be able to reach S3. When true,
+    /// atticusd fetches the object and streams it, for clients that cannot
+    /// reach S3 or to keep bandwidth and auditing at atticusd. Multi-chunk
+    /// NARs are always streamed.
+    #[serde(rename = "prefer-stream", default)]
+    prefer_stream: bool,
+
     /// Unrecognized keys.
     #[serde(flatten)]
     unknown: UnknownKeys,
@@ -515,6 +526,7 @@ impl StorageBackend for S3Backend {
         file: &RemoteFile,
         prefer_stream: bool,
     ) -> ServerResult<Download> {
+        let prefer_stream = prefer_stream || self.config.prefer_stream;
         let (client, file) = self.get_client_from_db_ref(file, !prefer_stream).await?;
 
         let req = client.get_object().bucket(&file.bucket).key(&file.key);

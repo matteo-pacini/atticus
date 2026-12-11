@@ -1082,3 +1082,42 @@ async fn upload_file_above_part_size_is_multipart() {
     assert!(completion.contains(&expected), "{completion}");
     assert!(!completion.contains("Checksum"), "{completion}");
 }
+
+fn parse_s3_config(s: &str) -> S3StorageConfig {
+    toml::from_str(s).expect("failed to parse S3StorageConfig")
+}
+
+#[test]
+fn prefer_stream_defaults_to_false() {
+    let cfg = parse_s3_config(
+        r#"
+        region = "us-east-1"
+        bucket = "my-bucket"
+        "#,
+    );
+    assert!(!cfg.prefer_stream);
+}
+
+#[test]
+fn prefer_stream_can_be_enabled() {
+    let cfg = parse_s3_config(
+        r#"
+        region = "us-east-1"
+        bucket = "my-bucket"
+        prefer-stream = true
+        "#,
+    );
+    assert!(cfg.prefer_stream);
+}
+
+#[test]
+fn prefer_stream_can_be_explicitly_disabled() {
+    let cfg = parse_s3_config(
+        r#"
+        region = "us-east-1"
+        bucket = "my-bucket"
+        prefer-stream = false
+        "#,
+    );
+    assert!(!cfg.prefer_stream);
+}
