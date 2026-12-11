@@ -598,3 +598,57 @@ fn test_debug_redacts_token() {
     assert!(!debug.contains("ApiT0kenHd6Qy"), "{debug}");
     assert!(debug.contains("Sensitive"), "{debug}");
 }
+
+#[tokio::test]
+async fn list_caches_against_real_server() {
+    let server = TestServer::new().await;
+    let url = server.spawn_tcp().await;
+    let admin = client_with_token(&url, Some(&server.admin_token()));
+    for (name, is_public) in [("public", true), ("private", false)] {
+        let cache = CacheName::new(name.to_string()).unwrap();
+        let request = CreateCacheRequest {
+            keypair: KeypairConfig::Generate,
+            is_public,
+            store_dir: "/nix/store".to_string(),
+            priority: 41,
+            upstream_cache_key_names: vec![],
+        };
+        admin.create_cache(&cache, request).await.unwrap();
+    }
+
+    let anonymous = client_with_token(&url, None);
+    assert_eq!(
+        admin.list_caches().await.unwrap().caches,
+        ["private", "public"]
+    );
+    assert_eq!(anonymous.list_caches().await.unwrap().caches, ["public"]);
+}
+
+/// A server without the list route answers it with its JSON NotFound error,
+/// which becomes an error that names the missing feature. Any other 404, such
+/// as a proxy's, is kept as it is.
+#[tokio::test]
+async fn list_caches_on_old_server() {
+    let fake = FakeServer::start().await;
+    fake.respond_json(
+        Method::GET,
+        "/_api/v1/cache-config",
+        404,
+        &serde_json::json!({
+            "code": 404,
+            "error": "NotFound",
+            "message": "The URL you requested was not found.",
+        }),
+    );
+    fake.respond(Method::GET, "/_api/v1/cache-config", 404, "proxy: no route");
+
+    let api = client(fake.url());
+    let err = api.list_caches().await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "The server does not support listing caches; it may be older than this client"
+    );
+
+    let err = api.list_caches().await.unwrap_err();
+    assert_eq!(err.to_string(), "HTTP 404 Not Found: proxy: no route");
+}

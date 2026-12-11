@@ -2,7 +2,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 use const_format::formatcp;
 use displaydoc::Display;
@@ -90,7 +90,13 @@ impl ApiClient {
             Ok(response)
         } else {
             let api_error = ApiError::try_from_response(res).await?;
-            Err(api_error.into())
+            match api_error {
+                // Servers without this route answer it with their generic NotFound.
+                ApiError::Structured(e) if e.error == "NotFound" => Err(anyhow!(
+                    "The server does not support listing caches; it may be older than this client"
+                )),
+                _ => Err(api_error.into()),
+            }
         }
     }
 
