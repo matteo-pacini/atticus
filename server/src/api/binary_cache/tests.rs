@@ -560,7 +560,7 @@ async fn test_stored_multi_chunk_brotli_nar_is_served_decompressed() {
     assert_eq!(narinfo.nar_hash, Hash::sha256_from_bytes(&nar));
     assert_eq!(narinfo.nar_size, nar.len());
     cache
-        .keypair()
+        .decrypt_keypair(None, false)
         .unwrap()
         .to_public_key()
         .verify(&narinfo.fingerprint(), narinfo.signature().unwrap())

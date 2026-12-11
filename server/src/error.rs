@@ -81,6 +81,9 @@ pub enum ErrorKind {
 
     /// Error from the common components.
     AtticError(AtticError),
+
+    /// {0}
+    KeypairError(super::database::entity::cache::KeypairError),
 }
 
 #[derive(Serialize)]
@@ -164,6 +167,7 @@ impl IntoResponse for ServerError {
                 | ErrorKind::StorageError(_)
                 | ErrorKind::ManifestSerializationError(_)
                 | ErrorKind::AtticError(_)
+                | ErrorKind::KeypairError(_)
         ) && !self.kind.is_client_input_error()
         {
             tracing::error!("{}", self);
@@ -208,6 +212,7 @@ impl ErrorKind {
             Self::ManifestSerializationError(_) => "ManifestSerializationError",
             Self::AccessError(_) => "AccessError",
             Self::RequestError(_) => "RequestError",
+            Self::KeypairError(_) => "KeypairError",
         }
     }
 
@@ -232,6 +237,7 @@ impl ErrorKind {
             Self::DatabaseError(_) => Self::InternalServerError,
             Self::StorageError(_) => Self::InternalServerError,
             Self::ManifestSerializationError(_) => Self::InternalServerError,
+            Self::KeypairError(_) => Self::InternalServerError,
 
             _ => self,
         }

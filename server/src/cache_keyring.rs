@@ -34,7 +34,10 @@ use zeroize::Zeroizing;
 use attic::signing::NixKeypair;
 
 pub mod admin;
+#[cfg(test)]
+mod api_tests;
 mod load;
+pub(crate) mod startup;
 #[cfg(test)]
 mod tests;
 

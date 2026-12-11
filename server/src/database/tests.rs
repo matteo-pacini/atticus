@@ -749,7 +749,7 @@ async fn run_migrations_creates_the_schema() {
         dir.path().join("migrated.db").display()
     );
 
-    let state = crate::StateInner::new(config.clone()).await;
+    let state = crate::StateInner::new(config.clone(), None).await;
     crate::run_migrations(&state).await.unwrap();
 
     let db = crate::testing::connect_test_database(&config.database.url).await;
@@ -766,7 +766,7 @@ async fn run_migrations_creates_the_schema() {
     assert_eq!(Object::find().count(&db).await.unwrap(), 0);
 
     // Running them again is a no-op.
-    let state = crate::StateInner::new(config).await;
+    let state = crate::StateInner::new(config, None).await;
     crate::run_migrations(&state).await.unwrap();
 }
 

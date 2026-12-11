@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -12,6 +13,7 @@ use tracing_error::ErrorLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use attic_server::cache_keyring::CacheKeyring;
 use attic_server::log_format::LogFormat;
 use attic_server::telemetry::Telemetry;
 use attic_server::{StateInner, config};
@@ -78,7 +80,8 @@ async fn main() -> Result<()> {
         ServerMode::Monolithic => {
             // One state, and so one database pool: on SQLite, separate pools
             // contend for the write lock on the same file.
-            let state = StateInner::new(config).await;
+            let keyring = CacheKeyring::load(&config.cache_key_encryption, |k| env::var_os(k))?;
+            let state = StateInner::new(config, keyring.map(Arc::new)).await;
             attic_server::run_migrations(&state).await?;
 
             let shutdown = run_shutdown_handler();
@@ -97,20 +100,23 @@ async fn main() -> Result<()> {
         }
         ServerMode::ApiServer => {
             let shutdown = run_shutdown_handler();
-            let state = StateInner::new(config).await;
+            let keyring = CacheKeyring::load(&config.cache_key_encryption, |k| env::var_os(k))?;
+            let state = StateInner::new(config, keyring.map(Arc::new)).await;
             attic_server::run_api_server(opts.listen, state, shutdown).await?;
         }
         ServerMode::GarbageCollector => {
             let shutdown = run_shutdown_handler();
-            let state = StateInner::new(config).await;
+            // Only the API server reads keypairs, so GC and migrations do
+            // not need the cache key encryption key.
+            let state = StateInner::new(config, None).await;
             attic_server::gc::run_garbage_collection(state, shutdown).await;
         }
         ServerMode::DbMigrations => {
-            let state = StateInner::new(config).await;
+            let state = StateInner::new(config, None).await;
             attic_server::run_migrations(&state).await?;
         }
         ServerMode::GarbageCollectorOnce => {
-            let state = StateInner::new(config).await;
+            let state = StateInner::new(config, None).await;
             attic_server::gc::run_garbage_collection_once(&state).await?;
         }
         ServerMode::CheckConfig => {
