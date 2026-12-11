@@ -159,7 +159,6 @@ fn test_serialize_unsupported_shapes() {
 }
 
 #[test]
-#[ignore = "map entries are serialized without a newline between them"]
 fn test_serialize_map() {
     let map = BTreeMap::from([("A", 1), ("B", 2)]);
     assert_eq!("A: 1\nB: 2\n", super::to_string(&map).unwrap());
@@ -188,7 +187,6 @@ fn test_serialize_rejects_newline_in_value() {
 }
 
 #[test]
-#[ignore = "floats are serialized although the format does not support them"]
 fn test_serialize_rejects_float() {
     #[derive(Serialize)]
     struct WithFloat {
@@ -328,7 +326,6 @@ fn test_deserialize_empty_value() {
 }
 
 #[test]
-#[ignore = "integers that overflow u64 panic in debug builds and wrap in release builds"]
 fn test_deserialize_integer_overflow() {
     #[derive(Debug, Deserialize)]
     #[allow(dead_code)]
