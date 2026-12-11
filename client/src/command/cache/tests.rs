@@ -178,7 +178,6 @@ async fn test_configure_conflicting_flags() {
 }
 
 #[tokio::test]
-#[ignore = "a retention period longer than u32::MAX seconds is silently truncated"]
 async fn test_configure_retention_period_too_long() {
     let fake = FakeServer::start().await;
     fake.respond(Method::PATCH, CACHE_CONFIG, 200, "");
