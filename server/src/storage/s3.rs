@@ -1,5 +1,6 @@
 //! S3 remote files.
 
+use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
 use super::{Download, RemoteFile, StorageBackend};
-use crate::config::{UnknownKeys, keys};
+use crate::config::{Redacted, UnknownKeys, keys};
 use crate::error::{ErrorKind, ServerError, ServerResult};
 use attic::io::read_chunk_async;
 use attic::util::Finally;
@@ -87,7 +88,9 @@ impl S3StorageConfig {
 }
 
 /// S3 credential configuration.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Its `Debug` output redacts the secret access key.
+#[derive(Clone, Deserialize)]
 pub struct S3CredentialsConfig {
     /// Access key ID.
     access_key_id: String,
@@ -98,6 +101,16 @@ pub struct S3CredentialsConfig {
     /// Unrecognized keys.
     #[serde(flatten)]
     unknown: UnknownKeys,
+}
+
+impl fmt::Debug for S3CredentialsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3CredentialsConfig")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &Redacted)
+            .field("unknown", &self.unknown)
+            .finish()
+    }
 }
 
 /// Reference to a file in an S3-compatible storage bucket.

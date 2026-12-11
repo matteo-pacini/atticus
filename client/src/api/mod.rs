@@ -256,7 +256,8 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
     headers.insert(USER_AGENT, HeaderValue::from_str(ATTIC_USER_AGENT).unwrap());
 
     if let Some(token) = token {
-        let auth_header = HeaderValue::from_str(&format!("bearer {}", token)).unwrap();
+        let mut auth_header = HeaderValue::from_str(&format!("bearer {}", token)).unwrap();
+        auth_header.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_header);
     }
 

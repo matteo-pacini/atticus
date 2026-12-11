@@ -516,6 +516,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
+ "url",
  "uuid",
  "xdg",
  "zeroize",

@@ -583,3 +583,18 @@ async fn from_server_config_errors_and_token_file() {
         "bearer from-file"
     );
 }
+
+#[test]
+fn test_debug_redacts_token() {
+    let client = ApiClient::from_server_config(ServerConfig {
+        endpoint: "https://cache.example".to_string(),
+        token: Some(ServerTokenConfig::Raw {
+            token: "ApiT0kenHd6Qy".to_string(),
+        }),
+    })
+    .unwrap();
+
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("ApiT0kenHd6Qy"), "{debug}");
+    assert!(debug.contains("Sensitive"), "{debug}");
+}

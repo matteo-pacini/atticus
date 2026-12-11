@@ -1189,3 +1189,90 @@ fn test_check_jwt_key_strength_hs256() {
     let warning = check_jwt_key_strength(&config(b"atticus-check-config-dummy-key!!")).unwrap();
     assert_eq!(warning, None);
 }
+
+#[test]
+fn test_database_url_debug_masks_password() {
+    let cases: &[(&str, Option<&str>, &[&str])] = &[
+        (
+            "postgresql://atticus:Hunter2Zq9xWv@db.example:5432/atticus",
+            Some("postgresql://atticus:***@db.example:5432/atticus"),
+            &["Hunter2Zq9xWv"],
+        ),
+        (
+            "postgres://atticus@db.example/atticus?password=Fr5Gt8Hy2&sslmode=require",
+            Some("postgres://atticus@db.example/atticus?password=***&sslmode=require"),
+            &["Fr5Gt8Hy2"],
+        ),
+        (
+            "postgres://atticus@db.example/atticus?sslmode=require&password=QpL7mN3vR8",
+            Some("postgres://atticus@db.example/atticus?sslmode=require&password=***"),
+            &["QpL7mN3vR8"],
+        ),
+        // sqlx percent-decodes query keys, so this is `password` too.
+        (
+            "postgres://atticus@db.example/atticus?pass%77ord=Bv3Nm6Kj9",
+            Some("postgres://atticus@db.example/atticus?password=***"),
+            &["Bv3Nm6Kj9"],
+        ),
+        (
+            "postgresql://atticus:UserPw7Lk2@db.example/atticus?password=QueryPw3Mn8&sslmode=require",
+            Some("postgresql://atticus:***@db.example/atticus?password=***&sslmode=require"),
+            &["UserPw7Lk2", "QueryPw3Mn8"],
+        ),
+        (
+            "postgres://atticus@db.example/atticus?sslpassword=Ks8Wq2Ld5",
+            Some("postgres://atticus@db.example/atticus?sslpassword=***"),
+            &["Ks8Wq2Ld5"],
+        ),
+        // Not a URL the server connects to, but it parses as one.
+        ("db.example:5432 password=Vn4Jc7Rx2", None, &["Vn4Jc7Rx2"]),
+        // The `/` in the password ends the port, leaving `Tz6Hy3@db.example` as the path.
+        (
+            "postgres://atticus:12/Tz6Hy3@db.example/atticus",
+            None,
+            &["Tz6Hy3"],
+        ),
+        ("not a url Gm5Bd8Ws1", None, &["Gm5Bd8Ws1"]),
+    ];
+
+    for &(url, masked, secrets) in cases {
+        let config = load_config_from_str(&config_with_database_url(url)).unwrap();
+        let debug = format!("{:?}", config.database);
+        for secret in secrets {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        match masked {
+            Some(masked) => assert!(debug.contains(&format!("url: {masked:?}")), "{debug}"),
+            None => assert!(debug.contains("url: <redacted>"), "{debug}"),
+        }
+        assert!(debug.contains("heartbeat: false"), "{debug}");
+    }
+
+    let config = load_config_from_str(&config_with_storage(LOCAL_STORAGE)).unwrap();
+    let debug = format!("{:?}", config.database);
+    assert!(debug.contains(r#"url: "sqlite::memory:""#), "{debug}");
+}
+
+#[test]
+fn test_config_debug_redacts_secrets() {
+    let storage = S3_STORAGE.replace(
+        r#"secret_access_key = "secret""#,
+        r#"secret_access_key = "S3cretAcc3ssKeyXq7""#,
+    );
+    let config = config_with_storage(&storage).replace(
+        "sqlite::memory:",
+        "postgresql://atticus:DbPassw0rdTk4@db.example/atticus",
+    );
+    let config = load_config_from_str(&config).unwrap();
+
+    let debug = format!("{config:#?}");
+    for secret in ["S3cretAcc3ssKeyXq7", "DbPassw0rdTk4", HS256_SECRET_BASE64] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    assert!(debug.contains("access_key_id: \"id\""), "{debug}");
+    assert!(debug.contains("secret_access_key: <redacted>"), "{debug}");
+    assert!(
+        debug.contains(r#"url: "postgresql://atticus:***@db.example/atticus""#),
+        "{debug}"
+    );
+}

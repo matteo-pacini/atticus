@@ -1,15 +1,17 @@
+use std::fmt;
+
 use anyhow::Result;
 use clap::Parser;
 
 use crate::cache::ServerName;
 use crate::cli::Opts;
-use crate::config::{Config, ServerConfig, ServerTokenConfig};
+use crate::config::{Config, Redacted, ServerConfig, ServerTokenConfig};
 
 #[cfg(test)]
 mod tests;
 
 /// Log into an Atticus server.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 pub struct Login {
     /// Name of the server.
     name: ServerName,
@@ -23,6 +25,17 @@ pub struct Login {
     /// Set the server as the default.
     #[clap(long)]
     set_default: bool,
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Login")
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| Redacted))
+            .field("set_default", &self.set_default)
+            .finish()
+    }
 }
 
 pub async fn run(opts: Opts, mut config: Config) -> Result<()> {

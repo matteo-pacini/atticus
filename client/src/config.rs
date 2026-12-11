@@ -6,6 +6,7 @@
 //! experience (e.g., `atticus login`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::{self, OpenOptions, Permissions, read_to_string};
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
@@ -117,8 +118,19 @@ impl ServerConfig {
     }
 }
 
+/// Stands in for a secret in `Debug` output, which it formats as `<redacted>`.
+pub(crate) struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Configured server token
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// Its `Debug` output redacts a raw token.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ServerTokenConfig {
     Raw {
@@ -128,6 +140,18 @@ pub enum ServerTokenConfig {
         #[serde(rename = "token-file")]
         token_file: String,
     },
+}
+
+impl fmt::Debug for ServerTokenConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raw { token: _ } => f.debug_struct("Raw").field("token", &Redacted).finish(),
+            Self::File { token_file } => f
+                .debug_struct("File")
+                .field("token_file", token_file)
+                .finish(),
+        }
+    }
 }
 
 impl ServerTokenConfig {
@@ -383,6 +407,37 @@ mod tests {
     use super::*;
 
     use crate::testing::child::{is_child, run_child};
+
+    #[test]
+    fn test_debug_redacts_raw_token() {
+        let data: ConfigData = toml::from_str(
+            r#"
+            default-server = "raw"
+
+            [servers.raw]
+            endpoint = "https://raw.example"
+            token = "eyRawT0kenVq8Zx"
+
+            [servers.file]
+            endpoint = "https://file.example"
+            token-file = "/run/secrets/atticus-token"
+            "#,
+        )
+        .unwrap();
+
+        let raw = &data.servers[&"raw".parse().unwrap()];
+        let debug = format!("{raw:?}");
+        assert!(!debug.contains("eyRawT0kenVq8Zx"), "{debug}");
+        assert!(debug.contains("Raw { token: <redacted> }"), "{debug}");
+
+        let debug = format!("{data:#?}");
+        assert!(!debug.contains("eyRawT0kenVq8Zx"), "{debug}");
+        assert!(debug.contains("token: <redacted>"), "{debug}");
+        assert!(
+            debug.contains(r#"token_file: "/run/secrets/atticus-token""#),
+            "{debug}"
+        );
+    }
 
     #[test]
     fn test_resolve_config_path() {

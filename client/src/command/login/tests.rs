@@ -83,3 +83,18 @@ async fn test_login_again() {
         server(&config, "one").token().unwrap()
     );
 }
+
+#[test]
+fn test_debug_redacts_token() {
+    let login =
+        Login::try_parse_from(["login", "local", "https://cache.example", "LoginT0kenMx4Vb"])
+            .unwrap();
+
+    let debug = format!("{login:?}");
+    assert!(!debug.contains("LoginT0kenMx4Vb"), "{debug}");
+    assert!(debug.contains("token: Some(<redacted>)"), "{debug}");
+    assert!(
+        debug.contains(r#"endpoint: "https://cache.example""#),
+        "{debug}"
+    );
+}
