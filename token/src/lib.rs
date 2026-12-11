@@ -302,7 +302,8 @@ impl Token {
     /// Creates a new token with an expiration timestamp.
     ///
     /// The token is valid from the current time, which is also recorded as its
-    /// issue time.
+    /// issue time. An expiry before the Unix epoch is encoded as the epoch, so
+    /// the token is already expired.
     pub fn new(sub: String, exp: &DateTime<Utc>) -> Self {
         let claims = TokenClaims {
             attic_ns: Default::default(),
@@ -313,8 +314,9 @@ impl Token {
 
         Self(JWTClaims {
             issued_at: Some(now),
+            // `exp` is unsigned; an expiry before the epoch is still in the past.
             expires_at: Some(UnixTimeStamp::from_secs(
-                exp.timestamp().try_into().unwrap(),
+                exp.timestamp().try_into().unwrap_or(0),
             )),
             invalid_before: Some(now),
             issuer: None,
