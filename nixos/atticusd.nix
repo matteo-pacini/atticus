@@ -61,6 +61,12 @@ let
     exec ${atticadmWrapper}/bin/atticusd-atticusadm "$@"
   '';
 
+  # Names the server looks up in $CREDENTIALS_DIRECTORY: CREDENTIAL_CURRENT and
+  # CREDENTIAL_PREVIOUS_PREFIX in server/src/cache_keyring/load.rs.
+  cacheKekCredentials =
+    lib.optional (cfg.cacheKekFile != null) "atticus-cache-kek:${cfg.cacheKekFile}"
+    ++ lib.imap0 (i: path: "atticus-cache-kek-previous-${toString i}:${path}") cfg.previousCacheKekFiles;
+
   # Must match StateDirectory.
   inStateDirectory = path: path == "/var/lib/atticd" || lib.hasPrefix "/var/lib/atticd/" path;
 
@@ -93,6 +99,9 @@ let
   }
   // lib.optionalAttrs (cfg.environmentFile != null) {
     EnvironmentFile = cfg.environmentFile;
+  }
+  // lib.optionalAttrs (cacheKekCredentials != [ ]) {
+    LoadCredential = cacheKekCredentials;
   };
 
   unitProperties = lib.concatLists (
@@ -157,6 +166,51 @@ in
         '';
         type = types.nullOr types.path;
         default = null;
+      };
+
+      cacheKekFile = lib.mkOption {
+        description = ''
+          Path to the file holding the current cache key encryption key
+          (KEK): 32 random bytes, base64-encoded, for example from
+          `openssl rand -base64 32`. atticusd encrypts the signing keys
+          of caches with it and decrypts them with it.
+
+          The file is passed to atticusd and to `atticusd-atticusadm` as
+          the systemd credential `atticus-cache-kek`, so it can be owned
+          by root with mode 0400, such as a secret from agenix or
+          sops-nix. It must not be in the Nix store.
+        '';
+        type = types.nullOr (types.pathWith { inStore = false; absolute = true; });
+        default = null;
+        example = "/run/agenix/atticus-cache-kek";
+      };
+
+      previousCacheKekFiles = lib.mkOption {
+        description = ''
+          Paths to files holding previous cache key encryption keys,
+          used only to decrypt. Keep a key here while stored signing
+          keys are still encrypted with it: during a key rotation, and
+          to turn encryption on or off.
+
+          Each file is passed as the systemd credential
+          `atticus-cache-kek-previous-<index>`.
+        '';
+        type = types.listOf (types.pathWith { inStore = false; absolute = true; });
+        default = [ ];
+        example = [ "/run/agenix/atticus-cache-kek-2026" ];
+      };
+
+      allowPlaintextKeys = lib.mkOption {
+        description = ''
+          Whether to keep the signing keys of caches unencrypted without
+          a warning. Sets `cache-key-encryption.allow-plaintext` in
+          `settings`, so it has no effect with `configFile`.
+
+          Without a cache key encryption key, atticusd stores signing keys
+          unencrypted and warns that a future version will refuse them.
+        '';
+        type = types.bool;
+        default = false;
       };
 
       user = lib.mkOption {
@@ -265,12 +319,32 @@ in
       }
     ];
 
+    warnings =
+      let
+        encryption = cfg.settings.cache-key-encryption or { };
+      in
+      lib.optional
+        (
+          cfg.cacheKekFile == null
+          && !cfg.allowPlaintextKeys
+          && !(encryption ? kek-file || encryption ? kek-base64)
+        )
+        ''
+          services.atticusd: the signing keys of caches are stored unencrypted in the database, and a future version of atticusd will refuse them.
+          To encrypt them, set services.atticusd.cacheKekFile to a file with a key from `openssl rand -base64 32`, then run `atticusd-atticusadm cache-keys encrypt`.
+          To keep them unencrypted and silence this warning, set services.atticusd.allowPlaintextKeys = true.
+        '';
+
     services.atticusd.adminUnitProperties = unitProperties;
 
     services.atticusd.settings = {
       # Persisted state: changing these default paths orphans existing data
       # and starts the server on an empty database.
       database.url = lib.mkDefault "sqlite:///var/lib/atticd/server.db?mode=rwc";
+
+      cache-key-encryption = lib.mkIf cfg.allowPlaintextKeys {
+        allow-plaintext = true;
+      };
 
       # "storage" is internally tagged
       # if the user sets something the whole thing must be replaced

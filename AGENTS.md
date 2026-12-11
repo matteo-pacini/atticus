@@ -74,8 +74,10 @@ Slower checks, for changes that warrant them:
   `just with-nix 2.28 cargo test --workspace`, the oldest version in the matrix.
   C++ warnings from its older Nix headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
-  - The other variants are `basic-{sqlite,postgres}-{local,garage}`, `https`
-    and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
+  - The other variants are `basic-{sqlite,postgres}-{local,garage}`,
+    `basic-{sqlite,postgres}-local-encrypted` (cache key encryption), `https`,
+    and the evaluation-only `module-aliases` and `module-cache-kek`, plus
+    `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. These areas have no unit tests
