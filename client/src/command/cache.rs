@@ -187,15 +187,7 @@ pub async fn run(opts: Opts, config: Config) -> Result<()> {
 }
 
 async fn list_caches(sub: List, config: Config) -> Result<()> {
-    let (server_name, server) = if let Some(server_name) = &sub.server {
-        let server = config
-            .servers
-            .get(server_name)
-            .ok_or_else(|| anyhow!("Server \"{}\" does not exist", server_name.as_str()))?;
-        (server_name, server)
-    } else {
-        config.default_server()?
-    };
+    let (server_name, server) = config.resolve_server(sub.server.as_ref())?;
     let api = ApiClient::from_server_config(server_name, server.clone())?;
     let response = api.list_caches().await?;
 

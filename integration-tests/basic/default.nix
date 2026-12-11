@@ -354,6 +354,20 @@ in {
           client.succeed(f"nix-store --delete {test_file}")
           client.fail(f"ls {test_file}")
 
+      with subtest("Check that we can push with only environment variables"):
+          client.succeed("${makeTestDerivation} env.nix")
+          env_file = client.succeed("nix-build --no-out-link env.nix").strip()
+          env_file_hash = env_file.removeprefix("/nix/store/")[:32]
+
+          client.succeed(f"printf '%s\\n' {root_token} >/tmp/env-token")
+          client.succeed("mkdir /tmp/env-xdg")
+          client.succeed(
+              "XDG_CONFIG_HOME=/tmp/env-xdg ATTICUS_ENDPOINT=http://server:8080 ATTICUS_TOKEN_FILE=/tmp/env-token "
+              f"atticus push test {env_file}"
+          )
+          client.succeed(f"curl -sL --fail-with-body -H 'Authorization: Bearer {root_token}' http://server:8080/test/{env_file_hash}.narinfo")
+          client.succeed("test -z \"$(ls -A /tmp/env-xdg)\"")
+
       with subtest("Check that we can pull a path"):
           client.succeed("atticus use readonly:test")
           # `atticus use` keeps cache.nixos.org in the substituters it writes.
