@@ -351,9 +351,6 @@ pub enum StorageConfig {
 /// difficult to reuse existing chunks for newly-uploaded NARs
 /// since the cutpoints will be different. As a result, the
 /// deduplication ratio will suffer for a while after the change.
-///
-/// `atticusadm test-chunking` provides a way to test chunking
-/// on a set of files so you can fine-tune the values.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkingConfig {
     /// The minimum NAR size to trigger chunking.
@@ -363,7 +360,8 @@ pub struct ChunkingConfig {
     ///
     /// If 1, all newly-uploaded NARs are chunked.
     ///
-    /// By default, the threshold is 128KB.
+    /// There is no built-in default. The configuration written on
+    /// first run sets 64 KiB.
     #[serde(rename = "nar-size-threshold")]
     pub nar_size_threshold: usize,
 
