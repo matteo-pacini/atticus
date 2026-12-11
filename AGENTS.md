@@ -106,11 +106,14 @@ Marking a PR ready starts a full run on the same head SHA. A draft run never
 produces a check named `ci-ok`, so it can't satisfy the requirement before
 the full run has passed.
 
-A pull request that touches only Markdown files (`*.md`, at any depth) is
-docs-only. Both modes then skip the unit and VM test jobs. Detection fails
-safe: an error or an unexpected range runs everything. A push is never
-docs-only: on pushes to `main`, every job runs, because a push cancels the
-superseded run on `main` and must test the commits that run would have.
+A pull request that touches only Markdown files (`*.md`, at any depth),
+`LICENSE` or files under `.github/ISSUE_TEMPLATE/` is docs-only. Both modes
+then run only `changes` and `lint`. Detection fails safe: an error or an
+unexpected range runs everything. A push is never docs-only: on pushes to
+`main`, every job runs, because a push cancels the superseded run on `main`
+and must test the commits that run would have. `.md` files must never become
+build or test inputs (no `include_str!` of a `.md`, no `readme =` in a
+`Cargo.toml`), or docs-only would skip jobs that need to run.
 
 The macOS jobs, `build (aarch64-darwin)` and
 `unit-tests (macos-latest, nix 2.34)`, are informational: they are not in
@@ -118,17 +121,17 @@ The macOS jobs, `build (aarch64-darwin)` and
 They run on every push to `main` or a `v*` tag. In a pull request they run only
 in full mode, and only if it changes a path that can break macOS alone:
 `attic/src/nix_store/bindings/`, `attic/build.rs`, `flake.nix`, `flake.lock`,
-`crane.nix`, `flake/` or `.github/`. Detection fails safe: an error runs them.
-A macOS failure on `main` gets a prompt fix PR.
+`crane.nix`, `flake/` or `.github/`, and is not docs-only. Detection fails
+safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 
 | Job | Runs | Draft | Full |
 |---|---|---|---|
 | `changes` | docs-only, macOS-path and dependency-change detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
-| `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes | yes |
-| `build (x86_64-linux)` | the packages | yes | yes |
-| `build (<system>)` | the packages on aarch64-linux and riscv64-linux | no | yes |
-| `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths; not in `ci-ok`'s `needs`, informational |
+| `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes, unless docs-only | yes, unless docs-only |
+| `build (x86_64-linux)` | the packages | yes, unless docs-only | yes, unless docs-only |
+| `build (<system>)` | the packages on aarch64-linux and riscv64-linux | no | yes, unless docs-only |
+| `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
 | `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
@@ -145,8 +148,8 @@ A macOS failure on `main` gets a prompt fix PR.
 
 x86_64-darwin is not supported.
 
-The aggregator is fail-closed. `ci-ok` passes only if `changes`, `lint`,
-`rust` and `build (x86_64-linux)` succeeded, `build` succeeded on every system,
+The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
+succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,
 `unit-tests` and `vm-tests` succeeded (or were skipped because the change is
 docs-only), `deny` succeeded (or was skipped because no dependency file
 changed), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
