@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -18,8 +19,20 @@ pub use crate::testing::test_nar;
 /// A store path of valid format that is never present in the store.
 const ABSENT_PATH: &str = "/nix/store/00000000000000000000000000000000-attic-test-absent";
 
-fn connect() -> NixStore {
-    NixStore::connect().expect("Failed to connect to the Nix store")
+/// The one store shared by every test in this process. Tests get it through
+/// `connect()` and must never call `NixStore::connect()` directly: on
+/// Nix >= 2.31, constructing a second LocalStore runs Nix's ZFS workaround,
+/// which opens and then closes `db.sqlite-shm` (NixOS/nix#13826, for #13515).
+/// On Linux that close drops every fcntl lock this process holds on the file,
+/// including the first store's SQLite lock, so another process (such as a
+/// `nix-store --import` child) can truncate the shm under the live mapping and
+/// this process gets SIGBUS. A store caches path info per instance, including
+/// "invalid" results, so a test must import a path before it queries it.
+static STORE: LazyLock<NixStore> =
+    LazyLock::new(|| NixStore::connect().expect("Failed to connect to the Nix store"));
+
+fn connect() -> &'static NixStore {
+    &STORE
 }
 
 /// Evaluates a Nix expression using the command-line interface.
@@ -204,7 +217,7 @@ fn test_store_path_hash_deserialize() {
 
 #[tokio::test]
 async fn test_nar_streaming() {
-    let store = NixStore::connect().expect("Failed to connect to the Nix store");
+    let store = connect();
 
     let test_nar = test_nar::NO_DEPS;
     test_nar.import().await.expect("Could not import test NAR");
@@ -227,7 +240,7 @@ async fn test_nar_streaming() {
 async fn test_compute_fs_closure() {
     use test_nar::{WITH_DEPS_A, WITH_DEPS_B, WITH_DEPS_C};
 
-    let store = NixStore::connect().expect("Failed to connect to the Nix store");
+    let store = connect();
 
     for nar in [WITH_DEPS_C, WITH_DEPS_B, WITH_DEPS_A] {
         nar.import().await.expect("Could not import test NAR");
@@ -251,7 +264,7 @@ async fn test_compute_fs_closure() {
 async fn test_compute_fs_closure_multi() {
     use test_nar::{NO_DEPS, WITH_DEPS_A, WITH_DEPS_B, WITH_DEPS_C};
 
-    let store = NixStore::connect().expect("Failed to connect to the Nix store");
+    let store = connect();
 
     for nar in [NO_DEPS, WITH_DEPS_C, WITH_DEPS_B, WITH_DEPS_A] {
         nar.import().await.expect("Could not import test NAR");
@@ -281,7 +294,7 @@ async fn test_compute_fs_closure_multi() {
 async fn test_query_path_info() {
     use test_nar::{WITH_DEPS_B, WITH_DEPS_C};
 
-    let store = NixStore::connect().expect("Failed to connect to the Nix store");
+    let store = connect();
 
     for nar in [WITH_DEPS_C, WITH_DEPS_B] {
         nar.import().await.expect("Could not import test NAR");
