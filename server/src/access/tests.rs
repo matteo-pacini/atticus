@@ -10,6 +10,8 @@ use crate::testing::{Signing, TestServer, TokenSpec, rs256_keypair};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic::cache::CacheNamePattern;
 
+mod revocation;
+
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 
 /// Mints a token granting pull on `cache`, signed with `key`.
