@@ -416,6 +416,7 @@ impl PushSession {
 
 impl PushPlan {
     /// Creates a plan.
+    #[allow(clippy::too_many_arguments)]
     async fn plan(
         store: Arc<NixStore>,
         api: &ApiClient,
