@@ -81,6 +81,16 @@ let
     }
   ];
 
+  withoutEnvironmentFile = signing: evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        settings.jwt.signing = signing;
+      };
+    }
+  ];
+
   s3Storage = credentials: evalNixos [
     self.nixosModules.atticusd
     {
@@ -145,6 +155,19 @@ let
     "environmentFile: store path string fails the assertion" = lib.any
       (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
       storePathString.assertions;
+
+    "environmentFile: not needed with a public key in settings" = lib.all passesEnvironmentFileAssertions [
+      (withoutEnvironmentFile { token-algorithm = "ml-dsa-44"; token-pubkey-base64 = "pubkey"; })
+      (withoutEnvironmentFile { token-rs256-pubkey-base64 = "pubkey"; })
+    ];
+    "environmentFile: required without a public key in settings" = lib.all
+      (config: lib.any
+        (a: !a.assertion && lib.hasInfix "environmentFile</option> is not set" a.message)
+        config.assertions)
+      [
+        (withoutEnvironmentFile { })
+        (withoutEnvironmentFile { token-algorithm = "ml-dsa-44"; })
+      ];
 
     "settings.storage.credentials warns" = lib.length (s3CredentialsWarnings (s3Storage true)) == 1;
     "S3 without settings.storage.credentials does not warn" = s3CredentialsWarnings (s3Storage false) == [ ];

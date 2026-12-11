@@ -8,9 +8,9 @@
 //!
 //! - Every request needs a `Host` header, or the middlewares reject it with
 //!   400. [`TestServer::req`] sets one; [`TestServer::req_raw`] does not.
-//! - Tokens are signed with HS256 by default. RS256 is available through
-//!   [`Signing`], but RSA operations are slow in debug builds, so use it only
-//!   in tests that are about RS256.
+//! - Tokens are signed with HS256 by default. RS256 and ML-DSA-44 are
+//!   available through [`Signing`], but RSA operations are slow in debug
+//!   builds, so use RS256 only in tests that are about RS256.
 //! - The default database is a private in-memory SQLite database that lives
 //!   as long as the [`TestServer`]. Pass [`TestServer::state`] to entry points
 //!   such as `gc::run_garbage_collection_once`. Code that opens its own
@@ -50,7 +50,8 @@ use toml::{Table, Value};
 use uuid::Uuid;
 
 use crate::access::{
-    CachePermission, JWTClaims, MACLike, RS256KeyPair, SigningKey, Token, UnixTimeStamp,
+    Algorithm, CachePermission, JWTClaims, MACLike, RS256KeyPair, SigningKey, Token, UnixTimeStamp,
+    VerifyingKey, decode_secret_base64,
 };
 use crate::cache_keyring::CacheKeyring;
 use crate::config::{Config, JWTSigningConfig};
@@ -76,6 +77,12 @@ pub const HS256_SECRET_BASE64: &str = "dGVzdC1zZWNyZXQtdGVzdC1zZWNyZXQtdGVzdC1zZ
 ///
 /// Test data only; it protects nothing.
 pub const RS256_PRIVATE_KEY_PEM: &str = include_str!("rs256-private.pem");
+
+/// The base64-encoded seed (private key) of an ML-DSA-44 key, for ML-DSA-44 tests.
+///
+/// Test data only; it protects nothing.
+pub const ML_DSA_44_SEED_BASE64: &str =
+    include_str!("../../../token/src/test-keys/ml-dsa-44.seed.b64");
 
 /// The `Host` header that [`TestServer::req`] sends.
 pub const TEST_HOST: &str = "localhost";
@@ -129,6 +136,12 @@ pub fn rs256_keypair() -> &'static RS256KeyPair {
     &RS256_KEYPAIR
 }
 
+/// Returns the signing key of [`ML_DSA_44_SEED_BASE64`], with its key ID.
+pub fn ml_dsa_44_signing_key() -> SigningKey {
+    decode_secret_base64(Algorithm::MlDsa44, ML_DSA_44_SEED_BASE64)
+        .expect("test ML-DSA-44 seed must decode")
+}
+
 /// How the server signs and verifies JWTs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signing {
@@ -142,6 +155,15 @@ pub enum Signing {
     ///
     /// [`TestServer::token`] still works: it signs with the private key.
     Rs256VerifyOnly,
+
+    /// ML-DSA-44 with [`ML_DSA_44_SEED_BASE64`], signing and verifying.
+    MlDsa44,
+
+    /// ML-DSA-44 verification only, with the public key of
+    /// [`ML_DSA_44_SEED_BASE64`].
+    ///
+    /// [`TestServer::token`] still works: it signs with the seed.
+    MlDsa44VerifyOnly,
 }
 
 /// Builder for a [`TestServer`].
@@ -239,16 +261,21 @@ impl TestServerBuilder {
             unknown.is_empty(),
             "unknown keys in the test server configuration: {unknown:?}"
         );
-        match self.signing {
-            Signing::Hs256 => {}
-            Signing::Rs256 => {
-                config.jwt.signing_config =
-                    JWTSigningConfig::RS256SignAndVerify(Box::new(rs256_keypair().clone()));
-            }
-            Signing::Rs256VerifyOnly => {
-                config.jwt.signing_config =
-                    JWTSigningConfig::RS256VerifyOnly(rs256_keypair().public_key());
-            }
+        let signing_config = match self.signing {
+            Signing::Hs256 => None,
+            Signing::Rs256 => Some(JWTSigningConfig::SignAndVerify(SigningKey::Rs256(
+                Box::new(rs256_keypair().clone()),
+            ))),
+            Signing::Rs256VerifyOnly => Some(JWTSigningConfig::VerifyOnly(VerifyingKey::Rs256(
+                rs256_keypair().public_key(),
+            ))),
+            Signing::MlDsa44 => Some(JWTSigningConfig::SignAndVerify(ml_dsa_44_signing_key())),
+            Signing::MlDsa44VerifyOnly => Some(JWTSigningConfig::VerifyOnly(
+                ml_dsa_44_signing_key().verifying_key(),
+            )),
+        };
+        if let Some(signing_config) = signing_config {
+            config.jwt.set_signing_config(signing_config);
         }
 
         let keyring = CacheKeyring::load(&config.cache_key_encryption, |_| None)
@@ -382,7 +409,8 @@ impl TestServer {
     }
 
     /// Mints a token exactly as described by `spec`, signed with the server's
-    /// key (with the private key for [`Signing::Rs256VerifyOnly`]).
+    /// key (with the private key for [`Signing::Rs256VerifyOnly`] and
+    /// [`Signing::MlDsa44VerifyOnly`]).
     ///
     /// Its `iat` and `nbf` claims are the current time, or
     /// [`TokenSpec::not_before`] if set. A token with `not_before` set can
@@ -396,12 +424,14 @@ impl TestServer {
 
         let signer = match self.signing {
             Signing::Rs256VerifyOnly => SigningKey::Rs256(Box::new(rs256_keypair().clone())),
+            Signing::MlDsa44VerifyOnly => ml_dsa_44_signing_key(),
             _ => self
                 .config()
                 .jwt
-                .signing_config
+                .signing_config()
                 .signer()
-                .expect("the signing config cannot sign"),
+                .expect("the signing config cannot sign")
+                .clone(),
         };
 
         token
@@ -440,7 +470,7 @@ impl TestServer {
     ///
     /// Panics unless the server uses [`Signing::Hs256`].
     pub fn sign_claims(&self, claims: JWTClaims<serde_json::Value>) -> String {
-        let Some(SigningKey::Hs256(key)) = self.config().jwt.signing_config.signer() else {
+        let Some(SigningKey::Hs256(key)) = self.config().jwt.signing_config().signer() else {
             panic!("sign_claims supports only HS256 servers");
         };
         key.authenticate(claims).expect("failed to sign claims")

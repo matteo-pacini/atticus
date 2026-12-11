@@ -4,9 +4,10 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Duration, Utc};
 use sea_orm::EntityTrait;
 
-use super::{HS256Key, SigningKey, Token};
+use super::{HS256Key, MAX_TOKEN_LENGTH, SigningKey, Token};
 use crate::database::entity::object::Entity as Object;
-use crate::testing::{Signing, TestServer, TokenSpec, rs256_keypair};
+use crate::database::revocation::Revocation;
+use crate::testing::{Signing, TestServer, TokenSpec, ml_dsa_44_signing_key, rs256_keypair};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic::cache::CacheNamePattern;
 
@@ -254,5 +255,129 @@ async fn first_matching_pattern_wins() {
     assert_eq!(server.send(req).await.status(), StatusCode::FORBIDDEN);
 
     let res = server.get("/team-x/nix-cache-info", Some(&token)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Every signing mode authenticates a token sent as Bearer and as Basic, the
+/// way Nix sends netrc credentials.
+#[tokio::test]
+async fn every_signing_mode_accepts_bearer_and_basic() {
+    for signing in [
+        Signing::Hs256,
+        Signing::Rs256,
+        Signing::Rs256VerifyOnly,
+        Signing::MlDsa44,
+        Signing::MlDsa44VerifyOnly,
+    ] {
+        let server = TestServer::builder().signing(signing).build().await;
+        server.create_cache("private", false).await;
+        let token = server.token("private", |p| p.pull = true);
+
+        let res = server.get("/private/nix-cache-info", Some(&token)).await;
+        assert_eq!(res.status(), StatusCode::OK, "{signing:?}, Bearer");
+
+        let credentials = BASE64_STANDARD.encode(format!(":{token}"));
+        let status = status_with_authorization(
+            &server,
+            "/private/nix-cache-info",
+            HeaderValue::from_str(&format!("Basic {credentials}")).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{signing:?}, Basic");
+    }
+}
+
+/// A token longer than [`MAX_TOKEN_LENGTH`] is ignored, even with a valid
+/// signature.
+#[tokio::test]
+async fn oversized_token_is_treated_as_anonymous() {
+    for signing in [Signing::Hs256, Signing::MlDsa44] {
+        let server = TestServer::builder().signing(signing).build().await;
+        server.create_cache("private", false).await;
+        let token_with_patterns = |count: usize| {
+            let spec = (0..count).fold(
+                TokenSpec::default().grant("private", |p| p.pull = true),
+                |spec, i| spec.grant(&format!("filler-{i:04}-*"), |p| p.pull = true),
+            );
+            server.token_with(spec)
+        };
+
+        let fits = token_with_patterns(250);
+        assert!(fits.len() <= MAX_TOKEN_LENGTH, "{}", fits.len());
+        let res = server.get("/private/nix-cache-info", Some(&fits)).await;
+        assert_eq!(res.status(), StatusCode::OK, "{signing:?}");
+
+        let oversized = token_with_patterns(600);
+        assert!(oversized.len() > 17 * 1024, "{}", oversized.len());
+        let res = server
+            .get("/private/nix-cache-info", Some(&oversized))
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{signing:?}");
+    }
+}
+
+/// An ML-DSA-44 server accepts no HS256 token, including ones keyed with its
+/// own public key (algorithm confusion).
+#[tokio::test]
+async fn ml_dsa_44_server_rejects_hs256_tokens() {
+    let server = TestServer::builder()
+        .signing(Signing::MlDsa44VerifyOnly)
+        .build()
+        .await;
+    server.create_cache("private", false).await;
+
+    let public_key = BASE64_STANDARD
+        .decode(include_str!(
+            "../../../token/src/test-keys/ml-dsa-44.pub.b64"
+        ))
+        .unwrap();
+    for key in [
+        HS256Key::from_bytes(b"any attacker secret"),
+        HS256Key::from_bytes(&public_key),
+    ] {
+        let token = pull_token_signed_with("private", &SigningKey::Hs256(key));
+        let res = server.get("/private/nix-cache-info", Some(&token)).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// An ML-DSA-44 token whose jti is revoked is treated as anonymous, through the
+/// revocation check that follows verification; a token with another jti still
+/// grants access.
+#[tokio::test]
+async fn ml_dsa_44_token_with_revoked_jti_is_treated_as_anonymous() {
+    let server = TestServer::builder()
+        .signing(Signing::MlDsa44)
+        .build()
+        .await;
+    server.create_cache("private", false).await;
+    let token_with_jti = |jti: &str| {
+        let mut token = Token::new("alice".to_string(), &(Utc::now() + Duration::hours(1)));
+        token
+            .get_or_insert_permission_mut(CacheNamePattern::new("private".to_string()).unwrap())
+            .pull = true;
+        token.set_jwt_id(jti.to_string());
+        token
+            .encode(&ml_dsa_44_signing_key(), &None, &None)
+            .unwrap()
+    };
+    let revoked = token_with_jti("ml-dsa-revoked");
+    let kept = token_with_jti("ml-dsa-kept");
+
+    for token in [&revoked, &kept] {
+        let res = server.get("/private/nix-cache-info", Some(token)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let revocation = Revocation::JwtId {
+        jti: "ml-dsa-revoked".to_string(),
+        expires_at: None,
+    };
+    server.revoke(revocation).await;
+    server.refresh_revocations().await.unwrap();
+
+    let res = server.get("/private/nix-cache-info", Some(&revoked)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = server.get("/private/nix-cache-info", Some(&kept)).await;
     assert_eq!(res.status(), StatusCode::OK);
 }

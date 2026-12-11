@@ -13,7 +13,7 @@ body:
 
         > [!CAUTION]
         > **Redact every secret before you submit.** Issues are public and edits stay in the history. Replace these with `REDACTED`:
-        > - the JWT signing keys: `token-hs256-secret-base64` and `token-rs256-secret-base64` under `[jwt.signing]`, the deprecated top-level `token-hs256-secret-base64`, and the `ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64` / `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64` variables (or their `ATTIC_SERVER_*` forms);
+        > - the JWT signing keys: `token-secret-base64`, `token-hs256-secret-base64` and `token-rs256-secret-base64` under `[jwt.signing]`, the deprecated top-level `token-hs256-secret-base64`, and the `ATTICUS_SERVER_TOKEN_SECRET_BASE64`, `ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64` and `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64` variables (or the `ATTIC_SERVER_*` forms of the last two);
         > - the whole `ATTICUS_SERVER_CONFIG_BASE64` (or `ATTIC_SERVER_CONFIG_BASE64`) value: it is your entire config;
         > - the password in the database URL (`[database] url`, `ATTICUS_SERVER_DATABASE_URL`, `ATTIC_SERVER_DATABASE_URL`), e.g. `postgres://atticus:REDACTED@db/atticus`;
         > - storage credentials: `[storage.credentials]` `access_key_id` and `secret_access_key`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`;
@@ -211,11 +211,16 @@ body:
     id: token-signing
     attributes:
       label: Token signing
-      description: Which `[jwt.signing]` key the server uses (or the matching `ATTICUS_SERVER_TOKEN_*` variable). Never paste the key or a token.
+      description: Which `[jwt.signing]` algorithm and key the server uses (or the matching `ATTICUS_SERVER_TOKEN_*` variables). Never paste the key or a token.
       options:
+        - token-algorithm hs256 (token-secret-base64)
+        - token-algorithm ml-dsa-44 with the secret (token-secret-base64)
+        - token-algorithm ml-dsa-44, verify-only (token-pubkey-base64)
+        - token-algorithm rs256 (deprecated) with the private key (token-secret-base64)
+        - token-algorithm rs256 (deprecated), verify-only (token-pubkey-base64)
         - HS256 (token-hs256-secret-base64)
-        - RS256 with the private key (token-rs256-secret-base64)
-        - RS256 with the public key only (token-rs256-pubkey-base64)
+        - RS256 (deprecated) with the private key (token-rs256-secret-base64)
+        - RS256 (deprecated) with the public key only (token-rs256-pubkey-base64)
         - Unknown
     validations:
       required: false

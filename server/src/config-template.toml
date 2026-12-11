@@ -256,7 +256,8 @@ interval = "12 hours"
 #token-bound-audiences = ["some-audience1", "some-audience2"]
 
 [jwt.signing]
-# Set exactly one of the keys below.
+# Set either the HS256 secret below or the `token-algorithm` form further
+# down, not both.
 
 # JWT HS256 secret key
 #
@@ -269,18 +270,25 @@ interval = "12 hours"
 # than 12 bytes are refused.
 token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 
-# JWT RS256 secret key
+# JWT algorithm and key
 #
-# Use RS256 only if a separate party must verify tokens without being
-# able to mint them: that party is given only the public key, as
-# `token-rs256-pubkey-base64`. To use it, set this key instead of
-# `token-hs256-secret-base64`.
+# Instead of `token-hs256-secret-base64`, set `token-algorithm` and either
+# `token-secret-base64`, which signs and verifies tokens, or
+# `token-pubkey-base64`, which only verifies them. All values are base64.
 #
-# Set this to the base64-encoded private half of an RSA PEM PKCS1 key.
-# You can also set it via the `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64`
-# environment variable.
+# - "hs256": the HMAC secret, as above. It has no public key.
+# - "ml-dsa-44": post-quantum signatures (RFC 9964). Use it if a separate
+#   party must verify tokens without being able to mint them: that party is
+#   given only the public key. The secret is a raw 32-byte seed, e.g.
+#   `openssl rand -base64 32`; the public key is the raw 1312-byte key.
+# - "rs256": deprecated, and refused in a future version; it prints a
+#   warning at startup. It takes RSA keys in PEM, 2048 to 4096 bits with
+#   public exponent 65537, as `token-rs256-secret-base64` and
+#   `token-rs256-pubkey-base64` still do.
 #
-# Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
-# Keys shorter than 2048 or longer than 4096 bits, or with a public
-# exponent other than 65537, are refused.
-#token-rs256-secret-base64 = ""
+# You can also set them via the `ATTICUS_SERVER_TOKEN_ALGORITHM`,
+# `ATTICUS_SERVER_TOKEN_SECRET_BASE64` and `ATTICUS_SERVER_TOKEN_PUBKEY_BASE64`
+# environment variables; a value here takes precedence.
+#token-algorithm = "ml-dsa-44"
+#token-secret-base64 = ""
+#token-pubkey-base64 = ""

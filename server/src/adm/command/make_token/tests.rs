@@ -168,7 +168,7 @@ async fn minted_token_carries_bound_issuer_and_audiences() {
     let jwt_config = &server.config().jwt;
     let token = Token::from_jwt(
         &jwt,
-        &jwt_config.signing_config.verifier(),
+        jwt_config.verifier().unwrap(),
         &jwt_config.token_bound_issuer,
         &jwt_config.token_bound_audiences,
     )
@@ -290,13 +290,13 @@ fn args_with(extra: &[&str]) -> MakeToken {
 async fn records_exactly_one_entry_with_nothing_derived_from_the_token() {
     let (file, db) = database(0).await;
     let config = config(&file.url()).await;
-    let verifier = config.jwt.signing_config.verifier();
+    let verifier = config.jwt.verifier().unwrap();
 
     let jwt = make(&args_with(&["--note", "ci runner"]), &config)
         .await
         .unwrap();
 
-    let token = Token::from_jwt(&jwt, &verifier, &None, &None).unwrap();
+    let token = Token::from_jwt(&jwt, verifier, &None, &None).unwrap();
     let entries = registry::find(&db, None, None).await.unwrap();
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
