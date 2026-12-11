@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
+use tokio_util::io::StreamReader;
 
 use super::{Download, RemoteFile, StorageBackend};
 use crate::config::{UnknownKeys, keys};
@@ -27,6 +28,7 @@ use crate::error::{ErrorKind, ServerError, ServerResult};
 use attic::io::read_chunk_async;
 use attic::util::Finally;
 
+mod resume;
 #[cfg(test)]
 mod tests;
 
@@ -191,9 +193,16 @@ impl S3Backend {
         prefer_stream: bool,
     ) -> ServerResult<Download> {
         if prefer_stream {
-            let output = req.send().await.map_err(ServerError::storage_error)?;
+            let output = req
+                .clone()
+                .send()
+                .await
+                .map_err(ServerError::storage_error)?;
+            let body = resume::resumable_body(req, output);
 
-            Ok(Download::AsyncRead(Box::new(output.body.into_async_read())))
+            Ok(Download::AsyncRead(Box::new(StreamReader::new(Box::pin(
+                body,
+            )))))
         } else {
             // FIXME: Configurable expiration
             let presign_config = PresigningConfig::expires_in(Duration::from_secs(600))

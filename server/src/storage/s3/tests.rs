@@ -16,7 +16,7 @@ const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
 const IMDS_ROLE: &str = "test-role";
 const IMDS_ACCESS_KEY: &str = "IMDSKEY";
 
-fn backend_config() -> S3StorageConfig {
+pub(super) fn backend_config() -> S3StorageConfig {
     toml::from_str(
         r#"
         region = "eu-west-1"
@@ -28,7 +28,7 @@ fn backend_config() -> S3StorageConfig {
     .unwrap()
 }
 
-fn s3_file(region: &str, bucket: &str, key: &str) -> RemoteFile {
+pub(super) fn s3_file(region: &str, bucket: &str, key: &str) -> RemoteFile {
     RemoteFile::S3(S3RemoteFile {
         region: region.to_owned(),
         bucket: bucket.to_owned(),
