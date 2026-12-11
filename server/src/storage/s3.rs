@@ -1,5 +1,7 @@
 //! S3 remote files.
 
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_config::{BehaviorVersion, retry::RetryConfig};
@@ -8,13 +10,16 @@ use aws_sdk_s3::{
     config::Builder as S3ConfigBuilder,
     config::{Credentials, Region},
     operation::get_object::builders::GetObjectFluentBuilder,
+    operation::upload_part::UploadPartOutput,
     presigning::PresigningConfig,
     types::{CompletedMultipartUpload, CompletedPart},
 };
 use bytes::BytesMut;
-use futures::future::join_all;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
 
 use super::{Download, RemoteFile, StorageBackend};
 use crate::config::{UnknownKeys, keys};
@@ -27,6 +32,12 @@ mod tests;
 
 /// The chunk size for each part in a multipart upload.
 const CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// The most parts of one multipart upload that are sent at once.
+///
+/// An upload buffers about one part more than this, so it holds roughly
+/// `(MAX_PARTS_IN_FLIGHT + 1) * CHUNK_SIZE` bytes.
+const MAX_PARTS_IN_FLIGHT: usize = 4;
 
 /// The S3 remote file storage backend.
 #[derive(Debug)]
@@ -193,20 +204,33 @@ impl S3Backend {
             Ok(Download::Url(presigned.uri().to_string()))
         }
     }
-}
 
-impl StorageBackend for S3Backend {
-    async fn upload_file(
+    /// Turns the result of one part task into its entry in the completion request.
+    fn completed_part<E: std::error::Error + Send + Sync + 'static>(
+        result: Result<(i32, Result<UploadPartOutput, E>), JoinError>,
+    ) -> ServerResult<CompletedPart> {
+        let (part_number, output) = result.map_err(ServerError::storage_error)?;
+        let output = output.map_err(ServerError::storage_error)?;
+        Ok(CompletedPart::builder()
+            .set_e_tag(output.e_tag().map(str::to_string))
+            .part_number(part_number)
+            .build())
+    }
+
+    /// Uploads `stream` to `name`, in parts of `part_size` bytes if it is
+    /// at least that large.
+    async fn upload_with_part_size(
         &self,
         name: String,
         mut stream: &mut (dyn AsyncRead + Unpin + Send),
+        part_size: usize,
     ) -> ServerResult<RemoteFile> {
-        let buf = BytesMut::with_capacity(CHUNK_SIZE);
+        let buf = BytesMut::with_capacity(part_size);
         let first_chunk = read_chunk_async(&mut stream, buf)
             .await
             .map_err(ServerError::storage_error)?;
 
-        if first_chunk.len() < CHUNK_SIZE {
+        if first_chunk.len() < part_size {
             // do a normal PutObject
             let put_object = self
                 .client
@@ -238,14 +262,24 @@ impl StorageBackend for S3Backend {
 
         let upload_id = multipart.upload_id().unwrap();
 
+        // Every part task holds a permit until it ends, so taking all of them
+        // waits until every part task has ended, and no part request is still
+        // being sent when the abort goes out.
+        let part_permits = Arc::new(Semaphore::new(MAX_PARTS_IN_FLIGHT));
+
+        // Aborts the upload on any early exit. Dropping `parts` aborts the part
+        // tasks, and the permits make this wait until they have ended.
         let cleanup = Finally::new({
             let bucket = self.config.bucket.clone();
             let client = self.client.clone();
             let upload_id = upload_id.to_owned();
             let name = name.clone();
+            let part_permits = part_permits.clone();
 
             async move {
                 tracing::warn!("Upload was interrupted - Aborting multipart upload");
+
+                let _parts_ended = part_permits.acquire_many(MAX_PARTS_IN_FLIGHT as u32).await;
 
                 let r = client
                     .abort_multipart_upload()
@@ -261,53 +295,55 @@ impl StorageBackend for S3Backend {
             }
         });
 
-        let mut part_number = 1;
-        let mut parts = Vec::new();
-        let mut first_chunk = Some(first_chunk);
+        let mut parts = JoinSet::new();
+        let mut completed_parts = Vec::new();
+        let mut next_chunk = Some(first_chunk);
 
-        loop {
-            let chunk = if part_number == 1 {
-                first_chunk.take().unwrap()
-            } else {
-                let buf = BytesMut::with_capacity(CHUNK_SIZE);
-                read_chunk_async(&mut stream, buf)
-                    .await
-                    .map_err(ServerError::storage_error)?
+        for part_number in 1.. {
+            let chunk = match next_chunk.take() {
+                Some(chunk) => chunk,
+                None => {
+                    let buf = BytesMut::with_capacity(part_size);
+                    read_chunk_async(&mut stream, buf)
+                        .await
+                        .map_err(ServerError::storage_error)?
+                }
             };
 
             if chunk.is_empty() {
                 break;
             }
 
-            let client = self.client.clone();
-            let fut = tokio::task::spawn({
-                client
-                    .upload_part()
-                    .bucket(&self.config.bucket)
-                    .key(&name)
-                    .upload_id(upload_id)
-                    .part_number(part_number)
-                    .body(chunk.clone().into())
-                    .send()
+            // A part that already failed ends the upload before another one starts.
+            while let Some(result) = parts.try_join_next() {
+                completed_parts.push(Self::completed_part(result)?);
+            }
+            if parts.len() >= MAX_PARTS_IN_FLIGHT {
+                let result = parts.join_next().await.unwrap();
+                completed_parts.push(Self::completed_part(result)?);
+            }
+
+            let permit = part_permits.clone().acquire_owned().await.unwrap();
+            let upload = self
+                .client
+                .upload_part()
+                .bucket(&self.config.bucket)
+                .key(&name)
+                .upload_id(upload_id)
+                .part_number(part_number)
+                .body(chunk.into())
+                .send();
+            parts.spawn(async move {
+                let output = upload.await;
+                drop(permit);
+                (part_number, output)
             });
-
-            parts.push(fut);
-            part_number += 1;
         }
 
-        let uploaded_parts = join_all(parts).await;
-        let mut completed_parts = Vec::with_capacity(uploaded_parts.len());
-
-        for (idx, join_result) in uploaded_parts.into_iter().enumerate() {
-            let part = join_result.unwrap().map_err(ServerError::storage_error)?;
-            let part_number = idx + 1;
-            completed_parts.push(
-                CompletedPart::builder()
-                    .set_e_tag(part.e_tag().map(str::to_string))
-                    .set_part_number(Some(part_number as i32))
-                    .build(),
-            );
+        while let Some(result) = parts.join_next().await {
+            completed_parts.push(Self::completed_part(result)?);
         }
+        completed_parts.sort_by_key(|part| part.part_number());
 
         let completed_multipart_upload = CompletedMultipartUpload::builder()
             .set_parts(Some(completed_parts))
@@ -333,6 +369,32 @@ impl StorageBackend for S3Backend {
             bucket: self.config.bucket.clone(),
             key: name,
         }))
+    }
+}
+
+impl StorageBackend for S3Backend {
+    async fn upload_file(
+        &self,
+        name: String,
+        stream: &mut (dyn AsyncRead + Unpin + Send),
+    ) -> ServerResult<RemoteFile> {
+        // The SDK can panic while signing, e.g. on a credential containing a
+        // newline (https://github.com/zhaofengli/attic/issues/193). Report that
+        // as a failed upload instead of unwinding the request.
+        AssertUnwindSafe(self.upload_with_part_size(name, stream, CHUNK_SIZE))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                Err(
+                    ErrorKind::StorageError(anyhow::anyhow!("S3 upload panicked: {message}"))
+                        .into(),
+                )
+            })
     }
 
     async fn delete_file(&self, name: String) -> ServerResult<()> {

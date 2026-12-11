@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Set on the re-executed test binary to the name of the child test that should run for real.
 const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
@@ -357,5 +357,405 @@ async fn foreign_remote_files_are_rejected() {
         }
         let e = backend.delete_file_db(file).await.unwrap_err();
         assert!(e.to_string().starts_with("Storage error:"), "{e}");
+    }
+}
+
+/// Part size for the multipart tests: small, so they move little data.
+const TEST_PART_SIZE: usize = 1024;
+
+/// What [`FakeS3`] saw.
+///
+/// Events are ordered by connection sequence number, the order in which the
+/// listener accepted the connections, not by when their threads logged them.
+/// The fake closes every connection after one answer, so each request has its own.
+#[derive(Default)]
+struct FakeS3Log {
+    /// Part numbers of `UploadPart` requests, with their connection's sequence number.
+    parts_started: Vec<(i32, u64)>,
+    /// Part numbers answered with success.
+    parts_served: Vec<i32>,
+    /// Part numbers whose client had hung up by the time the answer was due.
+    parts_cancelled: Vec<i32>,
+    in_flight: usize,
+    max_in_flight: usize,
+    /// The connection sequence number of `AbortMultipartUpload`.
+    aborted: Option<u64>,
+    /// The body of `CompleteMultipartUpload`.
+    completion: Option<String>,
+}
+
+/// How [`FakeS3`] answers `UploadPart`.
+#[derive(Clone, Copy)]
+struct PartBehaviour {
+    /// How long a successful part takes.
+    delay: Duration,
+    /// A part answered at once with `403 AccessDenied`.
+    fail: Option<i32>,
+}
+
+/// A minimal S3 endpoint for multipart uploads, one thread per connection.
+struct FakeS3 {
+    addr: String,
+    log: Arc<Mutex<FakeS3Log>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeS3 {
+    fn start(behaviour: PartBehaviour) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let log = Arc::new(Mutex::new(FakeS3Log::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let thread = {
+            let log = log.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                for (seq, stream) in (0..).zip(listener.incoming()) {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let log = log.clone();
+                    let stream = stream.unwrap();
+                    std::thread::spawn(move || Self::serve(stream, seq, behaviour, &log));
+                }
+            })
+        };
+
+        Self {
+            addr,
+            log,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    async fn backend(&self) -> S3Backend {
+        let mut config = backend_config();
+        config.endpoint = Some(format!("http://{}", self.addr));
+        S3Backend::new(config).await.unwrap()
+    }
+
+    /// Reads one request and returns its request line and body.
+    fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut request = Vec::new();
+        let mut buf = [0; 64 * 1024];
+        let header_end = loop {
+            if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let length = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = request[header_end..].to_vec();
+        while body.len() < length {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        let line = head.lines().next().unwrap_or_default().to_owned();
+        Some((line, body))
+    }
+
+    /// Whether the client closed the connection.
+    fn client_gone(stream: &TcpStream) -> bool {
+        stream.set_nonblocking(true).unwrap();
+        let gone = !matches!(stream.peek(&mut [0]), Err(e) if e.kind() == IoErrorKind::WouldBlock);
+        stream.set_nonblocking(false).unwrap();
+        gone
+    }
+
+    fn serve(mut stream: TcpStream, seq: u64, behaviour: PartBehaviour, log: &Mutex<FakeS3Log>) {
+        let Some((line, body)) = Self::read_request(&mut stream) else {
+            return;
+        };
+        let part_number = line
+            .split(['?', '&', ' '])
+            .find_map(|p| p.strip_prefix("partNumber="))
+            .map(|n| n.parse::<i32>().unwrap());
+
+        let (status, headers, body) = if let Some(part) = part_number {
+            {
+                let mut log = log.lock().unwrap();
+                log.parts_started.push((part, seq));
+                log.in_flight += 1;
+                log.max_in_flight = log.max_in_flight.max(log.in_flight);
+            }
+            let answer = if behaviour.fail == Some(part) {
+                Some((
+                    "403 Forbidden",
+                    String::new(),
+                    "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".to_owned(),
+                ))
+            } else {
+                std::thread::sleep(behaviour.delay);
+                if Self::client_gone(&stream) {
+                    log.lock().unwrap().parts_cancelled.push(part);
+                    None
+                } else {
+                    log.lock().unwrap().parts_served.push(part);
+                    Some((
+                        "200 OK",
+                        format!("ETag: \"etag-{part}\"\r\n"),
+                        String::new(),
+                    ))
+                }
+            };
+            log.lock().unwrap().in_flight -= 1;
+            match answer {
+                Some(answer) => answer,
+                None => return,
+            }
+        } else if line.starts_with("POST ") && line.contains("uploads") {
+            (
+                "200 OK",
+                String::new(),
+                "<InitiateMultipartUploadResult><Bucket>configured-bucket</Bucket><Key>key</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>".to_owned(),
+            )
+        } else if line.starts_with("POST ") && line.contains("uploadId=") {
+            log.lock().unwrap().completion = Some(String::from_utf8_lossy(&body).into_owned());
+            (
+                "200 OK",
+                String::new(),
+                "<CompleteMultipartUploadResult><Bucket>configured-bucket</Bucket><Key>key</Key><ETag>\"done\"</ETag></CompleteMultipartUploadResult>".to_owned(),
+            )
+        } else if line.starts_with("DELETE ") && line.contains("uploadId=") {
+            log.lock().unwrap().aborted = Some(seq);
+            ("204 No Content", String::new(), String::new())
+        } else {
+            ("404 Not Found", String::new(), String::new())
+        };
+
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// Waits up to five seconds for `AbortMultipartUpload` and returns its
+    /// connection sequence number.
+    async fn wait_for_abort(&self) -> u64 {
+        for _ in 0..500 {
+            if let Some(at) = self.log.lock().unwrap().aborted {
+                return at;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("AbortMultipartUpload was not sent");
+    }
+}
+
+impl Drop for FakeS3 {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the blocking accept so the thread sees the flag.
+        let _ = TcpStream::connect(&self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// `parts` full parts and one short last part.
+fn multipart_data(parts: usize) -> Vec<u8> {
+    vec![0x5a; parts * TEST_PART_SIZE + 100]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_upload_bounds_parts_in_flight() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::from_millis(100),
+        fail: None,
+    });
+    let backend = s3.backend().await;
+    let data = multipart_data(10);
+
+    backend
+        .upload_with_part_size("key".to_owned(), &mut data.as_slice(), TEST_PART_SIZE)
+        .await
+        .unwrap();
+
+    let log = s3.log.lock().unwrap();
+    assert_eq!(log.parts_started.len(), 11);
+    assert!(
+        log.max_in_flight <= MAX_PARTS_IN_FLIGHT,
+        "{}",
+        log.max_in_flight
+    );
+    assert!(log.max_in_flight >= 2, "parts did not overlap");
+    assert!(log.aborted.is_none());
+
+    // Parts finish out of order; the completion must still list them in order.
+    let completion = log.completion.as_deref().unwrap();
+    let numbers: Vec<i32> = completion
+        .split("<PartNumber>")
+        .skip(1)
+        .map(|s| s.split('<').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(numbers, (1..=11).collect::<Vec<_>>(), "{completion}");
+    for part in 1..=11 {
+        assert!(completion.contains(&format!("etag-{part}")), "{completion}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_part_ends_multipart_upload_early() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::from_secs(5),
+        fail: Some(2),
+    });
+    let backend = s3.backend().await;
+    let data = multipart_data(20);
+
+    let start = Instant::now();
+    let e = backend
+        .upload_with_part_size("key".to_owned(), &mut data.as_slice(), TEST_PART_SIZE)
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert!(e.to_string().starts_with("Storage error:"), "{e}");
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+
+    let aborted = s3.wait_for_abort().await;
+    let log = s3.log.lock().unwrap();
+    assert!(
+        log.parts_started.len() <= MAX_PARTS_IN_FLIGHT,
+        "{} parts started",
+        log.parts_started.len()
+    );
+    assert!(
+        log.parts_started.iter().all(|(_, seq)| *seq < aborted),
+        "parts connected after the abort: {:?}",
+        log.parts_started
+    );
+    assert!(log.completion.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_multipart_upload_cancels_parts_before_abort() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::from_millis(500),
+        fail: None,
+    });
+    let backend = s3.backend().await;
+    let data = multipart_data(20);
+
+    let mut reader = data.as_slice();
+    let upload = backend.upload_with_part_size("key".to_owned(), &mut reader, TEST_PART_SIZE);
+    tokio::time::timeout(Duration::from_millis(200), upload)
+        .await
+        .unwrap_err();
+
+    let aborted = s3.wait_for_abort().await;
+    // Lets every part that had started reach the point where it would be answered.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let log = s3.log.lock().unwrap();
+    assert!(!log.parts_started.is_empty());
+    assert!(
+        log.parts_started.iter().all(|(_, seq)| *seq < aborted),
+        "parts connected after the abort: {:?}",
+        log.parts_started
+    );
+    assert!(
+        log.parts_served.is_empty(),
+        "parts served: {:?}",
+        log.parts_served
+    );
+    assert_eq!(log.parts_cancelled.len(), log.parts_started.len());
+    assert!(log.completion.is_none());
+}
+
+/// Panics while sending any `UploadPart` request.
+#[derive(Debug)]
+struct PanicOnUploadPart;
+
+impl aws_sdk_s3::config::Intercept for PanicOnUploadPart {
+    fn name(&self) -> &'static str {
+        "PanicOnUploadPart"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &aws_sdk_s3::config::RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        assert!(
+            !context.request().uri().contains("partNumber="),
+            "UploadPart panicked"
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panicking_part_is_a_storage_error() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::ZERO,
+        fail: None,
+    });
+    let mut backend = s3.backend().await;
+    backend.client = Client::from_conf(
+        backend
+            .client
+            .config()
+            .to_builder()
+            .interceptor(PanicOnUploadPart)
+            .build(),
+    );
+    let data = multipart_data(3);
+
+    let e = backend
+        .upload_with_part_size("key".to_owned(), &mut data.as_slice(), TEST_PART_SIZE)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().starts_with("Storage error:"), "{e}");
+    s3.wait_for_abort().await;
+}
+
+/// A credential the SDK cannot put in a header panics while signing; the upload
+/// must fail with an error instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_panic_is_a_storage_error() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::ZERO,
+        fail: None,
+    });
+    let mut config = backend_config();
+    config.endpoint = Some(format!("http://{}", s3.addr));
+    config.credentials = Some(
+        toml::from_str("access_key_id = \"AKID\\n\"\nsecret_access_key = \"SECRET\"").unwrap(),
+    );
+    let backend = S3Backend::new(config).await.unwrap();
+
+    for len in [100, CHUNK_SIZE] {
+        let data = vec![0x5a; len];
+        let e = backend
+            .upload_file("key".to_owned(), &mut data.as_slice())
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("Storage error: S3 upload panicked"),
+            "{e}"
+        );
     }
 }
