@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/matteo-pacini/atticus/discussions
+    about: Questions about setting up or using Atticus go to Discussions.
+  - name: Documentation
+    url: https://github.com/matteo-pacini/atticus/wiki
+    about: Installation, configuration and CLI reference.
+  - name: Report a security vulnerability
+    url: https://github.com/matteo-pacini/atticus/security/policy
+    about: Do not open a public issue. Follow the security policy to report privately.

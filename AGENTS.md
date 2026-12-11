@@ -328,3 +328,6 @@ VM test.
   Don't hand-edit those pages.
 - **Cargo.lock.** It needs no Nix-side update: crane reads `Cargo.lock`
   directly, and there is no `cargoHash`.
+- **Issue forms.** `.github/ISSUE_TEMPLATE/bug_report.yml` lists the storage
+  backends, flake systems, install routes and secret config keys. When you add
+  or rename one, update its dropdown or the redaction list there.
