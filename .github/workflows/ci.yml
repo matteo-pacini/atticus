@@ -217,10 +217,22 @@ jobs:
           NIX_KEY: ${{ matrix.nix }}
         run: |
           set -euxo pipefail
+          # A SIGBUS that passes on retry leaves this step green, so the
+          # diagnostics step never runs for it: keep its core instead. The
+          # name is the PID, not %e, which is the crashing thread's name (in a
+          # Rust test binary, the test's), so the dir is emptied before each
+          # binary and any core in it is that binary's.
+          cores="$RUNNER_TEMP/cores"
+          if [ "$(uname)" = Linux ]; then
+            mkdir -p "$cores" || true
+            ulimit -c unlimited || true
+            sudo sysctl -q kernel.core_pattern="$cores/core.%p" || true
+          fi
           system=$(nix-instantiate --eval -E 'builtins.currentSystem')
           tests=$(nix build .#internalMatrix."$system".\""$NIX_KEY"\".attic-tests --no-link --print-out-paths -L)
           status=0
           for test in "$tests"/bin/*; do
+            rm -f "$cores"/core.* || true
             if "$test"; then
               :
             else
@@ -231,6 +243,17 @@ jobs:
               # more, and passes if that run does. Any other failure is final.
               if [ "$rc" -eq 135 ]; then
                 echo "::warning title=SIGBUS::$test died with SIGBUS; retrying once"
+                echo "::group::SIGBUS diagnostics for $test"
+                sudo dmesg | tail -n 50 || true
+                for core in "$cores"/core.*; do
+                  [ -e "$core" ] || continue
+                  # shellcheck disable=SC2016 # $_siginfo is a gdb variable
+                  nix shell --inputs-from . nixpkgs#gdb -c gdb -q -batch \
+                    -ex 'p $_siginfo' -ex 'info proc mappings' -ex 'thread apply all bt' \
+                    "$test" "$core" || true
+                  rm -f "$core" || true
+                done
+                echo "::endgroup::"
                 "$test" || status=1
               else
                 status=1
