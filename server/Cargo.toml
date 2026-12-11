@@ -118,6 +118,7 @@ features = [
 ]
 
 [dev-dependencies]
+attic-server = { path = ".", features = ["testing"] }
 tempfile = "3"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
