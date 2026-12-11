@@ -32,7 +32,7 @@ built and packaged with Nix (a plain flake + crane).
 |---|---|---|---|
 | `attic` | `attic/` | library | Shared types (`api/`), chunking, hashing, signing, Nix store FFI (`nix_store/`). |
 | `attic-client` | `client/` | `atticus` | CLI: login, use, push, cache, watch-store. |
-| `attic-server` | `server/` | `atticusd`, `atticusadm` | axum 0.8, SeaORM 2.0 (SQLite/PostgreSQL), storage `local`/`s3`. |
+| `attic-server` | `server/` | `atticusd`, `atticusadm` | axum 0.8, SeaORM 2.0 (SQLite/PostgreSQL), storage `local`/`s3`/`gcs`/`azure`. |
 | `attic-token` | `token/` | library | JWT tokens. |
 
 Other directories:

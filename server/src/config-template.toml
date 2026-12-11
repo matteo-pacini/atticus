@@ -61,7 +61,7 @@ url = "%database_url%"
 [storage]
 # Storage type
 #
-# Can be "local", "s3" or "gcs".
+# Can be "local", "s3", "gcs" or "azure".
 type = "local"
 
 # ## Local storage
@@ -118,6 +118,37 @@ path = "%storage_path%"
 #
 # Defaults to `endpoint`. Set this if the gRPC API is served elsewhere.
 #grpc-endpoint = "https://storage.example.com:8443"
+
+# ## Azure Blob Storage (set type to "azure" and uncomment below)
+
+# The name of the storage account
+#account = "mystorageaccount"
+
+# The name of the container
+#container = "attic"
+
+# Custom blob service endpoint
+#
+# Defaults to "https://<account>.blob.core.windows.net". Must be https://.
+# Download URLs point at it too, so clients must be able to reach it.
+#endpoint = "https://mystorageaccount.blob.core.windows.net"
+
+# Credentials
+#
+# Set at most one of `account-key-file`, `client-secret-file` and
+# `federated-token-file`. If none is set, the managed identity of the
+# host is used, and `client-id` selects a user-assigned identity.
+#
+# Account key:
+#account-key-file = "/run/credentials/atticd.service/azure-account-key"
+#
+# Microsoft Entra application with a client secret:
+#client-id = "00000000-0000-0000-0000-000000000000"
+#tenant-id = "00000000-0000-0000-0000-000000000000"
+#client-secret-file = "/run/credentials/atticd.service/azure-client-secret"
+#
+# Workload identity federation (with `client-id` and `tenant-id`):
+#federated-token-file = "/var/run/secrets/azure/tokens/azure-identity-token"
 
 # Data chunking
 #

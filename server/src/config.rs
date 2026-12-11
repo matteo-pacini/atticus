@@ -26,7 +26,7 @@ use crate::access::{
 use crate::cache_keyring::{RawKek, parse_kek};
 use crate::database::postgres_tls::postgres_tls_warning;
 use crate::narinfo::Compression as NixCompression;
-use crate::storage::{GcsStorageConfig, LocalStorageConfig, S3StorageConfig};
+use crate::storage::{AzureStorageConfig, GcsStorageConfig, LocalStorageConfig, S3StorageConfig};
 
 /// Application prefix in XDG base directories.
 ///
@@ -300,6 +300,7 @@ impl Config {
             StorageConfig::Local(config) => config.unknown_keys(),
             StorageConfig::S3(config) => config.unknown_keys(),
             StorageConfig::Gcs(config) => config.unknown_keys(),
+            StorageConfig::Azure(config) => config.unknown_keys(),
         };
         let tables = [
             ("database", keys(&self.database.unknown)),
@@ -523,6 +524,10 @@ pub enum StorageConfig {
     /// Google Cloud Storage.
     #[serde(rename = "gcs")]
     Gcs(GcsStorageConfig),
+
+    /// Azure Blob Storage.
+    #[serde(rename = "azure")]
+    Azure(AzureStorageConfig),
 }
 
 /// Data chunking.
