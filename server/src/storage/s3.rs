@@ -77,7 +77,8 @@ pub struct S3StorageConfig {
     /// Public S3 endpoint for client-facing presigned download URLs.
     ///
     /// If set, this is only used for generating presigned download URLs.
-    /// Internal reads/writes still use `endpoint`.
+    /// Internal reads/writes still use `endpoint`. Like `endpoint`, it is
+    /// addressed path-style.
     #[serde(rename = "public-endpoint")]
     public_endpoint: Option<String>,
 
@@ -150,34 +151,33 @@ pub struct S3RemoteFile {
 
 impl S3Backend {
     pub async fn new(config: S3StorageConfig) -> ServerResult<Self> {
-        let s3_config = Self::config_builder(&config, None)
+        let s3_config = Self::config_builder(&config)
             .await?
             .retry_config(RetryConfig::adaptive())
             .build();
+        let client = Client::from_conf(s3_config);
 
-        let public_download_client = if let Some(public_endpoint) = &config.public_endpoint {
-            let public_s3_config = Self::config_builder(&config, Some(public_endpoint.as_str()))
-                .await?
-                .retry_config(RetryConfig::adaptive())
+        // Derived from the I/O client rather than built by config_builder again, so
+        // both share one credentials provider and its cache.
+        let public_download_client = config.public_endpoint.as_ref().map(|public_endpoint| {
+            let public_s3_config = client
+                .config()
+                .to_builder()
+                .endpoint_url(public_endpoint)
+                .force_path_style(true)
                 .build();
-
-            Some(Client::from_conf(public_s3_config))
-        } else {
-            None
-        };
+            Client::from_conf(public_s3_config)
+        });
 
         Ok(Self {
-            client: Client::from_conf(s3_config),
+            client,
             region_clients: Mutex::new(HashMap::new()),
             public_download_client,
             config,
         })
     }
 
-    async fn config_builder(
-        config: &S3StorageConfig,
-        endpoint_override: Option<&str>,
-    ) -> ServerResult<S3ConfigBuilder> {
+    async fn config_builder(config: &S3StorageConfig) -> ServerResult<S3ConfigBuilder> {
         // An explicit region keeps the default chain from probing EC2 instance metadata.
         let shared_config = aws_config::defaults(BehaviorVersion::v2026_01_12())
             .region(Region::new(config.region.to_owned()))
@@ -195,7 +195,7 @@ impl S3Backend {
             ));
         }
 
-        if let Some(endpoint) = endpoint_override.or(config.endpoint.as_deref()) {
+        if let Some(endpoint) = &config.endpoint {
             builder = builder.endpoint_url(endpoint).force_path_style(true);
         }
 

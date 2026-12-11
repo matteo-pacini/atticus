@@ -277,6 +277,53 @@ fn instance_credentials_are_fetched_once() {
     assert_eq!(fetches, 1, "IMDS requests: {requests:#?}");
 }
 
+/// Runs in a re-executed copy of the test binary with a controlled environment;
+/// does nothing in a normal test run.
+#[tokio::test]
+async fn child_public_endpoint_with_instance_credentials() {
+    if !is_child("storage::s3::tests::child_public_endpoint_with_instance_credentials") {
+        return;
+    }
+
+    let (addr, requests) = start_no_such_key_s3();
+    let mut config = public_backend_config();
+    config.endpoint = Some(format!("http://{addr}"));
+    config.credentials = None;
+    let backend = S3Backend::new(config).await.unwrap();
+
+    // A signed request through the I/O client...
+    let file = s3_file("eu-west-1", "configured-bucket", "dir/abc.chunk");
+    assert!(backend.download_file_db(&file, true).await.is_err());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // ...and presigned URLs through the public client, in its region and another.
+    for region in ["eu-west-1", "us-west-2"] {
+        let (base, pairs) = presign(&backend, &s3_file(region, "bucket", "key")).await;
+        assert_eq!(base, "http://public.example:9000/bucket/key");
+        assert!(
+            param(&pairs, "X-Amz-Credential").starts_with(&format!("{IMDS_ACCESS_KEY}%2F")),
+            "{pairs:?}"
+        );
+    }
+}
+
+/// The public-endpoint client shares the I/O client's credentials cache: instance
+/// credentials are fetched once for streaming and presigning together.
+#[test]
+fn public_endpoint_client_shares_instance_credentials() {
+    let imds = FakeImds::start();
+
+    run_child(
+        "storage::s3::tests::child_public_endpoint_with_instance_credentials",
+        &imds.addr,
+    );
+
+    let requests = imds.requests();
+    let role_path = format!("/latest/meta-data/iam/security-credentials/{IMDS_ROLE} ");
+    let fetches = requests.iter().filter(|r| r.contains(&role_path)).count();
+    assert_eq!(fetches, 1, "IMDS requests: {requests:#?}");
+}
+
 /// Presigns a download and splits the URL into the part before `?` and its query pairs.
 async fn presign(backend: &S3Backend, file: &RemoteFile) -> (String, Vec<(String, String)>) {
     let Download::Url(url) = backend.download_file_db(file, false).await.unwrap() else {
@@ -338,6 +385,54 @@ async fn presign_uses_region_and_bucket_of_the_file() {
     // The cross-region client must not replace the backend's own client.
     let (_, pairs) = presign(&backend, &s3_file("eu-west-1", "configured-bucket", "k")).await;
     assert_eq!(scope_without_date(&pairs), "AKID/eu-west-1/s3/aws4_request");
+}
+
+/// [`backend_config`] with `public-endpoint` set to a host that is never contacted.
+fn public_backend_config() -> S3StorageConfig {
+    let mut config = backend_config();
+    config.public_endpoint = Some("http://public.example:9000".to_owned());
+    config
+}
+
+#[tokio::test]
+async fn presigned_url_is_path_style_on_public_endpoint() {
+    let backend = S3Backend::new(public_backend_config()).await.unwrap();
+
+    let (base, pairs) = presign(
+        &backend,
+        &s3_file("eu-west-1", "configured-bucket", "dir/abc.chunk"),
+    )
+    .await;
+
+    assert_eq!(
+        base,
+        "http://public.example:9000/configured-bucket/dir/abc.chunk"
+    );
+    assert_eq!(param(&pairs, "X-Amz-SignedHeaders"), "host");
+    assert_eq!(scope_without_date(&pairs), "AKID/eu-west-1/s3/aws4_request");
+}
+
+#[tokio::test]
+async fn public_endpoint_presign_uses_region_and_bucket_of_the_file() {
+    let backend = S3Backend::new(public_backend_config()).await.unwrap();
+
+    let (base, pairs) = presign(&backend, &s3_file("us-west-2", "other-bucket", "k")).await;
+
+    assert_eq!(base, "http://public.example:9000/other-bucket/k");
+    assert_eq!(scope_without_date(&pairs), "AKID/us-west-2/s3/aws4_request");
+}
+
+/// Path-style addressing follows the endpoint that is set, even when `endpoint`
+/// itself is not.
+#[tokio::test]
+async fn public_endpoint_without_endpoint_is_path_style() {
+    let mut config = public_backend_config();
+    config.endpoint = None;
+    let backend = S3Backend::new(config).await.unwrap();
+
+    let (base, _) = presign(&backend, &s3_file("eu-west-1", "configured-bucket", "k")).await;
+
+    assert_eq!(base, "http://public.example:9000/configured-bucket/k");
 }
 
 #[tokio::test]
@@ -888,6 +983,30 @@ async fn streaming_a_missing_object_is_incomplete_nar() {
         *requests.lock().unwrap(),
         ["GET /configured-bucket/dir/abc.chunk?x-id=GetObject HTTP/1.1"]
     );
+}
+
+/// Only presigning uses `public-endpoint`: streaming and deleting go to `endpoint`.
+#[tokio::test]
+async fn public_endpoint_is_not_used_for_io() {
+    let (addr, requests) = start_no_such_key_s3();
+    let mut config = public_backend_config();
+    config.endpoint = Some(format!("http://{addr}"));
+    let backend = S3Backend::new(config).await.unwrap();
+
+    for region in ["eu-west-1", "us-west-2"] {
+        let file = s3_file(region, "configured-bucket", "dir/abc.chunk");
+        assert!(backend.download_file_db(&file, true).await.is_err());
+        let _ = backend.delete_file_db(&file).await;
+    }
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "{requests:#?}");
+    for (line, method) in requests.iter().zip(["GET", "DELETE", "GET", "DELETE"]) {
+        assert!(
+            line.starts_with(&format!("{method} /configured-bucket/dir/abc.chunk?x-id=")),
+            "{line}"
+        );
+    }
 }
 
 /// A file of two full parts and a short one is sent as `CreateMultipartUpload`,
