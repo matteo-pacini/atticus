@@ -305,6 +305,20 @@ pub(crate) fn keys(unknown: &UnknownKeys) -> Vec<String> {
     unknown.keys().cloned().collect()
 }
 
+impl JWTSigningConfig {
+    /// Returns a [`SignatureType`] that verifies the tokens this configuration accepts.
+    ///
+    /// For an RS256 key pair it holds only the public key, so verifying does not need a copy
+    /// of the private key.
+    pub fn verifier(&self) -> SignatureType {
+        match self {
+            Self::RS256VerifyOnly(key) => SignatureType::RS256PubkeyOnly(key.clone()),
+            Self::RS256SignAndVerify(key) => SignatureType::RS256PubkeyOnly(key.public_key()),
+            Self::HS256SignAndVerify(key) => SignatureType::HS256(key.clone()),
+        }
+    }
+}
+
 impl From<JWTSigningConfig> for SignatureType {
     fn from(value: JWTSigningConfig) -> Self {
         match value {

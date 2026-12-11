@@ -1276,3 +1276,78 @@ fn test_config_debug_redacts_secrets() {
         "{debug}"
     );
 }
+
+/// [`JWTSigningConfig::verifier`] accepts and rejects the same tokens as the full
+/// [`SignatureType`] the configuration converts into.
+#[test]
+fn test_verifier_matches_signature_type() {
+    let hs256 = config_with_storage(LOCAL_STORAGE);
+    let rs256_secret = config_with_signing(&format!(
+        r#"token-rs256-secret-base64 = "{}""#,
+        base64(RS256_PRIVATE_KEY_PEM)
+    ));
+    let rs256_pubkey = config_with_signing(&format!(
+        r#"token-rs256-pubkey-base64 = "{}""#,
+        base64(RS256_PUBLIC_KEY_PEM)
+    ));
+    let other_hs256 = config_with_signing(&format!(
+        r#"token-hs256-secret-base64 = "{}""#,
+        base64("another secret of at least 32 bytes")
+    ));
+
+    let token = Token::new(
+        "tester".to_string(),
+        &(chrono::Utc::now() + chrono::Duration::hours(1)),
+    );
+    let issuer = Some("issuer".to_string());
+    let audiences = Some(HashSet::from(["a".to_string()]));
+    let other_issuer = Some("other".to_string());
+
+    let rs256_signer: SignatureType = load_config_from_str(&rs256_secret)
+        .unwrap()
+        .jwt
+        .signing_config
+        .into();
+    let hs256_signer: SignatureType = load_config_from_str(&hs256)
+        .unwrap()
+        .jwt
+        .signing_config
+        .into();
+    let other_signer: SignatureType = load_config_from_str(&other_hs256)
+        .unwrap()
+        .jwt
+        .signing_config
+        .into();
+    let jwts = [
+        token.encode(&hs256_signer, &issuer, &audiences).unwrap(),
+        token.encode(&rs256_signer, &issuer, &audiences).unwrap(),
+        token
+            .encode(&rs256_signer, &other_issuer, &audiences)
+            .unwrap(),
+        token.encode(&other_signer, &issuer, &audiences).unwrap(),
+        "not a jwt".to_string(),
+    ];
+
+    for (config, expected) in [
+        (&hs256, [true, false, false, false, false]),
+        (&rs256_secret, [false, true, false, false, false]),
+        (&rs256_pubkey, [false, true, false, false, false]),
+    ] {
+        let signing_config = load_config_from_str(config).unwrap().jwt.signing_config;
+        let verifier = signing_config.verifier();
+        if !matches!(signing_config, JWTSigningConfig::HS256SignAndVerify(_)) {
+            assert!(matches!(verifier, SignatureType::RS256PubkeyOnly(_)));
+        }
+        let full: SignatureType = signing_config.into();
+
+        for (jwt, expected) in jwts.iter().zip(expected) {
+            let by_verifier = Token::from_jwt(jwt, &verifier, &issuer, &audiences);
+            let by_full = Token::from_jwt(jwt, &full, &issuer, &audiences);
+            assert_eq!(by_verifier.is_ok(), expected, "{jwt}");
+            assert_eq!(by_full.is_ok(), expected, "{jwt}");
+            if let Ok(decoded) = by_verifier {
+                assert_eq!(decoded.sub(), Some("tester"));
+            }
+        }
+    }
+}
