@@ -98,6 +98,11 @@ impl ser::Serializer for &mut Serializer {
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
+        // The format is line-based: a line break would start a new field.
+        if v.contains(['\n', '\r']) {
+            return Err(Error::LineBreakInValue);
+        }
+
         self.output += v;
         Ok(())
     }
