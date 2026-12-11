@@ -30,7 +30,7 @@ let
   basicTests = let
     matrix = {
       database = [ "sqlite" "postgres" ];
-      storage = [ "local" "garage" "gcs" ];
+      storage = [ "local" "garage" "gcs" "azure" ];
     };
   in builtins.listToAttrs (map (e: {
     name = "basic-${e.database}-${e.storage}";

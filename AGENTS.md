@@ -81,7 +81,7 @@ Slower checks, for changes that warrant them:
   target dir avoids rebuilding the default one. C++ warnings from its older Nix
   headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
-  - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs}`, `https`
+  - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`, `https`
     and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,

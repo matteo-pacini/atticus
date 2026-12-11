@@ -224,6 +224,105 @@ let
             server.succeed(f"curl -sf -X DELETE http://127.0.0.1/storage/v1/b/attic/o/{name}")
       '';
     };
+    azure = let
+      # The well-known Azurite development account. It protects nothing.
+      account = "devstoreaccount1";
+      accountKey = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+      accountKeyFile = pkgs.writeText "azurite-account-key" accountKey;
+
+      # atticusd only talks to HTTPS endpoints, so Azurite gets a certificate
+      # for `server` from a throwaway CA that both nodes trust.
+      tls = pkgs.runCommand "azurite-test-tls" {
+        nativeBuildInputs = [ pkgs.openssl ];
+      } ''
+        mkdir $out
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj '/CN=Atticus test CA' \
+          -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+          -keyout ca.key -out $out/ca.pem
+        openssl req -new -newkey rsa:2048 -nodes -subj '/CN=server' -keyout $out/server.key -out server.csr
+        printf '%s\n' 'subjectAltName=DNS:server' 'basicConstraints=critical,CA:FALSE' \
+          'keyUsage=critical,digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' >server.ext
+        openssl x509 -req -in server.csr -CA $out/ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
+          -extfile server.ext -out $out/server.pem
+      '';
+
+      # Creates or lists the `attic` container, or deletes a blob in it,
+      # authorized by an account SAS.
+      azureContainer = pkgs.writeShellApplication {
+        name = "azure-container";
+        runtimeInputs = with pkgs; [ coreutils curl gnugrep gnused openssl ];
+        text = ''
+          key=${accountKey}
+          se=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)
+          sv=2022-11-02
+          hexkey=$(printf %s "$key" | base64 -d | od -An -tx1 | tr -d ' \n')
+          sig=$(printf '%s\nrwdlc\nb\nsco\n\n%s\n\nhttps,http\n%s\n\n' ${account} "$se" "$sv" \
+            | openssl dgst -sha256 -mac HMAC -macopt hexkey:"$hexkey" -binary | base64 \
+            | sed 's/+/%2B/g;s/\//%2F/g;s/=/%3D/g')
+          sas="sv=$sv&ss=b&srt=sco&sp=rwdlc&se=''${se//:/%3A}&spr=https%2Chttp&sig=$sig"
+          url="https://server:10000/${account}/attic?restype=container"
+
+          case $1 in
+            create) curl -sSf -X PUT "$url&$sas" ;;
+            list)
+              listing=$(curl -sSf "$url&comp=list&$sas")
+              { grep -o '<Name>[^<]*</Name>' <<<"$listing" || true; } | sed 's/<[^>]*>//g'
+              ;;
+            delete) curl -sSf -X DELETE "https://server:10000/${account}/attic/$2?$sas" ;;
+          esac
+        '';
+      };
+    in {
+      missingChunkStatus = 503;
+      server = {
+        systemd.services.azurite = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            ExecStart = lib.escapeShellArgs [
+              "${pkgs.azurite}/bin/azurite-blob"
+              "--blobHost" "0.0.0.0"
+              "--blobPort" "10000"
+              "--location" "/var/lib/azurite"
+              "--cert" "${tls}/server.pem"
+              "--key" "${tls}/server.key"
+              "--disableTelemetry"
+            ];
+            DynamicUser = true;
+            StateDirectory = "azurite";
+          };
+        };
+
+        security.pki.certificateFiles = [ "${tls}/ca.pem" ];
+
+        networking.firewall.allowedTCPPorts = [ 10000 ];
+
+        environment.systemPackages = [ azureContainer ];
+
+        services.atticusd.settings = {
+          storage = {
+            type = "azure";
+            inherit account;
+            container = "attic";
+            # SAS download URLs point here too, so the client must reach it.
+            endpoint = "https://server:10000/${account}";
+            account-key-file = "${accountKeyFile}";
+          };
+        };
+      };
+      client = {
+        security.pki.certificateFiles = [ "${tls}/ca.pem" ];
+      };
+      testScript = ''
+        server.wait_for_unit("azurite.service")
+        server.wait_for_open_port(10000)
+        server.succeed("azure-container create")
+
+        server.wait_for_unit("atticd.service")
+
+        def delete_storage_object(remote_file):
+            server.succeed(f"azure-container delete {remote_file['Azure']['key']}")
+      '';
+    };
   };
 
   # The server config with chunking disabled: a NAR is stored as one object, so
@@ -237,7 +336,7 @@ in {
       default = "sqlite";
     };
     storage = lib.mkOption {
-      type = types.enum [ "local" "garage" "gcs" ];
+      type = types.enum [ "local" "garage" "gcs" "azure" ];
       default = "local";
     };
   };
@@ -281,6 +380,10 @@ in {
       };
 
       client = {
+        imports = [
+          (storageModules.${config.storage}.client or {})
+        ];
+
         environment.systemPackages = [ pkgs.atticus ];
       };
     };
@@ -479,6 +582,26 @@ in {
           client.succeed(f"curl -sfL -o /dev/null http://server:8080/test/nar/{test_file_hash}.nar")
       ''}
 
+      ${lib.optionalString (config.storage == "azure") ''
+      with subtest("Check that the chunks are stored in the container"):
+          blobs = server.succeed("azure-container list").split()
+          assert blobs, "The container is empty"
+
+      with subtest("Check that a single-chunk NAR is served by a SAS URL redirect"):
+          status, location = client.succeed(
+              f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' http://server:8080/test/nar/{test_file_hash}.nar"
+          ).split(" ", 1)
+          assert status == "307", f"Expected a redirect, got {status}"
+          assert location.startswith("https://server:10000/devstoreaccount1/attic/") and "sig=" in location, f"Unexpected redirect: {location}"
+
+          narinfo_text = client.succeed(f"curl -sf http://server:8080/test/{test_file_hash}.narinfo")
+          fields = dict(line.split(": ", 1) for line in narinfo_text.splitlines() if ": " in line)
+          assert fields["Compression"] == "zstd", f"Unexpected compression: {narinfo_text}"
+          client.succeed(f"curl -sfL -o nar.zst http://server:8080/test/nar/{test_file_hash}.nar")
+          nar_hash = client.succeed("${pkgs.zstd}/bin/zstd -dc nar.zst >nar && nix-hash --type sha256 --flat nar").strip()
+          assert fields["NarHash"] == f"sha256:{nar_hash}", f"NarHash mismatch: {fields['NarHash']} != sha256:{nar_hash}"
+      ''}
+
       with subtest("Check that we can push derivers and outputs"):
           def narinfo(path):
               return f"curl -sL --fail-with-body http://server:8080/test/{path.removeprefix('/nix/store/')[:32]}.narinfo"
@@ -533,6 +656,13 @@ in {
           names = [o["name"] for o in listing.get("items", [])]
           print(f"Remaining objects: {names}")
           assert names == [], f"Some objects remain after GC: {names}"
+      ''}
+
+      ${lib.optionalString (config.storage == "azure") ''
+      with subtest("Check that all blobs are actually deleted after GC"):
+          blobs = server.succeed("azure-container list").split()
+          print(f"Remaining blobs: {blobs}")
+          assert blobs == [], f"Some blobs remain after GC: {blobs}"
       ''}
 
       with subtest("Check that we can include the upload info in the payload"):
