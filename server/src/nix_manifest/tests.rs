@@ -248,7 +248,6 @@ fn test_deserialize_unknown_and_duplicate_keys() {
 }
 
 #[test]
-#[ignore = "an empty value consumes the following line as its value"]
 fn test_deserialize_empty_value() {
     #[serde_as]
     #[derive(Debug, Deserialize)]
