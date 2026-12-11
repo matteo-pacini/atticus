@@ -2,6 +2,7 @@ use std::io;
 
 use std::io::Cursor;
 use std::marker::Unpin;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -49,6 +50,9 @@ use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object, InsertExt};
 use crate::database::{AtticDatabase, ChunkGuard, NarGuard};
+
+#[cfg(test)]
+mod tests;
 
 /// Number of chunks to upload to the storage backend at once.
 ///
@@ -147,6 +151,8 @@ pub(crate) async fn upload_path(
         })
         .await?;
 
+    validate_upload_info(&upload_info)?;
+
     let username = req_state.auth.username().map(str::to_string);
 
     // Try to acquire a lock on an existing NAR
@@ -177,6 +183,57 @@ pub(crate) async fn upload_path(
     }
 
     upload_path_new(username, cache, upload_info, stream, database, &state).await
+}
+
+/// Rejects upload info that cannot be served as a well-formed narinfo.
+///
+/// The narinfo format is line-based and `References` is space-delimited, so
+/// control characters in any served field, or whitespace in a reference,
+/// would add or split fields. The store path must be `<store dir>/<hash>-…`
+/// with the hash matching `store_path_hash`.
+fn validate_upload_info(info: &UploadPathNarInfo) -> ServerResult<()> {
+    let invalid = |reason: String| -> ServerError {
+        ErrorKind::RequestError(anyhow!("Invalid upload info: {}", reason)).into()
+    };
+
+    for (field, value) in [
+        ("store_path", Some(&info.store_path)),
+        ("deriver", info.deriver.as_ref()),
+        ("ca", info.ca.as_ref()),
+    ] {
+        if value.is_some_and(|v| v.chars().any(char::is_control)) {
+            return Err(invalid(format!("{field} contains a control character")));
+        }
+    }
+
+    if info
+        .references
+        .iter()
+        .any(|r| r.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err(invalid(
+            "references must not contain whitespace or control characters".to_string(),
+        ));
+    }
+
+    let store_path = Path::new(&info.store_path);
+    let has_store_dir = store_path
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    let hash_matches = store_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(info.store_path_hash.as_str()))
+        .is_some_and(|rest| rest.starts_with('-'));
+    if !has_store_dir || !hash_matches {
+        return Err(invalid(format!(
+            "store_path {:?} is not a path in a store directory with hash {}",
+            info.store_path,
+            info.store_path_hash.as_str()
+        )));
+    }
+
+    Ok(())
 }
 
 /// Uploads a path when there is already a matching NAR in the global cache.
