@@ -105,7 +105,7 @@ version = "2.0.0-rc.41"
 [dependencies.sqlx]
 version = "0.9.1"
 default-features = false
-features = ["tls-rustls-aws-lc-rs"]
+features = ["postgres", "tls-rustls-aws-lc-rs"]
 
 [dependencies.tokio]
 version = "1.46.1"

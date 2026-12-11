@@ -19,6 +19,7 @@ use crate::access::{
     HS256Key, RS256KeyPair, RS256PublicKey, decode_token_hs256_secret_base64,
     decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
 };
+use crate::database::postgres_tls::postgres_tls_warning;
 use crate::narinfo::Compression as NixCompression;
 use crate::storage::{GcsStorageConfig, LocalStorageConfig, S3StorageConfig};
 
@@ -935,7 +936,9 @@ fn unknown_key_warning(key: &str, source: &str) -> String {
 /// Loads the configuration in the standard order.
 ///
 /// Refuses to load a configuration whose JWT key is too weak to use, and
-/// prints a warning to stderr if the key is below the recommended size.
+/// prints a warning to stderr if the key is below the recommended size, or
+/// if a PostgreSQL connection over TCP would not verify the server's
+/// certificate.
 pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result<Config> {
     let config = if let Some(config_path) = config_path {
         load_config_from_path(config_path)
@@ -960,6 +963,9 @@ pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result
     }?;
 
     if let Some(warning) = check_jwt_key_strength(&config.jwt.signing_config)? {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(warning) = postgres_tls_warning(&config.database.url) {
         eprintln!("warning: {warning}");
     }
     Ok(config)
