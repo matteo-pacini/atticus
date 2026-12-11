@@ -26,6 +26,7 @@ mod narinfo;
 pub mod nix_manifest;
 pub mod oobe;
 mod storage;
+pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(test)]
@@ -218,7 +219,11 @@ fn build_router(state: State) -> Router {
         .layer(axum::middleware::from_fn(init_request_state))
         .layer(axum::middleware::from_fn(restrict_host))
         .layer(Extension(state))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(telemetry::request_span)
+                .on_response(telemetry::on_response),
+        )
         .layer(CatchPanicLayer::new())
 }
 
