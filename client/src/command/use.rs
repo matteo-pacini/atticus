@@ -10,6 +10,7 @@ use crate::cli::Opts;
 use crate::config::Config;
 use crate::nix_config::NixConfig;
 use crate::nix_netrc::NixNetrc;
+use attic::netrc::netrc_token_problem;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,14 @@ pub struct Use {
     /// access token goes, with a `<TOKEN>` placeholder.
     #[clap(long, value_name = "FORMAT")]
     print: Option<PrintFormat>,
+
+    /// Write the access token to Nix's netrc even if it is 4096 bytes
+    /// or longer.
+    ///
+    /// Nix (libcurl) ignores such a netrc password, so substitution from
+    /// a private cache fails with 401 Unauthorized.
+    #[clap(long)]
+    allow_long_token: bool,
 }
 
 /// The format of the snippet printed by `use --print`.
@@ -74,6 +83,9 @@ pub async fn run(
 
     if let Some(format) = sub.print {
         let is_private = cache_config.is_public != Some(true);
+        if let Some(problem) = server.token()?.as_deref().and_then(netrc_token_problem) {
+            eprintln!("Warning: {problem}");
+        }
         print!("{}", render(format, &substituter, &public_key, is_private));
         return Ok(());
     }
@@ -111,7 +123,7 @@ pub async fn run(
                     "The binary cache endpoint {substituter} has no host to give the access token for."
                 )
             })?;
-        nix_netrc.add_token(host, token.to_string());
+        nix_netrc.add_token(host, token.to_string(), sub.allow_long_token)?;
         nix_netrc
             .save()
             .await

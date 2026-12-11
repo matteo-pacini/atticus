@@ -7,9 +7,11 @@ use serde_json::json;
 
 use super::*;
 use crate::config::{ServerConfig, ServerTokenConfig};
+use crate::testing::child::{is_child, run_child};
 use crate::testing::{FakeServer, client_config};
 use attic::api::v1::cache_config::{CacheConfig, CreateCacheRequest, KeypairConfig};
 use attic::cache::CacheName;
+use attic::netrc::NETRC_TOKEN_LIMIT;
 use attic_server::testing::TestServer;
 
 const CACHE_CONFIG: &str = "/_api/v1/cache-config/demo";
@@ -405,6 +407,50 @@ async fn test_use_print() {
 
     assert!(!dir.path().join("nix").exists());
     assert_eq!(fake.requests()[0].headers["authorization"], "bearer secret");
+}
+
+#[tokio::test]
+async fn child_use_print_long_token() {
+    if !is_child("command::r#use::tests::child_use_print_long_token") {
+        return;
+    }
+
+    let fake = FakeServer::start().await;
+    let mut config = cache_config("https://cache.example/demo", Some("demo:key"));
+    config.is_public = Some(false);
+    fake.respond_json(Method::GET, CACHE_CONFIG, 200, &config);
+    let dir = tempfile::tempdir().unwrap();
+    let token = "a".repeat(NETRC_TOKEN_LIMIT);
+
+    let opts = Opts::try_parse_from(["atticus", "use", "--print", "nix-conf", "demo"]).unwrap();
+    run(
+        opts,
+        client_config(dir.path(), fake.url(), Some(&token)),
+        Some(dir.path().join("nix/nix.conf")),
+        Some(dir.path().join("nix/netrc")),
+    )
+    .await
+    .unwrap();
+}
+
+/// `use --print` with a token Nix would ignore in a netrc still prints the
+/// snippet, and warns on stderr.
+#[test]
+fn test_use_print_long_token() {
+    let output = run_child(
+        "command::r#use::tests::child_use_print_long_token",
+        b"",
+        |_| {},
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("# The cache is private."), "{stdout}");
+    assert!(!stdout.contains("Warning"), "{stdout}");
+    assert!(
+        stderr.contains("Warning: The token is 4096 bytes long."),
+        "{stderr}"
+    );
 }
 
 /// When nix.conf can't be written, the error names it and points at

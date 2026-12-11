@@ -19,6 +19,7 @@ use tokio::io::AsyncWriteExt;
 use xdg::BaseDirectories;
 
 use crate::config::Redacted;
+use attic::netrc::netrc_token_problem;
 
 /// The permission a new netrc file gets.
 const FILE_MODE: u32 = 0o600;
@@ -132,9 +133,29 @@ impl NixNetrc {
     /// The first entry for `machine` gets the new password, replacing its
     /// password if it has one. Without an entry, one is added before the
     /// `default` entry, or at the end.
-    pub fn add_token(&mut self, machine: String, token: String) {
+    ///
+    /// Fails if Nix would ignore the token (see
+    /// [`attic::netrc::NETRC_TOKEN_LIMIT`]), unless `allow_long_token` is set,
+    /// in which case it adds the token and prints a warning.
+    pub fn add_token(
+        &mut self,
+        machine: String,
+        token: String,
+        allow_long_token: bool,
+    ) -> Result<()> {
+        if let Some(problem) = netrc_token_problem(&token) {
+            if !allow_long_token {
+                return Err(anyhow!(
+                    "Refusing to write the token to the netrc. {problem} \
+                     To write it anyway, pass --allow-long-token."
+                ));
+            }
+            eprintln!("Warning: {problem}");
+        }
+
         let (range, insert) = self.token_edit(&machine, &token);
         self.text.replace_range(range, &insert);
+        Ok(())
     }
 
     /// Returns the byte range of the text to replace, and its replacement, to
@@ -371,6 +392,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use attic::netrc::NETRC_TOKEN_LIMIT;
 
     #[test]
     fn test_debug_redacts_password() {
@@ -396,7 +418,9 @@ mod tests {
 
     fn edit(text: &str, machine: &str, token: &str) -> String {
         let mut netrc = netrc(text);
-        netrc.add_token(machine.to_string(), token.to_string());
+        netrc
+            .add_token(machine.to_string(), token.to_string(), false)
+            .unwrap();
         netrc.text
     }
 
@@ -471,6 +495,34 @@ mod tests {
             "machine a.example\npassword tok\n",
             edit("", "a.example", "tok")
         );
+    }
+
+    #[test]
+    fn test_netrc_add_token_length_limit() {
+        let mut netrc = netrc("");
+
+        let fits = "a".repeat(NETRC_TOKEN_LIMIT - 1);
+        netrc
+            .add_token("a.example".to_string(), fits.clone(), false)
+            .unwrap();
+        let machines = parse_machines(&netrc.text).unwrap();
+        assert_eq!(Some(fits), machines["a.example"].password);
+
+        let before = netrc.text.clone();
+        let long = "b".repeat(NETRC_TOKEN_LIMIT);
+        let err = netrc
+            .add_token("b.example".to_string(), long.clone(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("netrc"), "{err}");
+        assert!(err.contains("--allow-long-token"), "{err}");
+        assert_eq!(before, netrc.text);
+
+        netrc
+            .add_token("b.example".to_string(), long.clone(), true)
+            .unwrap();
+        let machines = parse_machines(&netrc.text).unwrap();
+        assert_eq!(Some(long), machines["b.example"].password);
     }
 
     /// Everything but the password being replaced is kept byte for byte.
@@ -608,7 +660,9 @@ mod tests {
             path: Some(path.clone()),
             text: String::new(),
         };
-        netrc.add_token("a.example".to_string(), "tok".to_string());
+        netrc
+            .add_token("a.example".to_string(), "tok".to_string(), false)
+            .unwrap();
         netrc.save().await.unwrap();
 
         assert_eq!(FILE_MODE, mode(&path));
@@ -616,7 +670,9 @@ mod tests {
 
         // The replacement is a new file, readable by its owner only.
         std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
-        netrc.add_token("b.example".to_string(), "tok2".to_string());
+        netrc
+            .add_token("b.example".to_string(), "tok2".to_string(), false)
+            .unwrap();
         netrc.save().await.unwrap();
 
         assert_eq!(FILE_MODE, mode(&path));
@@ -642,7 +698,9 @@ mod tests {
             path: Some(path.clone()),
             text: std::fs::read_to_string(&path).unwrap(),
         };
-        netrc.add_token("a.example".to_string(), "new".to_string());
+        netrc
+            .add_token("a.example".to_string(), "new".to_string(), false)
+            .unwrap();
         netrc.save().await.unwrap();
 
         assert_eq!(
@@ -668,7 +726,9 @@ mod tests {
             path: Some(link.clone()),
             text: std::fs::read_to_string(&link).unwrap(),
         };
-        netrc.add_token("a.example".to_string(), "new".to_string());
+        netrc
+            .add_token("a.example".to_string(), "new".to_string(), false)
+            .unwrap();
         netrc.save().await.unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -698,7 +758,9 @@ mod tests {
             path: Some(path.clone()),
             text: std::fs::read_to_string(&path).unwrap(),
         };
-        netrc.add_token("a.example".to_string(), "new".to_string());
+        netrc
+            .add_token("a.example".to_string(), "new".to_string(), false)
+            .unwrap();
         let result = netrc.save().await;
         std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
 

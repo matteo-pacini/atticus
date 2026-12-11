@@ -24,6 +24,7 @@ pub mod hash;
 #[cfg(feature = "io")]
 pub mod io;
 pub mod mime;
+pub mod netrc;
 pub mod nix_store;
 pub mod signing;
 #[cfg(all(target_family = "unix", feature = "tokio"))]

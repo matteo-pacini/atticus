@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::{Uuid, Version};
 
-use super::{MakeToken, build_token, make, output};
+use super::{MakeToken, build_token, make, netrc_warning, output};
 use crate::Opts;
 use crate::command::SchemaError;
 use crate::command::tests::{TempDb, sqlite_connection};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
+use attic::netrc::NETRC_TOKEN_LIMIT;
 use attic_server::access::Token;
 use attic_server::config::Config;
 use attic_server::database::migration::Migrator;
@@ -382,4 +383,43 @@ fn note_conflicts_with_no_record_and_dump_claims() {
     assert!(parse(&["--no-record", "--dump-claims"]).is_ok());
     assert!(parse(&["--note", "x", "--no-record"]).is_err());
     assert!(parse(&["--note", "x", "--dump-claims"]).is_err());
+}
+
+/// `make-token` arguments that grant pull on `count` distinct caches.
+fn many_patterns(count: usize, extra: &[&str]) -> MakeToken {
+    let names: Vec<String> = (0..count).map(|i| format!("cache-number-{i:04}")).collect();
+    let mut args = vec!["--sub", "alice", "--validity", "1h"];
+    for name in &names {
+        args.extend(["--pull", name.as_str()]);
+    }
+    args.extend(extra);
+    parse(&args).unwrap()
+}
+
+#[test]
+fn long_token_gets_a_netrc_warning() {
+    let sub = many_patterns(150, &[]);
+    let jwt = output(&sub, &dummy_config()).unwrap();
+    assert!(jwt.len() >= NETRC_TOKEN_LIMIT, "{}", jwt.len());
+    assert!(!jwt.contains(char::is_whitespace));
+    assert_eq!(jwt.split('.').count(), 3);
+
+    let warning = netrc_warning(&sub, &jwt).unwrap();
+    assert!(warning.contains("netrc"), "{warning}");
+    assert!(
+        warning.contains(&format!("{} bytes long", jwt.len())),
+        "{warning}"
+    );
+}
+
+#[test]
+fn short_token_or_dumped_claims_get_no_netrc_warning() {
+    let sub = many_patterns(1, &[]);
+    let jwt = output(&sub, &dummy_config()).unwrap();
+    assert_eq!(netrc_warning(&sub, &jwt), None);
+
+    let sub = many_patterns(150, &["--dump-claims"]);
+    let claims = output(&sub, &dummy_config()).unwrap();
+    assert!(claims.len() >= NETRC_TOKEN_LIMIT, "{}", claims.len());
+    assert_eq!(netrc_warning(&sub, &claims), None);
 }

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{database_error, open_database};
 use crate::Opts;
 use attic::cache::CacheNamePattern;
+use attic::netrc::netrc_token_problem;
 use attic_server::access::Token;
 use attic_server::config::Config;
 use attic_server::database::entity::Json;
@@ -125,7 +126,11 @@ macro_rules! grant_permissions {
 
 pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let sub = opts.command.as_make_token().unwrap();
-    println!("{}", make(sub, &config).await?);
+    let output = make(sub, &config).await?;
+    if let Some(warning) = netrc_warning(sub, &output) {
+        eprintln!("{warning}");
+    }
+    println!("{output}");
 
     Ok(())
 }
@@ -251,6 +256,15 @@ fn output(sub: &MakeToken, config: &Config) -> Result<String> {
             &config.jwt.token_bound_audiences,
         )?)
     }
+}
+
+/// Returns the warning to print on stderr if `output`, a signed token, is too
+/// long for Nix to read from a netrc.
+fn netrc_warning(sub: &MakeToken, output: &str) -> Option<String> {
+    if sub.dump_claims {
+        return None;
+    }
+    netrc_token_problem(output).map(|problem| format!("Warning: {problem}"))
 }
 
 #[cfg(test)]
