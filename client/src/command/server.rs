@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use crate::cli::Opts;
 use crate::config::Config;
 
-/// Manage configured Attic servers.
+/// Manage configured Atticus servers.
 #[derive(Debug, Parser)]
 pub struct Server {
     #[clap(subcommand)]
@@ -13,6 +13,7 @@ pub struct Server {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List the configured servers.
     #[command(alias = "ls")]
     List,
 }

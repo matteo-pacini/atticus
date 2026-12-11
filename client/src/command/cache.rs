@@ -168,7 +168,7 @@ struct Info {
     cache: CacheRef,
 }
 
-/// List caches visible on an Attic server.
+/// List caches visible on an Atticus server.
 #[derive(Debug, Clone, Parser)]
 struct List {
     /// Server to query. Uses the default server when omitted.
