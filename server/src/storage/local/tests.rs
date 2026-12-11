@@ -196,7 +196,13 @@ async fn upload_download_delete_round_trip() {
 
     b.delete_file_db(&file).await.unwrap();
     assert!(!tmp.path().join("0/01/0123-uuid.chunk").exists());
-    assert_storage_error(b.download_file_db(&file, false).await);
+    let Err(e) = b.download_file_db(&file, false).await else {
+        panic!("a deleted file must not open");
+    };
+    assert_eq!(
+        e.to_string(),
+        ServerError::from(ErrorKind::IncompleteNar).to_string()
+    );
     assert_storage_error(b.delete_file_db(&file).await);
 }
 

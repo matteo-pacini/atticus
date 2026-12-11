@@ -1,6 +1,8 @@
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use sea_orm::ActiveValue::Set;
 
+use crate::database::entity::Json as DbJson;
 use crate::testing::{TestServer, body_bytes, body_json, body_string, eventually, fake_nar_info};
 use attic::api::v1::upload_path::{ATTIC_NAR_INFO, UploadPathResultKind};
 
@@ -193,4 +195,47 @@ async fn sqlite_database_uses_wal() {
         .unwrap()
         .unwrap();
     assert_eq!(row.try_get_by_index::<String>(0).unwrap(), "wal");
+}
+
+/// A multi-chunk NAR is reassembled in order, and one whose first chunk is
+/// gone from storage gets an error status instead of a 200 with a cut body.
+#[tokio::test]
+async fn nar_with_first_chunk_missing_from_storage_is_unavailable() {
+    let server = TestServer::new().await;
+    let token = server.token("demo", |p| p.pull = true);
+    let cache = server.seed_cache("demo", |_| {}).await;
+    let parts: [&[u8]; 3] = [b"first ", b"second ", b"third"];
+    let nar = server
+        .seed_nar(|n| n.num_chunks = Set(parts.len() as i32))
+        .await;
+    for (seq, contents) in parts.iter().enumerate() {
+        let remote_file = server
+            .put_storage_file(&format!("chunk{seq}"), contents)
+            .await;
+        let chunk = server
+            .seed_chunk(|c| {
+                c.remote_file_id = Set(remote_file.remote_file_id());
+                c.remote_file = Set(DbJson(remote_file));
+            })
+            .await;
+        server
+            .seed_chunkref(nar.id, seq as i32, Some(chunk.id))
+            .await;
+    }
+    server
+        .seed_object(cache.id, nar.id, STORE_PATH_HASH, |_| {})
+        .await;
+    let uri = format!("/demo/nar/{STORE_PATH_HASH}.nar");
+
+    let res = server.get(&uri, Some(&token)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_bytes(res).await.as_ref(), parts.concat().as_slice());
+
+    std::fs::remove_file(server.storage_path().join("c/ch/chunk0")).unwrap();
+
+    let res = server.get(&uri, Some(&token)).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_string(res).await;
+    assert!(body.contains("IncompleteNar"), "{body}");
+    assert!(!body.contains("chunk0"), "{body}");
 }

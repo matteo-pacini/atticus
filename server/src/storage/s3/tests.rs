@@ -793,3 +793,73 @@ async fn debug_redacts_secret_access_key() {
     let debug = format!("{backend:?}");
     assert!(!debug.contains("Wq8sEcReTk3yZp"), "{debug}");
 }
+
+/// Answers every request with a modeled S3 `NoSuchKey` and records the request lines.
+fn start_no_such_key_s3() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    // Detached: it blocks in accept until the test binary exits.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            seen.lock()
+                .unwrap()
+                .push(request.lines().next().unwrap_or_default().to_owned());
+
+            let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>dir/abc.chunk</Key><RequestId>req</RequestId></Error>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (addr, requests)
+}
+
+/// A streamed download of an object missing from the bucket is `IncompleteNar`
+/// (503), and the client-facing error names no bucket, key or endpoint.
+#[tokio::test]
+async fn streaming_a_missing_object_is_incomplete_nar() {
+    let (addr, requests) = start_no_such_key_s3();
+    let mut config = backend_config();
+    config.endpoint = Some(format!("http://{addr}"));
+    let backend = S3Backend::new(config).await.unwrap();
+
+    let file = s3_file("eu-west-1", "configured-bucket", "dir/abc.chunk");
+    let Err(e) = backend.download_file_db(&file, true).await else {
+        panic!("a missing object must not open");
+    };
+
+    let response = axum::response::IntoResponse::into_response(e);
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("\"IncompleteNar\""), "{body}");
+    for secret in ["configured-bucket", "abc.chunk", "127.0.0.1", "AKID"] {
+        assert!(!body.contains(secret), "{secret} leaked: {body}");
+    }
+
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["GET /configured-bucket/dir/abc.chunk?x-id=GetObject HTTP/1.1"]
+    );
+}
