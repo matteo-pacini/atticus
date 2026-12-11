@@ -16,6 +16,12 @@
 //!   such as `gc::run_garbage_collection_once`. Code that opens its own
 //!   connection from a [`Config`] would see a different, empty database: use
 //!   [`TestServerBuilder::file_db`] for that.
+//! - The token revocation list is loaded once, when the server is built, and
+//!   never refreshed. A test in the server crate that changes revocations
+//!   must call `refresh_revocations` on [`TestServer::state`] before sending
+//!   requests. The server treats every token as anonymous once the list has
+//!   not been confirmed current for longer than
+//!   `access::revocation::MAX_STALENESS`, so a test must finish sooner.
 //! - Some cleanup (NAR and chunk `holders_count` decrements, aborted-upload
 //!   cleanup) runs in detached tasks after a response is sent. Use
 //!   [`TestServer::wait_holders_zero`] or [`eventually`] before asserting on
@@ -171,7 +177,8 @@ impl TestServerBuilder {
         self
     }
 
-    /// Builds the server and runs all migrations.
+    /// Builds the server, runs all migrations and loads the token revocation
+    /// list once.
     ///
     /// Panics on any configuration, database or storage error.
     pub async fn build(self) -> TestServer {
@@ -232,6 +239,10 @@ impl TestServerBuilder {
         let state = StateInner::new(config).await;
         let db = state.database().await.expect("failed to open database");
         Migrator::up(db, None).await.expect("migrations failed");
+        state
+            .refresh_revocations()
+            .await
+            .expect("failed to load the revocation list");
         state.storage().await.expect("failed to open storage");
         let router = build_router(state.clone());
 
