@@ -1,0 +1,300 @@
+name: Bug report
+description: Report a bug or an error in Atticus (atticus, atticusd, atticusadm, the NixOS module or the flake).
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Only the first few fields are required; everything else helps us reproduce the problem faster.
+
+        **Security vulnerabilities do not belong here.** Follow the [security policy](https://github.com/matteo-pacini/atticus/security/policy) instead. Questions go to [Discussions](https://github.com/matteo-pacini/atticus/discussions).
+
+        This tracker is for Atticus. Without Atticus's overlay or NixOS module, nixpkgs' `attic-client`/`attic-server` packages and its `services.atticd` module are upstream attic: report problems with those upstream. With Atticus's overlay or module, they are Atticus, and they belong here.
+
+        > [!CAUTION]
+        > **Redact every secret before you submit.** Issues are public and edits stay in the history. Replace these with `REDACTED`:
+        > - the JWT signing keys: `token-hs256-secret-base64` and `token-rs256-secret-base64` under `[jwt.signing]`, the deprecated top-level `token-hs256-secret-base64`, and the `ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64` / `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64` variables (or their `ATTIC_SERVER_*` forms);
+        > - the whole `ATTICUS_SERVER_CONFIG_BASE64` (or `ATTIC_SERVER_CONFIG_BASE64`) value: it is your entire config;
+        > - the password in the database URL (`[database] url`, `ATTICUS_SERVER_DATABASE_URL`, `ATTIC_SERVER_DATABASE_URL`), e.g. `postgres://atticus:REDACTED@db/atticus`;
+        > - storage credentials: `[storage.credentials]` `access_key_id` and `secret_access_key`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`;
+        > - Google Cloud credentials: never paste or attach the service account key JSON named by `credentials-file` or `GOOGLE_APPLICATION_CREDENTIALS`, or the Application Default Credentials file (`~/.config/gcloud/application_default_credentials.json`). Their paths are fine;
+        > - the contents of `services.atticusd.environmentFile`;
+        > - cache signing private keys (the `keypair` column of the `cache` table);
+        > - access tokens: `token` in the client's `~/.config/atticus/config.toml` (or `~/.config/attic/config.toml`), the file named by `token-file`, `Authorization: Bearer …` headers, any JWT (they start with `eyJ`), and passwords in Nix's `netrc` file;
+        > - signed URLs in logs (query strings with `X-Amz-Signature`, `X-Amz-Credential`, `X-Goog-Signature`, `X-Goog-Credential` or similar).
+        >
+        > Debug and trace logs can contain tokens and signed URLs: read them before you paste them.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen instead? Include the exact error message.
+      placeholder: |
+        `atticus push mycache ./result` fails with `Error: InternalServerError: …` while uploading. I expected the path to be pushed.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Atticus version (commit, tag or ref)
+      description: |
+        `--version` prints only the crate version, which does not identify a build, so give the commit. With a flake, it is the `rev` of the Atticus input in your `flake.lock` (`nix flake metadata` also shows it); from a checkout, `git rev-parse HEAD`. Also give the branch, tag or PR if you track one.
+      placeholder: "e267b70 (main), or github:matteo-pacini/atticus/<rev>"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Install method
+      description: How did you install or build Atticus? Select all that apply, e.g. the NixOS module for the server and a flake package for the client.
+      multiple: true
+      options:
+        - "Flake package (nix build/run/profile, e.g. .#atticus, .#atticus-client, .#atticus-server)"
+        - "Flake package, static build (e.g. .#atticus-static, .#atticus-client-static)"
+        - "Flake overlay (overlays.default)"
+        - "NixOS module from the flake (nixosModules.atticusd, services.atticusd)"
+        - "NixOS module, deprecated names (nixosModules.atticd or services.atticd options)"
+        - "Without flakes (default.nix / flake-compat, or importing nixos/atticusd.nix, e.g. via npins, niv or fetchTarball)"
+        - "Container image (.#atticus-server-image or .#atticus-server-image-aarch64)"
+        - "Built from source with cargo (in the dev shell)"
+        - "Other (describe in the description)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: The Nix system(s) where the problem happens. Select every host involved, e.g. the server and the client.
+      multiple: true
+      options:
+        - x86_64-linux
+        - aarch64-linux
+        - aarch64-darwin
+        - riscv64-linux
+        - "Other (not supported, e.g. x86_64-darwin)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Atticus is affected? Select all that apply.
+      multiple: true
+      options:
+        - "Client (atticus: login, use, push, cache, watch-store, …)"
+        - "Server (atticusd)"
+        - "Admin tool (atticusadm)"
+        - "NixOS module (services.atticusd)"
+        - "Packaging (flake outputs, the build, the container image)"
+        - "Documentation (wiki)"
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: os
+    attributes:
+      label: Operating system details
+      description: OS name and release for each host involved, and whether it runs in a container or VM.
+      placeholder: |
+        Server: NixOS 26.05, x86_64-linux, systemd
+        Client: macOS 26.1, aarch64-darwin
+    validations:
+      required: false
+
+  - type: input
+    id: nix-version
+    attributes:
+      label: Nix version
+      description: Output of `nix --version` on the affected host(s) (Nix or Lix), and whether Nix is a multi-user (daemon) or single-user install. If a push or a store operation fails, say whether your user is in `trusted-users`.
+      placeholder: "nix (Nix) 2.34.0, multi-user, user in trusted-users"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands or requests that trigger the bug, starting from a state we can set up.
+      placeholder: |
+        1. atticus login local https://cache.example.org REDACTED
+        2. atticus cache create mycache
+        3. nix build nixpkgs#hello
+        4. atticus push mycache ./result
+    validations:
+      required: false
+
+  - type: textarea
+    id: regression
+    attributes:
+      label: Regression
+      description: Did this work before? If so, give the last commit that worked (or the upstream attic version you migrated from) and the first one that fails.
+      placeholder: "Worked at 0880a89, fails at e267b70. Migrated from attic 0.1.0 in nixpkgs."
+    validations:
+      required: false
+
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Storage backend
+      description: The `type` under `[storage]` in the server config.
+      options:
+        - 'Local (type = "local")'
+        - 'S3 or S3-compatible (type = "s3")'
+        - 'Google Cloud Storage, native (type = "gcs")'
+        - Other
+        - "Not applicable (client-only problem) or unknown"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: s3-provider
+    attributes:
+      label: S3 provider
+      description: Only for `type = "s3"`. Atticus uses path-style requests whenever `endpoint` is set, and the AWS default (virtual-hosted style) otherwise.
+      options:
+        - Amazon S3
+        - Cloudflare R2
+        - Garage
+        - MinIO
+        - Backblaze B2
+        - Wasabi
+        - Ceph RGW
+        - SeaweedFS
+        - versitygw
+        - Google Cloud Storage through its S3-compatible XML API (HMAC keys)
+        - Other
+    validations:
+      required: false
+
+  - type: input
+    id: storage-endpoint
+    attributes:
+      label: Storage bucket, region and endpoint
+      description: 'From `[storage]`: for `type = "s3"`, `bucket`, `region` and `endpoint`; for `type = "gcs"`, `bucket`, `endpoint`, `grpc-endpoint`, and whether `credentials-file` is set or Application Default Credentials are used. Never the credentials themselves.'
+      placeholder: 'region = "auto", endpoint = "https://<account>.r2.cloudflarestorage.com"'
+    validations:
+      required: false
+
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      description: The database behind `[database] url`.
+      options:
+        - SQLite
+        - PostgreSQL, self-hosted (incl. services.postgresql on NixOS)
+        - PostgreSQL, managed (e.g. RDS, Cloud SQL, Neon, Supabase)
+        - Other
+        - "Not applicable (client-only problem) or unknown"
+    validations:
+      required: false
+
+  - type: input
+    id: database-details
+    attributes:
+      label: Database details
+      description: PostgreSQL version and TLS (`sslmode`), or for SQLite the filesystem it lives on. The URL without its password is fine.
+      placeholder: "PostgreSQL 17.2, sslmode=require, via a Unix socket"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: token-signing
+    attributes:
+      label: Token signing
+      description: Which `[jwt.signing]` key the server uses (or the matching `ATTICUS_SERVER_TOKEN_*` variable). Never paste the key or a token.
+      options:
+        - HS256 (token-hs256-secret-base64)
+        - RS256 with the private key (token-rs256-secret-base64)
+        - RS256 with the public key only (token-rs256-pubkey-base64)
+        - Unknown
+    validations:
+      required: false
+
+  - type: textarea
+    id: deployment
+    attributes:
+      label: Deployment
+      description: |
+        How the server is run and reached: systemd, container or other; the `--mode` (e.g. `monolithic`, `api-server` with a separate `garbage-collector`); the reverse proxy (nginx, Caddy, Traefik, none) and where TLS terminates, with any body-size or timeout limits; `api-endpoint`, `substituter-endpoint` and `allowed-hosts`; and non-default `[chunking]`, `[compression]` or `[garbage-collection]` settings.
+      placeholder: |
+        NixOS module, --mode monolithic, behind nginx (client_max_body_size 0, TLS at nginx).
+        api-endpoint = "https://cache.example.org/", compression zstd level 8, chunking defaults.
+    validations:
+      required: false
+
+  - type: textarea
+    id: server-config
+    attributes:
+      label: Server configuration (server.toml)
+      description: |
+        The server config with **every secret replaced by `REDACTED`** (see the list at the top): JWT signing keys, the database password, storage credentials. If you use the NixOS module, the generated file is the path after `-f` in `systemctl cat atticd.service`.
+      render: toml
+    validations:
+      required: false
+
+  - type: textarea
+    id: nixos-config
+    attributes:
+      label: NixOS module configuration
+      description: Your `services.atticusd` (or `services.atticd`) settings. Do not paste the contents of `environmentFile`.
+      render: nix
+    validations:
+      required: false
+
+  - type: textarea
+    id: server-logs
+    attributes:
+      label: Server logs
+      description: |
+        `atticusd` logs only errors unless `RUST_LOG` is set, so reproduce with `RUST_LOG=debug` (or `trace`). On NixOS set `systemd.services.atticd.environment.RUST_LOG = "debug";`, rebuild, reproduce, then run `journalctl -u atticd.service --since "10 min ago"`. `atticusadm` writes only to the terminal: paste its output. Redact tokens and signed URLs.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: client-logs
+    attributes:
+      label: Client output
+      description: |
+        The full command and its output. Re-run it with `RUST_LOG=debug` for more detail, e.g. `RUST_LOG=debug atticus push mycache ./result`. If Nix itself reports the error (e.g. while substituting), add the Nix command's output with `-vv` (or `--debug`).
+      render: shell
+    validations:
+      required: false
+
+  - type: upload
+    id: attachments
+    attributes:
+      label: Attachments
+      description: |
+        Drag and drop or browse for files: long logs, a redacted config, screenshots. GitHub accepts e.g. `.log`, `.txt`, `.json`, `.zip`, `.gz` and images; rename a `.toml` or `.nix` file to `.txt`, or zip it. Redact secrets in attached files too.
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Anything else that might help, e.g. workarounds you found. You can also drop files into this field.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched the [existing issues](https://github.com/matteo-pacini/atticus/issues?q=is%3Aissue) and this is not a duplicate.
+          required: true
+        - label: I read the relevant pages of the [wiki](https://github.com/matteo-pacini/atticus/wiki).
+          required: true
+        - label: I replaced every secret in this report and its attachments with `REDACTED`.
+          required: true
+        - label: This is not a security vulnerability. Those go through the [security policy](https://github.com/matteo-pacini/atticus/security/policy).
+          required: true

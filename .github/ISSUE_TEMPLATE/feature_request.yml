@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest a new feature or a change to how Atticus works.
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. For open-ended ideas or questions, [Discussions](https://github.com/matteo-pacini/atticus/discussions) may be a better place to start.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what stops you today?
+      placeholder: I want to … but Atticus …
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Atticus do? Include the CLI flags, config keys or NixOS options you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried or considered.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Atticus would change? Select all that apply.
+      multiple: true
+      options:
+        - "Client (atticus)"
+        - "Server (atticusd)"
+        - "Admin tool (atticusadm)"
+        - "NixOS module (services.atticusd)"
+        - "Packaging (flake outputs, the build, the container image)"
+        - "Documentation (wiki)"
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: Links, prior art, or anything else. You can drop files into this field.
+    validations:
+      required: false
