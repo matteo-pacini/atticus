@@ -170,7 +170,7 @@ default-retention-period = "6 months"
 ```
 
 **JWT** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#jwt-signing)): set one of `token-rs256-secret-base64`, `token-rs256-pubkey-base64` (verify only) or `token-hs256-secret-base64`, either here or through the matching `ATTICUS_SERVER_TOKEN_*_BASE64` environment variable.
-Use an RSA key of at least 3072 bits, or an HS256 secret of at least 32 random bytes. RSA keys under 3072 bits and HS256 secrets under 32 bytes print a warning; RSA keys under 1024 bits are refused.
+Use an RSA key of at least 3072 bits, or an HS256 secret of at least 32 random bytes. RSA keys under 3072 bits and HS256 secrets under 32 bytes print a warning; RSA keys under 2048 or over 4096 bits, or with a public exponent other than 65537, and HS256 secrets under 12 bytes are refused.
 Changing anything in `[jwt]` invalidates existing tokens.
 
 ```toml

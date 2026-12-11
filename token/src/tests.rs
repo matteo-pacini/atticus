@@ -213,7 +213,7 @@ fn verify(token: &str, signature_type: &SignatureType) -> Result<Token> {
 
 #[test]
 fn test_hs256_round_trip() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let mut token = team_token("alice");
 
     // A second lookup of the same pattern returns the existing entry.
@@ -258,7 +258,7 @@ fn test_pubkey_only_cannot_encode() {
 #[test]
 fn test_hs256_wrong_secret() {
     let encoded = team_token("alice")
-        .encode(&hs256(b"secret"), &None, &None)
+        .encode(&hs256(b"test secret key"), &None, &None)
         .unwrap();
 
     assert_jwt_error!(
@@ -270,7 +270,7 @@ fn test_hs256_wrong_secret() {
 #[test]
 fn test_algorithm_confusion() {
     let hs256_token = team_token("alice")
-        .encode(&hs256(b"secret"), &None, &None)
+        .encode(&hs256(b"test secret key"), &None, &None)
         .unwrap();
     assert_jwt_error!(verify(&hs256_token, &rs256()), JWTError::AlgorithmMismatch);
     assert_jwt_error!(
@@ -289,7 +289,7 @@ fn test_algorithm_confusion() {
 
 #[test]
 fn test_unsigned_tokens_rejected() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let encoded = team_token("alice").encode(&key, &None, &None).unwrap();
     let mut parts = encoded.split('.');
     let (_header, claims) = (parts.next().unwrap(), parts.next().unwrap());
@@ -305,7 +305,7 @@ fn test_unsigned_tokens_rejected() {
 
 #[test]
 fn test_validity_period() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
 
     let fresh = Token::new("alice".to_string(), &in_one_hour())
         .encode(&key, &None, &None)
@@ -325,7 +325,7 @@ fn test_validity_period() {
 
 #[test]
 fn test_time_claims() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let before = Utc::now().timestamp() as u64;
     let exp = in_one_hour();
     let token = Token::new("alice".to_string(), &exp);
@@ -344,7 +344,7 @@ fn test_time_claims() {
 
 #[test]
 fn test_jwt_id() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
 
     let without = verify(
         &team_token("alice").encode(&key, &None, &None).unwrap(),
@@ -367,18 +367,18 @@ fn test_token_without_iat() {
         Duration::from_hours(1),
     );
     claims.issued_at = None;
-    let encoded = HS256Key::from_bytes(b"secret")
+    let encoded = HS256Key::from_bytes(b"test secret key")
         .authenticate(claims)
         .unwrap();
 
-    let token = verify(&encoded, &hs256(b"secret")).unwrap();
+    let token = verify(&encoded, &hs256(b"test secret key")).unwrap();
     assert_eq!(token.issued_at(), None);
     assert!(token.not_before().is_some());
 }
 
 #[test]
 fn test_bound_issuer() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let issuer = Some("issuer-x".to_string());
     let other_issuer = Some("issuer-y".to_string());
 
@@ -400,7 +400,7 @@ fn test_bound_issuer() {
 
 #[test]
 fn test_bound_audiences() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let audiences = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect());
 
     let with_audience = team_token("alice")
@@ -422,8 +422,8 @@ fn test_bound_audiences() {
 
 /// Asserts that a validly signed token is rejected because its claims don't parse.
 fn assert_claims_rejected(custom: Value) {
-    let encoded = sign_raw_claims(b"secret", custom.clone());
-    match verify(&encoded, &hs256(b"secret")) {
+    let encoded = sign_raw_claims(b"test secret key", custom.clone());
+    match verify(&encoded, &hs256(b"test secret key")) {
         Err(Error::TokenError(e)) => assert!(
             e.downcast_ref::<serde_json::Error>().is_some(),
             "unexpected error for {custom}: {e:?}"
@@ -450,7 +450,7 @@ fn test_invalid_cache_pattern_rejected() {
 
 #[test]
 fn test_permission_lookup_precedence() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let mut token = Token::new("alice".to_string(), &in_one_hour());
     token.get_or_insert_permission_mut(pattern!("*")).pull = true;
     token.get_or_insert_permission_mut(pattern!("exact")).push = true;
@@ -559,7 +559,7 @@ fn test_public_permissions() {
 
 #[test]
 fn test_encoded_claims_format() {
-    let key = HS256Key::from_bytes(b"secret");
+    let key = HS256Key::from_bytes(b"test secret key");
     let mut token = team_token("alice");
     token
         .get_or_insert_permission_mut(pattern!("cache-ro"))
@@ -634,11 +634,135 @@ fn test_decode_rs256_pubkey() {
 
 #[test]
 fn test_new_with_expiry_before_epoch() {
-    let key = hs256(b"secret");
+    let key = hs256(b"test secret key");
     let exp = DateTime::from_timestamp(-3600, 0).unwrap();
 
     let encoded = Token::new("alice".to_string(), &exp)
         .encode(&key, &None, &None)
         .unwrap();
     assert_jwt_error!(verify(&encoded, &key), JWTError::TokenHasExpired);
+}
+
+/// Throwaway 2048-bit RS256 key for the compatibility fixtures, from
+/// `openssl genrsa -traditional 2048 | base64 -w0`. Never use it to sign real tokens.
+const COMPAT_RS256_SECRET_BASE64: &str = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFcEFJQkFBS0NBUUVBa0RaQUFoSUJYVXRSdEpmYjRObWFBN2tlcVZDcmpkM2h5Uy9pR2pCQi9BaENabzB4CkkxQmhOSmlPN1cvT0xXUVJUcUZxU0JjUmV6eEdzdk5yNjV3dENBVHFTeTNLWEVEbktzNHNvTGR3bDQxK0hDYXgKRXArWno2S0xBTFQwL24vMG5PdkhXS2FyTm9IYytlL01IQUFvYzE2RXdMMlJtY1RVUENyQkI5UXowN3l3YXRxUgo2NFNrVk1yZ0sxVWRiTm82bTdaaUNwMDJQZ2RWWFB4aFhVa1BFRnZObjZiZmdJY0lXM0xsQkFRcFRsSjVOQUF2CnFuU0xjTWpyUXVCbVNyVlBIcmZrMThLQ3h1bUo2QVRaRkZkZjVDWGNJQmVSRHZCbFpUemRmV0pqbndnVXZjZTUKTlpsclpEMGZYL2Y1ejhISFhxcnJKbFN2TzNBei9PYWptblczeVFJREFRQUJBb0lCQUFDTC9CMGw1VlJ0dXk4VQpubFJSYnVpUnRLQ091ai9NOWhTMXRrVkVKcFBta2gzaWJpdkVtOEcvekZieEpCWisrU1BUcjl2N0htbFp0cWpxCkRHQTExT1BoWk9RSkZlbllveWZCNVdCc29hUXBlSzl4cEIwK2RxNVhYdkNQUHhpUjhxTC9yOTlScm5lRDhZc1AKRWphTzk1aE1aUE40Skl1eE45N01pTFBYWmFUcFlrckF6bFlYTEJ2Y1Y2TmlLbCtoNlc0b0g4bHg0V3NMV2FMRQpROTJRU1N6R2xxWkpxamlTWmdScUtxR1JDMGhEcTQwTWRTakxicmR3MVl3Y1dkSEkvaXZ5OWQxbmtYNVFKNDBxCjhWU0FYTC9rSUllVjZqQ0JRdkdLTVBXZ0YxbnhSYmFkWmV1SzVCUXpwRlZwRkVkc08ySW95eDhmeC93Z1ltOWoKa0p4bDF1c0NnWUVBeEZvTHRicjVZZHc3WW5uamFmRVpXYzJNb1M1alh2NWNGODF3YWRnVUk2ZmRpaGc3WEFSNQp5TDN2Q3FjVmdKa3BmY05xbW1qVFFsV1Rkd2tMUGpJdG9mSGhvVDQxa1JKNWwzTnNLZGxjaWt5dVY5YnQxZW9OCnBxayttMitER3ZWMzMrTkhxVVpHeWxXUGVqZ1ArOEtFalhtcExybUcxcW93VGhGNTZoL1JoMmNDZ1lFQXZBVmcKQmdUQW42c1c5ZjNoTmdKcHcxL2dxeWZGa2szUXFCQnI1U2RONmN5cUg1bWpwa1JNZzBqWjAyMDhGQXM2cjM3LwplalkwRXljQTdWUTFDUXpnVVFpbEFjNnNlRVAreEVmS0lxc1NSUnJ4S09WSzdiU2xnSnp5N1VEUVhzYkx5K1FzCkVRYXlUNVBiOTRReWZEOHhFRWpBaTVPSk9nTzcrTEkvNld2Qk9VOENnWUFieGZqZURjSjBteWd6TjdaNUo4ZEUKTXBUdnY1WUN1OHZlK2dvcWpvdmF0MFhZNExDVXhYVk1kY0U0S29ZYUdKQUwzL1pXUFBtVTZuSGZab0lXbkJaawpUOGh3ZkZJcllRZWQ2bytrSThDNU56dDU1VWJpK1NaUktxTldiU0dJVUt4U0dOM3NEYXE1dC95QmR5aWJuZG9PCkFPVnpYSDY4SW5xT3NGNGtSYmZuaFFLQmdRQ0xXanlDR1hHZXBaS2QvVzIydHZFbVllQkZXblBmYkpjU2lTRSsKdFBQVkxlQ0ZEVDB5VlBxVWJ5RXF4NUk0bE40SkJrcFpqT1Rwc1FYSjRKaHlQYjNmc1ZXQzBtZ1h0dVdUR2xZaApmY05MdnAwd24wajZodUlIUWN2MnRndjV3c04zT1lURGxjQUFwT2pxT1d1bGxMeExnbkJhd3AxNWh4MEJSVE9EClVGN2tsd0tCZ1FDK2RwMGtUVExVUzUwMmNFN3lBZHBaN3d5clpzaEZtMUdaZEdLdUc0WCsrZi9vcXQxY1B5b1gKak4xSDlscmJKVG91dkYrb1krN3IvVjNXTzE4b0J2VEpRZXNxWkJZMzZwdi9kMmN6SEhlbDJRVkNxYnZqcjdSKwpTeTBHbU9ESFZvY0Y0NnpZV3JBNnV4dENqcmlTNEl4cGtMK3VZQ25DSEd6Y3hIS3ZCYVFtRUE9PQotLS0tLUVORCBSU0EgUFJJVkFURSBLRVktLS0tLQo=";
+
+/// Throwaway HS256 secret for the compatibility fixtures, from `openssl rand -base64 32`.
+const COMPAT_HS256_SECRET_BASE64: &str = "hxgI8KLDOOq7UPbm1hxD3fGnyzt9pUZBePUobSz2lgg=";
+
+/// Tokens issued by jwt-simple 0.11.9 through `Token::new` and `Token::encode`,
+/// as `atticusadm make-token` does, with the keys above: subject `compat`, expiry
+/// 4102444800 (2100-01-01), and the permissions checked in
+/// [`test_tokens_from_jwt_simple_0_11`]. The `*_BOUND` tokens carry the issuer
+/// [`COMPAT_ISSUER`] and the audience [`COMPAT_AUDIENCE`].
+const COMPAT_RS256_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3OTY5NzYyNDcsImV4cCI6NDEwMjQ0NDgwMCwibmJmIjoxNzk2OTc2MjQ3LCJzdWIiOiJjb21wYXQiLCJodHRwczovL2p3dC5hdHRpYy5ycy92MSI6eyJjYWNoZXMiOnsiY2FjaGUtcnciOnsiciI6MSwidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJ0ZWFtLSoiOnsiciI6MSwidyI6MSwiZCI6MSwiY2MiOjF9LCJhZG1pbi0qIjp7ImNyIjoxLCJjcSI6MSwiY2QiOjF9fX19.hV2iqEeH1DVgni6e_dx1paGIHiIunGOu5gRWV_tKBGLPenq6g5Og4j0Bl4S83Hfs7NSW6iCh0hqHHav8sOBrYwyd10DzyjK6cddl78vdRFkzdHAe-CQLjHikV6fSga9B2PpGS7QiKcXUMwqzigX8QjYTfbqbYGEu50qXhx8PLY2tX4fOesXDYAL3OHsPHZF_kzCoT-WCS2wd03-4Ygj-6sql1Sba1dz3mhvKAcwOgmExFNrLGEhdUw1EIXSgDV1UhZ9xBY2ZuAciQNcwIFMObxMBMBa1JLBWFdXkxFZ968Gnyr8h1ask6N7qagx1A1y4LqTQR7wp1Q8-FtRsN4qLuQ";
+const COMPAT_RS256_TOKEN_BOUND: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3OTY5NzYyNDgsImV4cCI6NDEwMjQ0NDgwMCwibmJmIjoxNzk2OTc2MjQ4LCJpc3MiOiJodHRwczovL2NhY2hlLmV4YW1wbGUuY29tIiwic3ViIjoiY29tcGF0IiwiYXVkIjpbImF0dGljdXMiXSwiaHR0cHM6Ly9qd3QuYXR0aWMucnMvdjEiOnsiY2FjaGVzIjp7ImNhY2hlLXJ3Ijp7InIiOjEsInciOjF9LCJjYWNoZS1ybyI6eyJyIjoxfSwidGVhbS0qIjp7InIiOjEsInciOjEsImQiOjEsImNjIjoxfSwiYWRtaW4tKiI6eyJjciI6MSwiY3EiOjEsImNkIjoxfX19fQ.Rxlmj1mU8z5DX56vh_n-bZdHYR_M907pqszdb_XXlSP-AyMAHRRyggdXlaiIJ-tliF_HQioCNBf2vYwt7vyWKInjRezzQaCT4HUsfxyt2opp7YtZZVD8an4Z5-VfLUeT_19SYUSfKLlsF0KeOAQPxDyplRCIeESNNv3ophgQ5RD_63iuZow0y53ekJgv6b7XLNYfyPTuKbiB2r5QWNATu1eCoEYn3VrJN2lT41SvkwKY5y-SCt4vYX-qKz54IsecRzP2i9k0u2PirCEbatXo6ah7mLnINx2jskhyb6YuJDaix_c_OpqRXfiBhxB_IYgQIttFcs_yBuIfaCywX6BWTA";
+const COMPAT_HS256_TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3OTY5NzYyNDgsImV4cCI6NDEwMjQ0NDgwMCwibmJmIjoxNzk2OTc2MjQ4LCJzdWIiOiJjb21wYXQiLCJodHRwczovL2p3dC5hdHRpYy5ycy92MSI6eyJjYWNoZXMiOnsiY2FjaGUtcnciOnsiciI6MSwidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJ0ZWFtLSoiOnsiciI6MSwidyI6MSwiZCI6MSwiY2MiOjF9LCJhZG1pbi0qIjp7ImNyIjoxLCJjcSI6MSwiY2QiOjF9fX19.MlMqczP2m2WhQHNr7Jf77WOO2ySN0KQ-VtblgN4mUn0";
+const COMPAT_HS256_TOKEN_BOUND: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3OTY5NzYyNDgsImV4cCI6NDEwMjQ0NDgwMCwibmJmIjoxNzk2OTc2MjQ4LCJpc3MiOiJodHRwczovL2NhY2hlLmV4YW1wbGUuY29tIiwic3ViIjoiY29tcGF0IiwiYXVkIjpbImF0dGljdXMiXSwiaHR0cHM6Ly9qd3QuYXR0aWMucnMvdjEiOnsiY2FjaGVzIjp7ImNhY2hlLXJ3Ijp7InIiOjEsInciOjF9LCJjYWNoZS1ybyI6eyJyIjoxfSwidGVhbS0qIjp7InIiOjEsInciOjEsImQiOjEsImNjIjoxfSwiYWRtaW4tKiI6eyJjciI6MSwiY3EiOjEsImNkIjoxfX19fQ.y8TJ-MzL1XUYM_yeBb9zQkPwhxefCvE3g_2rBGk-hLM";
+
+const COMPAT_ISSUER: &str = "https://cache.example.com";
+const COMPAT_AUDIENCE: &str = "atticus";
+
+/// Tokens issued by an earlier jwt-simple must stay valid across upgrades.
+#[test]
+fn test_tokens_from_jwt_simple_0_11() {
+    let rs256_key = decode_token_rs256_secret_base64(COMPAT_RS256_SECRET_BASE64).unwrap();
+    let rs256_pubkey = rs256_key.public_key();
+    let hs256_key = decode_token_hs256_secret_base64(COMPAT_HS256_SECRET_BASE64).unwrap();
+    let issuer = Some(COMPAT_ISSUER.to_string());
+    let audiences = Some([COMPAT_AUDIENCE.to_string()].into());
+
+    let cases = [
+        (
+            COMPAT_RS256_TOKEN,
+            SignatureType::RS256(Box::new(rs256_key.clone())),
+            false,
+        ),
+        (
+            COMPAT_RS256_TOKEN,
+            SignatureType::RS256PubkeyOnly(rs256_pubkey.clone()),
+            false,
+        ),
+        (
+            COMPAT_RS256_TOKEN_BOUND,
+            SignatureType::RS256(Box::new(rs256_key)),
+            true,
+        ),
+        (
+            COMPAT_RS256_TOKEN_BOUND,
+            SignatureType::RS256PubkeyOnly(rs256_pubkey),
+            true,
+        ),
+        (
+            COMPAT_HS256_TOKEN,
+            SignatureType::HS256(hs256_key.clone()),
+            false,
+        ),
+        (
+            COMPAT_HS256_TOKEN_BOUND,
+            SignatureType::HS256(hs256_key),
+            true,
+        ),
+    ];
+
+    for (i, (encoded, key, bound)) in cases.iter().enumerate() {
+        let token = if *bound {
+            Token::from_jwt(encoded, key, &issuer, &audiences).unwrap()
+        } else {
+            verify(encoded, key).unwrap()
+        };
+
+        assert_eq!(token.sub(), Some("compat"), "case {i}");
+        assert_eq!(token.expires_at(), Some(4102444800), "case {i}");
+        assert!(token.issued_at().is_some(), "case {i}");
+        assert_eq!(token.not_before(), token.issued_at(), "case {i}");
+        assert_eq!(token.jwt_id(), None, "case {i}");
+        assert_eq!(
+            token.0.issuer,
+            bound.then(|| COMPAT_ISSUER.to_string()),
+            "case {i}"
+        );
+
+        let perm = |name: &str| token.get_permission_for_cache(&cache!(name));
+        let rw = perm("cache-rw");
+        assert!(
+            rw.pull && rw.push && !rw.delete && !rw.create_cache,
+            "case {i}"
+        );
+        let ro = perm("cache-ro");
+        assert!(ro.pull && !ro.push && !ro.delete, "case {i}");
+        let team = perm("team-a");
+        assert!(
+            team.pull && team.push && team.delete && team.create_cache,
+            "case {i}"
+        );
+        assert!(!team.configure_cache && !team.destroy_cache, "case {i}");
+        let admin = perm("admin-a");
+        assert!(
+            admin.configure_cache && admin.configure_cache_retention,
+            "case {i}"
+        );
+        assert!(
+            admin.destroy_cache && !admin.pull && !admin.push,
+            "case {i}"
+        );
+        assert!(!perm("other").can_discover(), "case {i}");
+    }
+
+    // The bound tokens are still checked against the issuer and audience.
+    let hs256_key =
+        SignatureType::HS256(decode_token_hs256_secret_base64(COMPAT_HS256_SECRET_BASE64).unwrap());
+    assert_jwt_error!(
+        Token::from_jwt(COMPAT_HS256_TOKEN, &hs256_key, &issuer, &None),
+        JWTError::RequiredIssuerMissing
+    );
+    assert_jwt_error!(
+        Token::from_jwt(
+            COMPAT_HS256_TOKEN_BOUND,
+            &hs256_key,
+            &None,
+            &Some(["other".to_string()].into())
+        ),
+        JWTError::RequiredAudienceMismatch
+    );
 }

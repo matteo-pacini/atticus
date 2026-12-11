@@ -194,7 +194,7 @@ async fn rs256_server_rejects_hs256_tokens() {
 
     let public_pem = rs256_keypair().public_key().to_pem().unwrap();
     for key in [
-        HS256Key::from_bytes(b"any secret"),
+        HS256Key::from_bytes(b"any attacker secret"),
         HS256Key::from_bytes(public_pem.as_bytes()),
     ] {
         let token = pull_token_signed_with("private", &SignatureType::HS256(key));
