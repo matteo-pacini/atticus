@@ -68,6 +68,9 @@ xdg = "3.0.0"
 zeroize = "1.9.0"
 rsa = "0.10.0-rc.18"
 tempfile = { version = "3", optional = true }
+google-cloud-storage = "1.22.0"
+google-cloud-auth = "1.19.0"
+google-cloud-gax = "1.15.0"
 
 [dependencies.async-compression]
 version = "0.4.25"

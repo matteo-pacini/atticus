@@ -19,7 +19,7 @@ use crate::access::{
     decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
 };
 use crate::narinfo::Compression as NixCompression;
-use crate::storage::{LocalStorageConfig, S3StorageConfig};
+use crate::storage::{GcsStorageConfig, LocalStorageConfig, S3StorageConfig};
 
 /// Application prefix in XDG base directories.
 ///
@@ -261,6 +261,7 @@ impl Config {
         let storage = match &self.storage {
             StorageConfig::Local(config) => config.unknown_keys(),
             StorageConfig::S3(config) => config.unknown_keys(),
+            StorageConfig::Gcs(config) => config.unknown_keys(),
         };
         let tables = [
             ("database", keys(&self.database.unknown)),
@@ -338,6 +339,10 @@ pub enum StorageConfig {
     /// S3 storage.
     #[serde(rename = "s3")]
     S3(S3StorageConfig),
+
+    /// Google Cloud Storage.
+    #[serde(rename = "gcs")]
+    Gcs(GcsStorageConfig),
 }
 
 /// Data chunking.

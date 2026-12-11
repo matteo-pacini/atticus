@@ -262,9 +262,9 @@ jobs:
       matrix:
         include:
           - set: nixpkgs
-            checks: basic-sqlite-local basic-sqlite-garage basic-postgres-local basic-postgres-garage https module-aliases
+            checks: basic-sqlite-local basic-sqlite-garage basic-sqlite-gcs basic-postgres-local basic-postgres-garage basic-postgres-gcs https module-aliases
           - set: nixpkgs-stable
-            checks: stable-basic-sqlite-local stable-basic-sqlite-garage stable-basic-postgres-local stable-basic-postgres-garage stable-https
+            checks: stable-basic-sqlite-local stable-basic-sqlite-garage stable-basic-sqlite-gcs stable-basic-postgres-local stable-basic-postgres-garage stable-basic-postgres-gcs stable-https
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

@@ -136,6 +136,66 @@ let
         server.wait_for_open_port(9000)
       '';
     };
+    gcs = let
+      testbench = pkgs.callPackage ../gcs-testbench.nix { };
+
+      # A throwaway service account key, generated at build time so that no key
+      # is committed. The testbench accepts any token and does not verify
+      # signed URL signatures, so the key only has to be well-formed.
+      serviceAccountKey = pkgs.runCommand "attic-test-gcs-key.json" {
+        nativeBuildInputs = [ pkgs.openssl pkgs.jq ];
+      } ''
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out key.pem
+        jq -n --rawfile key key.pem '{
+          type: "service_account",
+          project_id: "test",
+          private_key_id: "0000000000000000000000000000000000000000",
+          private_key: $key,
+          client_email: "atticd@test.iam.gserviceaccount.com",
+          client_id: "000000000000000000000",
+          token_uri: "https://oauth2.googleapis.com/token",
+          universe_domain: "googleapis.com"
+        }' >$out
+      '';
+    in {
+      server = {
+        systemd.services.gcs-testbench = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            # The SDK sends a `Host` header without the port for custom
+            # endpoints, and the testbench builds resumable upload URLs from
+            # it, so the JSON API has to listen on port 80.
+            ExecStart = "${lib.getExe testbench} --bind=0.0.0.0:80";
+            DynamicUser = true;
+            AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+          };
+        };
+
+        networking.firewall.allowedTCPPorts = [ 80 8888 ];
+
+        services.atticusd.settings = {
+          storage = {
+            type = "gcs";
+            # Signed download URLs point here too, so the client must reach it.
+            endpoint = "http://server";
+            grpc-endpoint = "http://server:8888";
+            bucket = "attic";
+            credentials-file = "${serviceAccountKey}";
+          };
+        };
+      };
+      testScript = ''
+        server.wait_for_unit("gcs-testbench.service")
+        server.wait_for_open_port(80)
+        server.succeed(
+            "curl -sf 'http://127.0.0.1/start_grpc?port=8888'",
+            "curl -sf -X POST -H 'Content-Type: application/json' -d '{\"name\": \"attic\"}' 'http://127.0.0.1/storage/v1/b?project=test'"
+        )
+        server.wait_for_open_port(8888)
+
+        server.wait_for_unit("atticd.service")
+      '';
+    };
   };
 in {
   options = {
@@ -144,7 +204,7 @@ in {
       default = "sqlite";
     };
     storage = lib.mkOption {
-      type = types.enum [ "local" "garage" ];
+      type = types.enum [ "local" "garage" "gcs" ];
       default = "local";
     };
   };
@@ -280,6 +340,21 @@ in {
           client.succeed("curl -sL --fail-with-body http://server:8080/test/nix-cache-info")
           client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
 
+      ${lib.optionalString (config.storage == "gcs") ''
+      with subtest("Check that the chunks are stored in the bucket"):
+          import json
+          listing = json.loads(server.succeed("curl -sf http://127.0.0.1/storage/v1/b/attic/o"))
+          assert listing.get("items"), f"The bucket is empty: {listing}"
+
+      with subtest("Check that a single-chunk NAR is served by a signed URL redirect"):
+          status, location = client.succeed(
+              f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' http://server:8080/test/nar/{test_file_hash}.nar"
+          ).split(" ", 1)
+          assert status == "307", f"Expected a redirect, got {status}"
+          assert location.startswith("http://server/attic/") and "X-Goog-Signature=" in location, f"Unexpected redirect: {location}"
+          client.succeed(f"curl -sfL -o /dev/null http://server:8080/test/nar/{test_file_hash}.nar")
+      ''}
+
       with subtest("Check that we can trigger garbage collection"):
           test_file_hash = test_file.removeprefix("/nix/store/")[:32]
           client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
@@ -293,6 +368,14 @@ in {
           files = server.succeed("find /var/lib/atticd/storage -type f ! -name 'VERSION'")
           print(f"Remaining files: {files}")
           assert files.strip() == "", "Some files remain after GC: " + files
+      ''}
+
+      ${lib.optionalString (config.storage == "gcs") ''
+      with subtest("Check that all chunks are actually deleted after GC"):
+          listing = json.loads(server.succeed("curl -sf http://127.0.0.1/storage/v1/b/attic/o"))
+          names = [o["name"] for o in listing.get("items", [])]
+          print(f"Remaining objects: {names}")
+          assert names == [], f"Some objects remain after GC: {names}"
       ''}
 
       with subtest("Check that we can include the upload info in the payload"):

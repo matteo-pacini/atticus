@@ -57,7 +57,7 @@ use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
-use storage::{LocalBackend, S3Backend, StorageBackendImpl};
+use storage::{GcsBackend, LocalBackend, S3Backend, StorageBackendImpl};
 
 type State = Arc<StateInner>;
 type RequestState = Arc<RequestStateInner>;
@@ -128,6 +128,10 @@ impl StateInner {
                     StorageConfig::S3(s3_config) => {
                         let s3 = S3Backend::new(s3_config.clone()).await?;
                         Ok(Arc::new(s3.into()))
+                    }
+                    StorageConfig::Gcs(gcs_config) => {
+                        let gcs = GcsBackend::new(gcs_config.clone()).await?;
+                        Ok(Arc::new(gcs.into()))
                     }
                 }
             })
