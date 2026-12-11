@@ -407,6 +407,7 @@ in {
     };
 
     testScript = ''
+      import base64
       import json
       import time
 
@@ -610,6 +611,86 @@ in {
           server.wait_for_open_port(8080)
       ''}
 
+      def bearer_curl(jwt, url):
+          return f"curl -sL --fail-with-body -H 'Authorization: Bearer {jwt}' {url}"
+
+      def make_victim_token(note):
+          return server.succeed(f"${cmd.atticusadm} make-token --sub 'e2e-victim' --validity '1 month' --pull 'test' --push 'test' --note '{note}' </dev/null").strip()
+
+      def list_tokens(args):
+          return json.loads(server.succeed(f"${cmd.atticusadm} list-tokens --json {args} </dev/null"))
+
+      def jwt_claims(jwt):
+          payload = jwt.split(".")[1]
+          return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+      cache_info_url = "http://server:8080/test/nix-cache-info"
+
+      with subtest("Check that a revoked subject loses access to a private cache"):
+          victim_old_jwt = make_victim_token("victim-old")
+          victim_old_jti = jwt_claims(victim_old_jwt)["jti"]
+          client.succeed(f"atticus login victim-old http://server:8080 {victim_old_jwt}")
+          client.succeed(bearer_curl(victim_old_jwt, cache_info_url))
+
+          active = list_tokens("--sub e2e-victim")
+          assert [t["jti"] for t in active] == [victim_old_jti], f"unexpected active tokens: {active}"
+
+          client.succeed("${makeTestDerivation} victim.nix")
+          victim_file = client.succeed("nix-build --no-out-link victim.nix").strip()
+          client.succeed("${makeTestDerivation} victim-pull.nix")
+          victim_pull_file = client.succeed("nix-build --no-out-link victim-pull.nix").strip()
+          client.succeed(f"atticus push test {victim_pull_file}")
+          client.succeed(f"nix-store --delete {victim_pull_file}")
+
+          # Before the revocation: `atticus use` fetches the cache config,
+          # which the revoked token could no longer do.
+          client.succeed("atticus use victim-old:test")
+
+          server.succeed("${cmd.atticusadm} revoke-token --sub 'e2e-victim' --reason 'e2e' </dev/null")
+          client.wait_until_fails(bearer_curl(victim_old_jwt, cache_info_url), timeout=30)
+
+          push_output = client.fail(f"atticus push victim-old:test {victim_file} 2>&1")
+          assert "Unauthorized" in push_output, f"push with a revoked token did not fail as unauthorized: {push_output}"
+
+          # A zero negative TTL keeps Nix from caching the failed lookup as a
+          # miss, which would also fail the pull with the readonly token.
+          client.fail(f"nix-store --option narinfo-cache-negative-ttl 0 -r {victim_pull_file}")
+          client.succeed("atticus use readonly:test")
+          client.succeed(f"nix-store --option narinfo-cache-negative-ttl 0 -r {victim_pull_file}")
+
+          client.succeed(bearer_curl(readonly_token, cache_info_url))
+
+          revoked = list_tokens("--status revoked")
+          assert [(t["jti"], t["revoked_via"]["scope"]) for t in revoked] == [(victim_old_jti, "sub")], f"unexpected revoked tokens: {revoked}"
+
+      with subtest("Check that a re-issued token for a revoked subject works"):
+          victim_jwt = make_victim_token("victim")
+          victim_jti = jwt_claims(victim_jwt)["jti"]
+          client.succeed(f"atticus login victim http://server:8080 {victim_jwt}")
+          client.succeed(f"atticus push victim:test {victim_file}")
+
+          statuses = {t["jti"]: t["status"] for t in list_tokens("--sub e2e-victim --status all")}
+          assert statuses == {victim_old_jti: "revoked", victim_jti: "active"}, f"unexpected statuses: {statuses}"
+
+      with subtest("Check that a token can be revoked by its JWT ID"):
+          victim3_jwt = make_victim_token("victim3")
+          client.succeed(f"atticus login victim3 http://server:8080 {victim3_jwt}")
+          client.succeed(bearer_curl(victim3_jwt, cache_info_url))
+
+          victim3_jti = [t["jti"] for t in list_tokens("--sub e2e-victim") if t["note"] == "victim3"]
+          assert victim3_jti == [jwt_claims(victim3_jwt)["jti"]], f"unexpected victim3 JWT IDs: {victim3_jti}"
+          server.succeed(f"${cmd.atticusadm} revoke-token --jti {victim3_jti[0][:8]} </dev/null")
+
+          client.wait_until_fails(bearer_curl(victim3_jwt, cache_info_url), timeout=30)
+          client.succeed(bearer_curl(victim_jwt, cache_info_url))
+
+          revoked = {t["jti"]: t["revoked_via"]["scope"] for t in list_tokens("--sub e2e-victim --status revoked")}
+          assert revoked == {victim_old_jti: "sub", victim3_jti[0]: "jti"}, f"unexpected revoked tokens: {revoked}"
+
+      with subtest("Check that the deprecated atticd-atticadm wrapper still works and warns"):
+          output = server.succeed(". /etc/atticusd.env && export ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 && atticd-atticadm revoke-token --dry-run --sub 'e2e-victim' </dev/null 2>&1")
+          assert "atticd-atticadm is deprecated" in output, f"no deprecation warning: {output}"
+
       with subtest("Check that we can make the cache public"):
           client.fail("curl -sL --fail-with-body http://server:8080/test/nix-cache-info")
           client.fail(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
@@ -714,6 +795,20 @@ in {
           output = client.fail(f"atticus pin test other {absent} 2>&1")
           assert "NoSuchObject" in output, output
           assert client.succeed("atticus pin --list test").strip() == f"keep -> {pinned_root}"
+
+      with subtest("Check that a revoked token is anonymous on a public cache"):
+          client.succeed(bearer_curl(victim_old_jwt, cache_info_url))
+          client.succeed(bearer_curl(victim_old_jwt, f"http://server:8080/test/{test_file_hash}.narinfo"))
+          # A valid token would also get both 200s above. The 403 is the
+          # decisive check: the token has lost its push permission, and the
+          # request was served as anonymous rather than refused.
+          missing_paths_body = json.dumps({"cache": "test", "store_path_hashes": [test_file_hash]})
+          status = client.succeed(
+              f"curl -sL -o /dev/null -w '%{{http_code}}' -X POST -H 'Content-Type: application/json' "
+              f"-H 'Authorization: Bearer {victim_old_jwt}' -d '{missing_paths_body}' "
+              "http://server:8080/_api/v1/get-missing-paths"
+          ).strip()
+          assert status == "403", f"get-missing-paths with a revoked token returned {status}"
 
       with subtest("Check that garbage collection keeps pinned closures"):
           test_file_hash = test_file.removeprefix("/nix/store/")[:32]
