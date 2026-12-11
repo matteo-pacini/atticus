@@ -270,3 +270,26 @@ fn test_fingerprint_without_store_dir_does_not_panic() {
         assert!(fingerprint.starts_with(b"1;"));
     }
 }
+
+#[test]
+fn test_round_trip_without_references() {
+    let keypair = NixKeypair::generate("test-cache-1").unwrap();
+    let mut narinfo = leaf_narinfo(
+        "/nix/store/xcp9cav49dmsjbwdjlmkjxj10gkpx553-hello-2.10",
+        vec![],
+    );
+    narinfo.deriver = Some("vvb4wxmnjixmrkhmj2xb75z62hrr41i7-hello-2.10.drv".to_string());
+    narinfo.sign(&keypair);
+
+    let serialized = narinfo.to_string().unwrap();
+    assert!(serialized.contains("\nReferences: \n"), "{serialized}");
+
+    let reparsed = NarInfo::from_str(&serialized).expect("Could not re-parse serialized narinfo");
+    assert!(reparsed.references.is_empty(), "{:?}", reparsed.references);
+    assert_eq!(narinfo.deriver, reparsed.deriver);
+    assert_eq!(narinfo.signature(), reparsed.signature());
+    keypair
+        .to_public_key()
+        .verify(&reparsed.fingerprint(), reparsed.signature().unwrap())
+        .expect("Signature does not verify after a round trip");
+}

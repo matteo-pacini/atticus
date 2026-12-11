@@ -47,6 +47,12 @@ impl<'de> Deserializer<'de> {
         Ok(())
     }
 
+    /// Skips spaces and tabs, but never a line terminator, so an empty value
+    /// does not run into the next line.
+    fn consume_inline_whitespace(&mut self) {
+        self.input = self.input.trim_start_matches([' ', '\t']);
+    }
+
     fn peek_until_eol(&mut self) -> Result<&'de str> {
         match self.input.find(['\r', '\n']) {
             Some(idx) => Ok(&self.input[..idx]),
@@ -176,7 +182,7 @@ impl<'de> MapAccess<'de> for Deserializer<'de> {
             return Err(Error::ExpectedColon);
         }
 
-        self.consume_whitespace()?;
+        self.consume_inline_whitespace();
 
         seed.deserialize(&mut ValueDeserializer(self))
     }
