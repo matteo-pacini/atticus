@@ -92,7 +92,9 @@ let
       );
   }
   // lib.optionalAttrs (cfg.environmentFile != null) {
-    EnvironmentFile = cfg.environmentFile;
+    # toString, not the path itself: nixpkgs renders a path value in a unit by
+    # interpolating it, which copies the secret file into the Nix store.
+    EnvironmentFile = toString cfg.environmentFile;
   };
 
   unitProperties = lib.concatLists (
