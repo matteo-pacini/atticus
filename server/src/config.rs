@@ -12,12 +12,14 @@ use attic_token::SignatureType;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, de, de::IgnoredAny};
 use xdg::BaseDirectories;
+use zeroize::Zeroizing;
 
 use crate::access::strength::{KeyStrength, check_key_strength};
 use crate::access::{
     HS256Key, RS256KeyPair, RS256PublicKey, decode_token_hs256_secret_base64,
     decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
 };
+use crate::cache_keyring::{RawKek, parse_kek};
 use crate::narinfo::Compression as NixCompression;
 use crate::storage::{LocalStorageConfig, S3StorageConfig};
 
@@ -69,6 +71,13 @@ const ENV_DATABASE_URL: &str = "ATTICUS_SERVER_DATABASE_URL";
 
 /// Deprecated name of [`ENV_DATABASE_URL`].
 const ENV_DATABASE_URL_DEPRECATED: &str = "ATTIC_SERVER_DATABASE_URL";
+
+/// Environment variable storing the base64-encoded current cache key encryption key.
+pub(crate) const ENV_CACHE_KEK_BASE64: &str = "ATTICUS_SERVER_CACHE_KEK_BASE64";
+
+/// Environment variable storing the path of a file holding the base64-encoded current cache
+/// key encryption key.
+pub(crate) const ENV_CACHE_KEK_FILE: &str = "ATTICUS_SERVER_CACHE_KEK_FILE";
 
 /// Unrecognized keys of a configuration table, collected with `#[serde(flatten)]`.
 ///
@@ -158,6 +167,11 @@ pub struct Config {
     #[serde(rename = "garbage-collection")]
     #[serde(default = "Default::default")]
     pub garbage_collection: GarbageCollectionConfig,
+
+    /// Encryption of cache signing keys at rest.
+    #[serde(rename = "cache-key-encryption")]
+    #[serde(default = "Default::default")]
+    pub cache_key_encryption: CacheKeyEncryptionConfig,
 
     /// JSON Web Token.
     // No `default` here: serde deserializes a missing field through `Option`'s impl, so a
@@ -291,6 +305,61 @@ impl From<JWTSigningConfig> for SignatureType {
             JWTSigningConfig::HS256SignAndVerify(key) => Self::HS256(key),
         }
     }
+}
+
+/// Configuration of the encryption of cache signing keys at rest.
+///
+/// This holds only what the configuration file sets. The keys may also come from the
+/// environment or from systemd credentials; [`CacheKeyring::load`] combines them.
+///
+/// [`CacheKeyring::load`]: crate::cache_keyring::CacheKeyring::load
+#[derive(Clone, Default, Deserialize, derive_more::Debug)]
+#[serde(try_from = "CacheKeyEncryptionConfigToml")]
+pub struct CacheKeyEncryptionConfig {
+    /// Absolute path of a file holding the current key encryption key.
+    pub kek_file: Option<PathBuf>,
+
+    /// The current key encryption key, given inline, decoded.
+    #[debug(skip)]
+    pub kek_base64: Option<RawKek>,
+
+    /// Absolute paths of files holding previous key encryption keys, which only decrypt.
+    pub previous_kek_files: Vec<PathBuf>,
+
+    /// Whether to refuse cache signing keys that are stored unencrypted.
+    pub require_encrypted: bool,
+
+    /// Whether storing cache signing keys unencrypted, without any key encryption key, is
+    /// intended.
+    pub allow_plaintext: bool,
+}
+
+/// The `[cache-key-encryption]` table as written in the configuration file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheKeyEncryptionConfigToml {
+    /// See [`CacheKeyEncryptionConfig::kek_file`].
+    #[serde(rename = "kek-file")]
+    kek_file: Option<PathBuf>,
+
+    /// The base64 encoding of [`CacheKeyEncryptionConfig::kek_base64`].
+    #[serde(rename = "kek-base64")]
+    kek_base64: Option<String>,
+
+    /// See [`CacheKeyEncryptionConfig::previous_kek_files`].
+    #[serde(rename = "previous-kek-files")]
+    #[serde(default = "Vec::new")]
+    previous_kek_files: Vec<PathBuf>,
+
+    /// See [`CacheKeyEncryptionConfig::require_encrypted`].
+    #[serde(rename = "require-encrypted")]
+    #[serde(default)]
+    require_encrypted: bool,
+
+    /// See [`CacheKeyEncryptionConfig::allow_plaintext`].
+    #[serde(rename = "allow-plaintext")]
+    #[serde(default)]
+    allow_plaintext: bool,
 }
 
 /// Database connection configuration.
@@ -665,6 +734,49 @@ impl TryFrom<Option<JWTConfigToml>> for JWTConfig {
             token_bound_audiences,
             signing_config,
             unknown,
+        })
+    }
+}
+
+impl TryFrom<CacheKeyEncryptionConfigToml> for CacheKeyEncryptionConfig {
+    type Error = String;
+
+    /// Checks the shape of the table only: it reads no file, so that a configuration can be
+    /// checked where the keys are not available.
+    fn try_from(toml: CacheKeyEncryptionConfigToml) -> Result<Self, String> {
+        if toml.kek_file.is_some() && toml.kek_base64.is_some() {
+            return Err("kek-file and kek-base64 are both set; set at most one".to_string());
+        }
+
+        let relative = toml
+            .kek_file
+            .iter()
+            .chain(&toml.previous_kek_files)
+            .find(|path| !path.is_absolute());
+        if let Some(path) = relative {
+            return Err(format!(
+                "key encryption key files must be absolute paths, but {path:?} is not"
+            ));
+        }
+
+        let kek_base64 = toml
+            .kek_base64
+            .map(|encoded| {
+                let encoded = Zeroizing::new(encoded);
+                parse_kek(&encoded).ok_or_else(|| {
+                    "kek-base64 is not the base64 encoding of exactly 32 bytes; \
+                    generate a key with `openssl rand -base64 32`"
+                        .to_string()
+                })
+            })
+            .transpose()?;
+
+        Ok(Self {
+            kek_file: toml.kek_file,
+            kek_base64,
+            previous_kek_files: toml.previous_kek_files,
+            require_encrypted: toml.require_encrypted,
+            allow_plaintext: toml.allow_plaintext,
         })
     }
 }

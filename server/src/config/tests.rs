@@ -1119,3 +1119,152 @@ fn test_check_jwt_key_strength_hs256() {
     let warning = check_jwt_key_strength(&config(b"atticus-check-config-dummy-key!!")).unwrap();
     assert_eq!(warning, None);
 }
+
+/// The base64 of 32 bytes of 0x01.
+const KEK_BASE64: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+/// The base configuration with `table` as its `[cache-key-encryption]` table.
+fn config_with_cache_key_encryption(table: &str) -> String {
+    format!(
+        "{}\n[cache-key-encryption]\n{table}\n",
+        config_with_storage(LOCAL_STORAGE)
+    )
+}
+
+#[test]
+fn test_cache_key_encryption() {
+    let config = load_config_from_str(&config_with_storage(LOCAL_STORAGE)).unwrap();
+    let cke = config.cache_key_encryption;
+    assert!(cke.kek_file.is_none() && cke.kek_base64.is_none());
+    assert!(cke.previous_kek_files.is_empty());
+    assert!(!cke.require_encrypted && !cke.allow_plaintext);
+
+    let config = load_config_from_str(&config_with_cache_key_encryption(
+        r#"
+        kek-file = "/run/keys/kek"
+        previous-kek-files = ["/run/keys/old1", "/run/keys/old2"]
+        require-encrypted = true
+        "#,
+    ))
+    .unwrap();
+    let cke = config.cache_key_encryption;
+    assert_eq!(cke.kek_file.as_deref(), Some(Path::new("/run/keys/kek")));
+    assert!(cke.kek_base64.is_none());
+    assert_eq!(
+        cke.previous_kek_files,
+        [PathBuf::from("/run/keys/old1"), "/run/keys/old2".into()]
+    );
+    assert!(cke.require_encrypted && !cke.allow_plaintext);
+
+    let config = load_config_from_str(&config_with_cache_key_encryption(&format!(
+        "kek-base64 = \"  {KEK_BASE64}\\n\"\nallow-plaintext = true"
+    )))
+    .unwrap();
+    let cke = config.cache_key_encryption;
+    assert_eq!(cke.kek_base64.as_deref(), Some(&[1u8; 32]));
+    assert!(!cke.require_encrypted && cke.allow_plaintext);
+
+    // Only previous keys, with the current one expected from elsewhere.
+    let config = load_config_from_str(&config_with_cache_key_encryption(
+        r#"previous-kek-files = ["/run/keys/old"]"#,
+    ))
+    .unwrap();
+    assert!(config.cache_key_encryption.kek_file.is_none());
+
+    let config = load_config_from_str(&config_with_cache_key_encryption("")).unwrap();
+    assert!(config.cache_key_encryption.previous_kek_files.is_empty());
+}
+
+#[test]
+fn test_cache_key_encryption_debug_hides_the_key() {
+    let config = load_config_from_str(&config_with_cache_key_encryption(&format!(
+        "kek-base64 = \"{KEK_BASE64}\""
+    )))
+    .unwrap();
+
+    for debug in [
+        format!("{:?}", config.cache_key_encryption),
+        format!("{config:?}"),
+    ] {
+        assert!(!debug.contains(KEK_BASE64), "{debug}");
+        assert!(!debug.contains("1, 1, 1"), "{debug}");
+    }
+}
+
+#[test]
+fn test_invalid_cache_key_encryption_is_rejected() {
+    let short = BASE64_STANDARD.encode([1; 31]);
+    let cases = [
+        (
+            format!("kek-file = \"/run/keys/kek\"\nkek-base64 = \"{KEK_BASE64}\""),
+            "kek-file and kek-base64 are both set",
+        ),
+        (
+            r#"kek-file = "keys/kek""#.to_string(),
+            r#"absolute paths, but "keys/kek""#,
+        ),
+        (r#"kek-file = """#.to_string(), "absolute paths"),
+        (
+            r#"previous-kek-files = ["/run/keys/old", "old2"]"#.to_string(),
+            r#"absolute paths, but "old2""#,
+        ),
+        (
+            format!("kek-base64 = \"{short}\""),
+            "kek-base64 is not the base64 encoding of exactly 32 bytes",
+        ),
+        (
+            r#"kek-base64 = "not base64!""#.to_string(),
+            "kek-base64 is not the base64 encoding of exactly 32 bytes",
+        ),
+        (
+            r#"kek-base64 = """#.to_string(),
+            "kek-base64 is not the base64 encoding of exactly 32 bytes",
+        ),
+        (r#"kek_file = "/run/keys/kek""#.to_string(), "unknown field"),
+        (
+            r#"previous-kek-file = "/run/keys/old""#.to_string(),
+            "unknown field",
+        ),
+        (r#"require-encrypted = "yes""#.to_string(), "invalid type"),
+        (r#"allow-plaintext = 1"#.to_string(), "invalid type"),
+    ];
+
+    for (table, expected) in cases {
+        let toml = config_with_cache_key_encryption(&table);
+        assert_rejected(&toml, expected);
+        if let Err(e) = load_config_from_str(&toml) {
+            assert!(!format!("{e:#}").contains(&short));
+        }
+    }
+}
+
+#[test]
+fn test_template_cache_key_encryption_block_is_valid() {
+    let template = include_str!("../config-template.toml")
+        .replace("%database_url%", "sqlite::memory:")
+        .replace("%storage_path%", "/var/lib/atticus/storage")
+        .replace(
+            r#"token-rs256-secret-base64 = "%token_rs256_secret_base64%""#,
+            &format!(r#"token-hs256-secret-base64 = "{HS256_SECRET_BASE64}""#),
+        );
+
+    let uncommented = [
+        "[cache-key-encryption]",
+        "kek-file",
+        "previous-kek-files",
+        "require-encrypted",
+        "allow-plaintext",
+    ];
+    let template: String = template
+        .lines()
+        .map(|line| match line.strip_prefix('#') {
+            Some(rest) if uncommented.iter().any(|key| rest.starts_with(key)) => rest,
+            _ => line,
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    assert!(template.contains("\n[cache-key-encryption]\n"));
+
+    let config = load_config_from_str(&template).unwrap();
+    assert!(config.cache_key_encryption.kek_file.is_some());
+}
