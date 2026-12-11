@@ -43,6 +43,7 @@ use toml::{Table, Value};
 use uuid::Uuid;
 
 use crate::access::{CachePermission, RS256KeyPair, SignatureType, Token};
+use crate::cache_keyring::CacheKeyring;
 use crate::config::{Config, JWTSigningConfig};
 use crate::database::entity::Json as DbJson;
 use crate::database::entity::cache::{self, Entity as Cache};
@@ -203,7 +204,9 @@ impl TestServerBuilder {
             }
         }
 
-        let state = StateInner::new(config).await;
+        let keyring = CacheKeyring::load(&config.cache_key_encryption, |_| None)
+            .expect("invalid cache key encryption configuration");
+        let state = StateInner::new(config, keyring.map(Arc::new)).await;
         let db = state.database().await.expect("failed to open database");
         Migrator::up(db, None).await.expect("migrations failed");
         state.storage().await.expect("failed to open storage");

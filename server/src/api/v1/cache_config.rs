@@ -9,7 +9,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::instrument;
 
 use crate::database::entity::Json as DbJson;
-use crate::database::entity::cache::{self, Entity as Cache};
+use crate::database::entity::cache::{self, Entity as Cache, seal_keypair};
 use crate::error::{ErrorKind, ServerError, ServerResult};
 use crate::{RequestState, State};
 use attic::api::v1::cache_config::{
@@ -33,7 +33,9 @@ pub(crate) async fn get_cache_config(
         })
         .await?;
 
-    let public_key = cache.keypair()?.export_public_key();
+    let public_key = cache
+        .decrypt_keypair(state.keyring(), state.require_encrypted())?
+        .export_public_key();
 
     let retention_period_config = if let Some(period) = cache.retention_period {
         RetentionPeriodConfig::Period(period as u32)
@@ -82,7 +84,7 @@ pub(crate) async fn configure_cache(
             KeypairConfig::Generate => NixKeypair::generate(cache_name.as_str())?,
             KeypairConfig::Keypair(k) => k,
         };
-        update.keypair = Set(keypair.export_keypair());
+        update.keypair = Set(seal_keypair(state.keyring(), &cache.name, &keypair)?);
         modified = true;
     }
 
@@ -204,7 +206,11 @@ pub(crate) async fn create_cache(
 
     let num_inserted = Cache::insert(cache::ActiveModel {
         name: Set(cache_name.to_string()),
-        keypair: Set(keypair.export_keypair()),
+        keypair: Set(seal_keypair(
+            state.keyring(),
+            cache_name.as_str(),
+            &keypair,
+        )?),
         is_public: Set(payload.is_public),
         store_dir: Set(payload.store_dir),
         priority: Set(payload.priority),
