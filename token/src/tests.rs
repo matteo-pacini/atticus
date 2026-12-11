@@ -633,7 +633,6 @@ fn test_decode_rs256_pubkey() {
 }
 
 #[test]
-#[ignore = "Token::new panics when the expiry is before the Unix epoch"]
 fn test_new_with_expiry_before_epoch() {
     let key = hs256(b"secret");
     let exp = DateTime::from_timestamp(-3600, 0).unwrap();
