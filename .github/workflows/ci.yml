@@ -8,9 +8,11 @@ on:
   push:
     branches: [main]
 
+# One group per PR, and one per pushed branch: a newer push to main cancels
+# the superseded main run, so only the newest main commit gets a full run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
