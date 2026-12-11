@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use sea_orm::entity::prelude::*;
-use sea_orm::query::QuerySelect;
+use sea_orm::query::{QueryOrder, QuerySelect};
 use sea_orm::sea_query::{LockBehavior, LockType, Query};
 use sea_orm::{ConnectionTrait, ExprTrait, FromQueryResult};
 use tokio::sync::Semaphore;
@@ -230,6 +230,7 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
 
     let orphan_chunks: Vec<chunk::Model> = Chunk::find()
         .filter(chunk::Column::State.eq(ChunkState::Deleted))
+        .order_by_asc(chunk::Column::Id)
         .limit(orphan_chunk_limit)
         .all(db)
         .await?;
@@ -246,7 +247,11 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
             let delete_limit = delete_limit.clone();
             async move {
                 let permit = delete_limit.acquire().await?;
-                storage.delete_file_db(&chunk.remote_file.0).await?;
+                match storage.delete_file_db(&chunk.remote_file.0).await {
+                    // Already gone: the row can be removed all the same.
+                    Err(e) if e.is_storage_not_found() => {}
+                    result => result?,
+                }
                 drop(permit);
                 Result::<_, anyhow::Error>::Ok(chunk.id)
             }
