@@ -191,13 +191,12 @@ async fn test_access_errors_with_discovery_permission() {
 }
 
 #[tokio::test]
-#[ignore = "an invalid store path hash supplied by the client maps to 500 instead of a 4xx"]
 async fn test_invalid_store_path_hash_is_client_error() {
     let error = AtticError::InvalidStorePathHash {
         hash: "!!!!".to_string(),
         reason: "Hash is of invalid length",
     };
     let (status, body) = respond(error.into()).await;
-    assert!(status.is_client_error(), "got {status}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "InvalidStorePathHash");
 }

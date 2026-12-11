@@ -410,7 +410,6 @@ async fn test_unknown_paths_are_not_found() {
 }
 
 #[tokio::test]
-#[ignore = "an invalid store path hash in the URL returns 500 instead of a 4xx"]
 async fn test_invalid_store_path_hash_is_client_error() {
     let server = TestServer::new().await;
     server.create_cache("demo", false).await;
@@ -421,7 +420,7 @@ async fn test_invalid_store_path_hash_is_client_error() {
         "/demo/nar/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.nar",
     ] {
         let res = server.get(uri, Some(&token)).await;
-        assert!(res.status().is_client_error(), "{uri}: {}", res.status());
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri}");
     }
 }
 
