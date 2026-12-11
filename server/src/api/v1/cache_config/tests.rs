@@ -1,10 +1,12 @@
 use axum::body::Body;
 use axum::http::{Method, Response, StatusCode};
-use sea_orm::EntityTrait;
+use chrono::Utc;
+use sea_orm::{EntityTrait, Set};
 use serde_json::{Value, json};
 
 use crate::database::entity::object::Entity as Object;
 use crate::testing::{TestServer, body_json, body_string};
+use attic::api::v1::cache_config::ListCachesResponse;
 use attic::signing::NixKeypair;
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
@@ -458,4 +460,47 @@ async fn public_cache_anonymous_access() {
     let res = configure(&server, "demo", None, json!({ "priority": 1 })).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert_eq!(destroy(&server, "demo", None).await, StatusCode::FORBIDDEN);
+}
+
+/// Returns the cache names listed for `token`, asserting a 200.
+async fn list(server: &TestServer, token: Option<&str>) -> Vec<String> {
+    let res = server.get("/_api/v1/cache-config", token).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: ListCachesResponse = body_json(res).await;
+    body.caches
+}
+
+/// The list holds only the non-deleted caches the caller may discover, by
+/// the same rule as the other cache endpoints.
+#[tokio::test]
+async fn list_shows_only_discoverable_caches() {
+    let server = TestServer::new().await;
+    server.create_cache("public", true).await;
+    server.create_cache("team-a", false).await;
+    server.create_cache("team-b", false).await;
+    server.create_cache("private", false).await;
+    for (name, is_public) in [("deleted-public", true), ("team-deleted", false)] {
+        server
+            .seed_cache(name, |c| {
+                c.is_public = Set(is_public);
+                c.deleted_at = Set(Some(Utc::now()));
+            })
+            .await;
+    }
+
+    let team_pull = server.token("team-*", |p| p.pull = true);
+    let push_only = server.token("private", |p| p.push = true);
+    let no_permission = server.token("*", |_| {});
+
+    assert_eq!(list(&server, None).await, ["public"]);
+    assert_eq!(list(&server, Some(&no_permission)).await, ["public"]);
+    assert_eq!(
+        list(&server, Some(&team_pull)).await,
+        ["public", "team-a", "team-b"]
+    );
+    assert_eq!(list(&server, Some(&push_only)).await, ["private", "public"]);
+    assert_eq!(
+        list(&server, Some(&server.admin_token())).await,
+        ["private", "public", "team-a", "team-b"]
+    );
 }
