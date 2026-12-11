@@ -64,6 +64,7 @@ console-subscriber = "0.5.0"
 xdg = "3.0.0"
 zeroize = "1.9.0"
 rsa = "0.10.0-rc.18"
+tempfile = { version = "3", optional = true }
 
 [dependencies.async-compression]
 version = "0.4.25"
@@ -112,3 +113,11 @@ features = [
   "signal",
   "sync",
 ]
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[features]
+# In-process test harness (`attic_server::testing`) for other crates' tests.
+testing = ["dep:tempfile"]

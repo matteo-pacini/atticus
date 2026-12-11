@@ -1,6 +1,8 @@
 //! HTTP API.
 
 mod binary_cache;
+#[cfg(test)]
+mod tests;
 mod v1;
 
 use axum::{Router, response::Html, routing::get};
