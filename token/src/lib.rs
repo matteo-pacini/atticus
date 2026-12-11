@@ -91,10 +91,15 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{DateTime, Utc};
 use displaydoc::Display;
 use indexmap::IndexMap;
-use jwt_simple::prelude::{Duration, RSAKeyPairLike, RSAPublicKeyLike, VerificationOptions};
+use jwt_simple::prelude::{
+    Duration, MLDSAKeyPairLike, MLDSAPublicKeyLike, RSAKeyPairLike, RSAPublicKeyLike,
+    VerificationOptions,
+};
 pub use jwt_simple::{
     JWTError,
-    algorithms::{HS256Key, MACLike, RS256KeyPair, RS256PublicKey},
+    algorithms::{
+        HS256Key, MACLike, MLDSA44KeyPair, MLDSA44PublicKey, RS256KeyPair, RS256PublicKey,
+    },
     claims::{Claims, JWTClaims},
     prelude::UnixTimeStamp,
 };
@@ -234,8 +239,26 @@ pub enum Error {
     /// Failure decoding the base64 layer of the base64 encoded PEM
     Utf8Error(std::str::Utf8Error),
 
-    /// Pubkey-only JWT authentication cannot create signed JWTs
-    PubkeyOnlyCannotCreateToken,
+    /// HS256 has no public key: its shared secret both signs and verifies
+    Hs256HasNoPublicKey,
+
+    /// This RS256 key is not a PEM key. RS256 takes the base64 of an RSA key in PEM, as OpenSSL writes it.
+    Rs256KeyNotPem,
+
+    /// This is a PEM key. ML-DSA-44 takes the base64 of a raw 32-byte seed (private key) or 1312-byte public key, not PEM; any 32 random bytes are a seed, e.g. from `openssl rand -base64 32`.
+    MlDsaKeyIsPem,
+
+    /// The ML-DSA-44 secret is {len} bytes; it must be the raw 32-byte seed. Generate one with `openssl rand -base64 32`; from an OpenSSL key file in DER, take its last 32 bytes (`tail -c 32`).
+    MlDsaSeedLength {
+        /// Length of the decoded secret in bytes.
+        len: usize,
+    },
+
+    /// The ML-DSA-44 public key is {len} bytes; ML-DSA-44 public keys are 1312 bytes (an ML-DSA-65 key is 1952). From OpenSSL's DER output, take its last 1312 bytes (`tail -c 1312`).
+    MlDsaPublicKeyLength {
+        /// Length of the decoded public key in bytes.
+        len: usize,
+    },
 
     /// The HS256 secret is empty
     EmptyHs256Secret,
@@ -246,38 +269,144 @@ pub enum Error {
         len: usize,
     },
 
-    /// The RS256 key is {bits} bits; keys shorter than 2048 bits are refused. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
+    /// The RS256 key is {bits} bits; keys shorter than 2048 bits are refused. RS256 is deprecated: instead of a new RSA key, switch to ML-DSA-44 or HS256. Replacing the key invalidates every token issued with the old one.
     WeakRs256Key {
         /// Bit length of the RSA modulus.
         bits: usize,
     },
 
-    /// The RS256 key is {bits} bits; keys longer than 4096 bits are not supported. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
+    /// The RS256 key is {bits} bits; keys longer than 4096 bits are not supported. RS256 is deprecated: instead of a new RSA key, switch to ML-DSA-44 or HS256. Replacing the key invalidates every token issued with the old one.
     UnsupportedRs256KeySize {
         /// Bit length of the RSA modulus.
         bits: usize,
     },
 
-    /// The RS256 key's public exponent is not 65537, the only one supported. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
+    /// The RS256 key's public exponent is not 65537, the only one supported. RS256 is deprecated: instead of a new RSA key, switch to ML-DSA-44 or HS256. Replacing the key invalidates every token issued with the old one.
     UnsupportedRs256Exponent,
 }
 
-/// The supported JWT signature types.
-pub enum SignatureType {
-    HS256(HS256Key),
-    RS256(Box<RS256KeyPair>),
-    RS256PubkeyOnly(RS256PublicKey),
+/// A JWT signature algorithm that Atticus accepts.
+///
+/// It deserializes from `hs256`, `rs256` or `ml-dsa-44`, never from a JOSE
+/// name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+pub enum Algorithm {
+    /// HMAC with SHA-256, keyed with a shared secret.
+    #[serde(rename = "hs256")]
+    Hs256,
+
+    /// RSASSA-PKCS1-v1_5 with SHA-256. Deprecated: see
+    /// [`Algorithm::is_deprecated`].
+    #[serde(rename = "rs256")]
+    Rs256,
+
+    /// ML-DSA-44 (FIPS 204), as JOSE defines it in RFC 9964.
+    #[serde(rename = "ml-dsa-44")]
+    MlDsa44,
+}
+
+impl Algorithm {
+    /// Returns the JOSE `alg` header value: `HS256`, `RS256` or `ML-DSA-44`.
+    pub const fn jose_name(self) -> &'static str {
+        match self {
+            Self::Hs256 => "HS256",
+            Self::Rs256 => "RS256",
+            Self::MlDsa44 => "ML-DSA-44",
+        }
+    }
+
+    /// Returns whether the algorithm is deprecated and will be refused in a
+    /// future version. Only RS256 is.
+    pub const fn is_deprecated(self) -> bool {
+        matches!(self, Self::Rs256)
+    }
+}
+
+/// A key that signs tokens, and therefore also verifies them.
+///
+/// Build one with [`decode_secret_base64`]. An ML-DSA-44 key pair built that
+/// way carries its key ID, so the tokens it signs have a `kid` header.
+#[derive(Clone, Debug)]
+pub enum SigningKey {
+    /// An HS256 shared secret.
+    Hs256(HS256Key),
+
+    /// An RS256 key pair.
+    Rs256(Box<RS256KeyPair>),
+
+    /// An ML-DSA-44 key pair.
+    MlDsa44(Box<MLDSA44KeyPair>),
+}
+
+/// A key that only verifies tokens. HS256's verifier is the shared secret.
+///
+/// Build one with [`decode_pubkey_base64`] or [`SigningKey::verifying_key`].
+#[derive(Clone, Debug)]
+pub enum VerifyingKey {
+    /// An HS256 shared secret.
+    Hs256(HS256Key),
+
+    /// An RS256 public key.
+    Rs256(RS256PublicKey),
+
+    /// An ML-DSA-44 public key.
+    MlDsa44(MLDSA44PublicKey),
+}
+
+impl SigningKey {
+    /// Returns the algorithm of the key.
+    pub fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Hs256(_) => Algorithm::Hs256,
+            Self::Rs256(_) => Algorithm::Rs256,
+            Self::MlDsa44(_) => Algorithm::MlDsa44,
+        }
+    }
+
+    /// Returns the key that verifies this key's tokens.
+    pub fn verifying_key(&self) -> VerifyingKey {
+        match self {
+            Self::Hs256(key) => VerifyingKey::Hs256(key.clone()),
+            Self::Rs256(key) => VerifyingKey::Rs256(key.public_key()),
+            Self::MlDsa44(key) => VerifyingKey::MlDsa44(key.public_key()),
+        }
+    }
+}
+
+impl VerifyingKey {
+    /// Returns the algorithm of the key.
+    pub fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Hs256(_) => Algorithm::Hs256,
+            Self::Rs256(_) => Algorithm::Rs256,
+            Self::MlDsa44(_) => Algorithm::MlDsa44,
+        }
+    }
+
+    /// Returns the key ID that tokens of this key carry as `kid`: the RFC 7638
+    /// thumbprint of an ML-DSA-44 public key (RFC 9964, section 6), and `None`
+    /// for HS256 and RS256, whose tokens have no `kid`.
+    pub fn key_id(&self) -> Option<&str> {
+        match self {
+            Self::MlDsa44(key) => key.key_id().as_deref(),
+            Self::Hs256(_) | Self::Rs256(_) => None,
+        }
+    }
 }
 
 impl Token {
     /// Verifies and decodes a token.
+    ///
+    /// The token must be signed with the algorithm of `key`, and be at most
+    /// [`MAX_TOKEN_LENGTH`] bytes long. An ML-DSA-44 token must carry the key's
+    /// key ID as `kid`.
     pub fn from_jwt(
         token: &str,
-        signature_type: &SignatureType,
+        key: &VerifyingKey,
         maybe_bound_issuer: &Option<String>,
         maybe_bound_audiences: &Option<HashSet<String>>,
     ) -> Result<Self> {
-        let opts = VerificationOptions {
+        let mut opts = VerificationOptions {
             reject_before: None,
             accept_future: false,
             required_subject: None,
@@ -292,28 +421,25 @@ impl Token {
             allowed_audiences: maybe_bound_audiences.to_owned(),
             time_tolerance: None,
             max_validity: None,
-            max_token_length: None,
+            max_token_length: Some(MAX_TOKEN_LENGTH),
             max_header_length: None,
             artificial_time: None,
         };
 
-        match signature_type {
-            SignatureType::HS256(key) => key
-                .verify_token(token, Some(opts))
-                .map_err(Error::TokenError)
-                .map(Token),
-            SignatureType::RS256(key) => {
-                let public_key = key.public_key();
-                public_key
-                    .verify_token(token, Some(opts))
-                    .map_err(Error::TokenError)
-                    .map(Token)
+        match key {
+            VerifyingKey::Hs256(key) => key.verify_token(token, Some(opts)),
+            VerifyingKey::Rs256(key) => key.verify_token(token, Some(opts)),
+            VerifyingKey::MlDsa44(key) => {
+                // Atticus has signed every ML-DSA-44 token with a kid, so one
+                // without is foreign. A key with no key ID requires its
+                // thumbprint, so the kid is required either way.
+                opts.required_key_id =
+                    Some(key.key_id().clone().unwrap_or_else(|| key.jwk_thumbprint()));
+                key.verify_token(token, Some(opts))
             }
-            SignatureType::RS256PubkeyOnly(key) => key
-                .verify_token(token, Some(opts))
-                .map_err(Error::TokenError)
-                .map(Token),
         }
+        .map_err(Error::TokenError)
+        .map(Token)
     }
 
     /// Creates a new token with an expiration timestamp.
@@ -346,9 +472,12 @@ impl Token {
     }
 
     /// Encodes the token.
+    ///
+    /// An ML-DSA-44 token carries the key ID of `key`, if it has one, as `kid`:
+    /// see [`SigningKey`].
     pub fn encode(
         &self,
-        signature_type: &SignatureType,
+        key: &SigningKey,
         maybe_bound_issuer: &Option<String>,
         maybe_bound_audiences: &Option<HashSet<String>>,
     ) -> Result<String> {
@@ -361,11 +490,12 @@ impl Token {
             token = token.with_audiences(audiences.to_owned());
         }
 
-        match signature_type {
-            SignatureType::HS256(key) => key.authenticate(token).map_err(Error::TokenError),
-            SignatureType::RS256(key) => key.sign(token).map_err(Error::TokenError),
-            SignatureType::RS256PubkeyOnly(_) => Err(Error::PubkeyOnlyCannotCreateToken),
+        match key {
+            SigningKey::Hs256(key) => key.authenticate(token),
+            SigningKey::Rs256(key) => key.sign(token),
+            SigningKey::MlDsa44(key) => key.sign(token),
         }
+        .map_err(Error::TokenError)
     }
 
     /// Returns the subject of the token.
@@ -535,4 +665,98 @@ pub fn decode_token_rs256_pubkey_base64(s: &str) -> Result<RS256PublicKey> {
     let pubkey = RS256PublicKey::from_pem(pubkey).map_err(Error::TokenError)?;
 
     Ok(pubkey)
+}
+
+/// The longest token accepted, in bytes.
+///
+/// It leaves room for an ML-DSA-44 token with a few hundred cache patterns,
+/// far more than Nix can send: libcurl drops a netrc password of 4096 bytes
+/// or more.
+pub const MAX_TOKEN_LENGTH: usize = 16 * 1024;
+
+/// The length of an ML-DSA-44 seed, the private key, in bytes (RFC 9964,
+/// section 4).
+const ML_DSA_44_SEED_LEN: usize = 32;
+
+/// The length of an encoded ML-DSA-44 public key, in bytes (FIPS 204).
+const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+
+/// Decodes the base64-encoded secret of a key that signs tokens.
+///
+/// - HS256: the raw shared secret, as [`decode_token_hs256_secret_base64`].
+/// - RS256: an RSA private key in PEM, as [`decode_token_rs256_secret_base64`].
+/// - ML-DSA-44: the raw 32-byte seed. The key pair carries its key ID (see
+///   [`VerifyingKey::key_id`]).
+///
+/// Fails with an error that says what the key should be if it does not fit
+/// the algorithm. An HS256 secret and an ML-DSA-44 seed cannot be told apart.
+pub fn decode_secret_base64(alg: Algorithm, s: &str) -> Result<SigningKey> {
+    match alg {
+        Algorithm::Hs256 => decode_token_hs256_secret_base64(s).map(SigningKey::Hs256),
+        Algorithm::Rs256 => {
+            require_pem(s)?;
+            decode_token_rs256_secret_base64(s).map(|key| SigningKey::Rs256(Box::new(key)))
+        }
+        Algorithm::MlDsa44 => {
+            let seed = decode_ml_dsa_base64(s)?;
+            if seed.len() != ML_DSA_44_SEED_LEN {
+                return Err(Error::MlDsaSeedLength { len: seed.len() });
+            }
+            let key = MLDSA44KeyPair::from_bytes(&seed).map_err(Error::TokenError)?;
+            let kid = key.jwk_thumbprint();
+            Ok(SigningKey::MlDsa44(Box::new(key.with_key_id(&kid))))
+        }
+    }
+}
+
+/// Decodes the base64-encoded public key of a key that only verifies tokens.
+///
+/// - HS256: fails, as HS256 has no public key.
+/// - RS256: an RSA public key in PEM, as [`decode_token_rs256_pubkey_base64`].
+/// - ML-DSA-44: the raw 1312-byte public key. The key carries its key ID (see
+///   [`VerifyingKey::key_id`]).
+///
+/// Fails with an error that says what the key should be if it does not fit
+/// the algorithm.
+pub fn decode_pubkey_base64(alg: Algorithm, s: &str) -> Result<VerifyingKey> {
+    match alg {
+        Algorithm::Hs256 => Err(Error::Hs256HasNoPublicKey),
+        Algorithm::Rs256 => {
+            require_pem(s)?;
+            decode_token_rs256_pubkey_base64(s).map(VerifyingKey::Rs256)
+        }
+        Algorithm::MlDsa44 => {
+            let raw = decode_ml_dsa_base64(s)?;
+            if raw.len() != ML_DSA_44_PUBLIC_KEY_LEN {
+                return Err(Error::MlDsaPublicKeyLength { len: raw.len() });
+            }
+            let key = MLDSA44PublicKey::from_bytes(&raw).map_err(Error::TokenError)?;
+            let kid = key.jwk_thumbprint();
+            Ok(VerifyingKey::MlDsa44(key.with_key_id(&kid)))
+        }
+    }
+}
+
+/// Returns whether decoded key material is PEM.
+fn is_pem(decoded: &[u8]) -> bool {
+    decoded.trim_ascii_start().starts_with(b"-----BEGIN ")
+}
+
+/// Refuses base64 that does not decode to PEM, for RS256.
+fn require_pem(s: &str) -> Result<()> {
+    let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
+    if is_pem(&decoded) {
+        Ok(())
+    } else {
+        Err(Error::Rs256KeyNotPem)
+    }
+}
+
+/// Decodes base64 ML-DSA key material, refusing PEM.
+fn decode_ml_dsa_base64(s: &str) -> Result<Vec<u8>> {
+    let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
+    if is_pem(&decoded) {
+        return Err(Error::MlDsaKeyIsPem);
+    }
+    Ok(decoded)
 }

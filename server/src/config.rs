@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_compression::Level as CompressionLevel;
-use attic_token::SignatureType;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use sea_orm::ConnectOptions;
 use serde::{Deserialize, de, de::IgnoredAny};
@@ -20,8 +19,9 @@ use zeroize::Zeroizing;
 
 use crate::access::strength::{KeyStrength, check_key_strength};
 use crate::access::{
-    HS256Key, RS256KeyPair, RS256PublicKey, decode_token_hs256_secret_base64,
-    decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
+    HS256Key, RS256KeyPair, RS256PublicKey, SigningKey, VerifyingKey,
+    decode_token_hs256_secret_base64, decode_token_rs256_pubkey_base64,
+    decode_token_rs256_secret_base64,
 };
 use crate::cache_keyring::{RawKek, parse_kek};
 use crate::database::postgres_tls::postgres_tls_warning;
@@ -324,25 +324,25 @@ pub(crate) fn keys(unknown: &UnknownKeys) -> Vec<String> {
 }
 
 impl JWTSigningConfig {
-    /// Returns a [`SignatureType`] that verifies the tokens this configuration accepts.
+    /// Returns a [`VerifyingKey`] that verifies the tokens this configuration accepts.
     ///
     /// For an RS256 key pair it holds only the public key, so verifying does not need a copy
     /// of the private key.
-    pub fn verifier(&self) -> SignatureType {
+    pub fn verifier(&self) -> VerifyingKey {
         match self {
-            Self::RS256VerifyOnly(key) => SignatureType::RS256PubkeyOnly(key.clone()),
-            Self::RS256SignAndVerify(key) => SignatureType::RS256PubkeyOnly(key.public_key()),
-            Self::HS256SignAndVerify(key) => SignatureType::HS256(key.clone()),
+            Self::RS256VerifyOnly(key) => VerifyingKey::Rs256(key.clone()),
+            Self::RS256SignAndVerify(key) => VerifyingKey::Rs256(key.public_key()),
+            Self::HS256SignAndVerify(key) => VerifyingKey::Hs256(key.clone()),
         }
     }
-}
 
-impl From<JWTSigningConfig> for SignatureType {
-    fn from(value: JWTSigningConfig) -> Self {
-        match value {
-            JWTSigningConfig::RS256VerifyOnly(key) => Self::RS256PubkeyOnly(key),
-            JWTSigningConfig::RS256SignAndVerify(key) => Self::RS256(key),
-            JWTSigningConfig::HS256SignAndVerify(key) => Self::HS256(key),
+    /// Returns the key that signs tokens, or `None` if the configuration can
+    /// only verify them.
+    pub fn signer(&self) -> Option<SigningKey> {
+        match self {
+            Self::RS256VerifyOnly(_) => None,
+            Self::RS256SignAndVerify(key) => Some(SigningKey::Rs256(key.clone())),
+            Self::HS256SignAndVerify(key) => Some(SigningKey::Hs256(key.clone())),
         }
     }
 }

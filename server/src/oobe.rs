@@ -20,7 +20,7 @@ use rand::CryptoRng;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
-use crate::access::{HS256Key, SignatureType, Token};
+use crate::access::{HS256Key, SigningKey, Token};
 use crate::config;
 use attic::cache::CacheNamePattern;
 
@@ -87,7 +87,7 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
         perm.destroy_cache = true;
 
         let key = HS256Key::from_bytes(&hs256_secret);
-        token.encode(&SignatureType::HS256(key), &None, &None)?
+        token.encode(&SigningKey::Hs256(key), &None, &None)?
     };
 
     eprintln!();

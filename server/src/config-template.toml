@@ -281,7 +281,6 @@ token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 # environment variable.
 #
 # Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
-# Keys of 2048 to 3071 bits print a warning. Keys shorter than 2048 or
-# longer than 4096 bits, or with a public exponent other than 65537, are
-# refused.
+# Keys shorter than 2048 or longer than 4096 bits, or with a public
+# exponent other than 65537, are refused.
 #token-rs256-secret-base64 = ""

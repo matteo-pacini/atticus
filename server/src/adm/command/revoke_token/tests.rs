@@ -9,7 +9,7 @@ use crate::command::tests::{T0, at, migrated_db};
 use attic_server::database::entity::Json;
 use attic_server::database::entity::issued_token;
 use attic_server::database::revocation::RevocationTarget;
-use attic_token::HS256Key;
+use attic_token::{Algorithm, HS256Key, SigningKey, decode_secret_base64};
 
 const SECRET: &[u8] = b"revoke-token test secret";
 
@@ -18,16 +18,24 @@ fn parse(args: &[&str]) -> Result<RevokeToken, clap::Error> {
     Opts::try_parse_from(argv).map(|opts| opts.command.into_revoke_token().unwrap())
 }
 
-fn signature_type() -> SignatureType {
-    SignatureType::HS256(HS256Key::from_bytes(SECRET))
+fn signing_key() -> SigningKey {
+    SigningKey::Hs256(HS256Key::from_bytes(SECRET))
+}
+
+fn verifier() -> VerifyingKey {
+    signing_key().verifying_key()
 }
 
 fn mint(sub: &str, exp: DateTime<Utc>, jti: Option<&str>) -> String {
+    mint_with(&signing_key(), sub, exp, jti)
+}
+
+fn mint_with(key: &SigningKey, sub: &str, exp: DateTime<Utc>, jti: Option<&str>) -> String {
     let mut token = Token::new(sub.to_string(), &exp);
     if let Some(jti) = jti {
         token.set_jwt_id(jti.to_string());
     }
-    token.encode(&signature_type(), &None, &None).unwrap()
+    token.encode(key, &None, &None).unwrap()
 }
 
 #[test]
@@ -143,9 +151,28 @@ fn revokes_a_valid_token_by_its_jti() {
     let jwt = mint("alice", exp, Some("0b6f6e4c-1111"));
 
     assert_eq!(
-        token_revocation(&jwt, &signature_type(), &None, &None).unwrap(),
+        token_revocation(&jwt, &verifier(), &None, &None).unwrap(),
         Some(Revocation::JwtId {
             jti: "0b6f6e4c-1111".to_string(),
+            expires_at: Some(exp.timestamp()),
+        })
+    );
+}
+
+#[test]
+fn revokes_an_ml_dsa_44_token_by_its_jti() {
+    let key = decode_secret_base64(
+        Algorithm::MlDsa44,
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    )
+    .unwrap();
+    let exp = Utc::now() + ChronoDuration::hours(1);
+    let jwt = mint_with(&key, "alice", exp, Some("0b6f6e4c-2222"));
+
+    assert_eq!(
+        token_revocation(&jwt, &key.verifying_key(), &None, &None).unwrap(),
+        Some(Revocation::JwtId {
+            jti: "0b6f6e4c-2222".to_string(),
             expires_at: Some(exp.timestamp()),
         })
     );
@@ -160,7 +187,7 @@ fn an_expired_token_needs_no_revocation() {
     );
 
     assert_eq!(
-        token_revocation(&jwt, &signature_type(), &None, &None).unwrap(),
+        token_revocation(&jwt, &verifier(), &None, &None).unwrap(),
         None
     );
 }
@@ -169,7 +196,7 @@ fn an_expired_token_needs_no_revocation() {
 fn a_token_without_jti_is_refused_with_the_sub_command() {
     let jwt = mint("it's alice", Utc::now() + ChronoDuration::hours(1), None);
 
-    let error = token_revocation(&jwt, &signature_type(), &None, &None).unwrap_err();
+    let error = token_revocation(&jwt, &verifier(), &None, &None).unwrap_err();
     assert!(
         error
             .to_string()
@@ -181,7 +208,7 @@ fn a_token_without_jti_is_refused_with_the_sub_command() {
 #[test]
 fn a_token_for_another_server_is_refused() {
     let jwt = mint("alice", Utc::now() + ChronoDuration::hours(1), Some("x"));
-    let other = SignatureType::HS256(HS256Key::from_bytes(b"another secret"));
+    let other = VerifyingKey::Hs256(HS256Key::from_bytes(b"another secret"));
 
     let error = token_revocation(&jwt, &other, &None, &None).unwrap_err();
     assert!(

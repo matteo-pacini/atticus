@@ -12,7 +12,7 @@ use rsa::pkcs1::der::{Decode, pem};
 use rsa::pkcs1::{RsaPrivateKeyRef, RsaPublicKeyRef};
 use rsa::pkcs8::{PrivateKeyInfoRef, SubjectPublicKeyInfoRef};
 
-use crate::{Error, HS256Key, RS256KeyPair, RS256PublicKey, Result};
+use crate::{Algorithm, Error, HS256Key, RS256KeyPair, RS256PublicKey, Result};
 
 /// Measured strength of a configured JWT key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,12 @@ pub enum KeyStrength {
         /// Length of the secret in bytes, as HMAC-SHA-256 sees it: see
         /// [`KeyStrength::of_hs256`].
         effective_len: usize,
+    },
+
+    /// A key of an algorithm whose keys all have one size, such as ML-DSA-44.
+    Fixed {
+        /// The key's algorithm.
+        alg: Algorithm,
     },
 }
 
@@ -69,21 +75,19 @@ impl KeyStrength {
 /// that is accepted with a warning, and an error for a key that must be
 /// refused. The warning message has no "warning:" prefix.
 ///
-/// - RS256: below 2048 or above 4096 bits is an error; 2048 to 3071 bits
-///   warns to use at least 3072 bits. [`check_rs256_pem`] also refuses a
-///   public exponent other than 65537, which this measure cannot see.
+/// - RS256: below 2048 or above 4096 bits is an error, with advice to move
+///   off RS256, which is deprecated. [`check_rs256_pem`] also refuses a public
+///   exponent other than 65537, which this measure cannot see.
 /// - HS256: an effective length below 32 bytes warns that the secret will be
 ///   refused in a future version. [`crate::decode_token_hs256_secret_base64`]
 ///   also refuses secrets shorter than 12 raw bytes.
+/// - Fixed-size keys: always acceptable.
 pub fn check_key_strength(strength: KeyStrength) -> Result<Option<String>> {
     match strength {
         KeyStrength::Rs256 { bits } if bits < MIN_RS256_BITS => Err(Error::WeakRs256Key { bits }),
         KeyStrength::Rs256 { bits } if bits > MAX_RS256_BITS => {
             Err(Error::UnsupportedRs256KeySize { bits })
         }
-        KeyStrength::Rs256 { bits } if bits < 3072 => Ok(Some(format!(
-            "The RS256 key is {bits} bits. Use a key of at least 3072 bits. {RS256_ADVICE}"
-        ))),
         KeyStrength::Rs256 { .. } => Ok(None),
         KeyStrength::Hs256 { effective_len } if effective_len < 32 => Ok(Some(format!(
             "The HS256 secret is {effective_len} bytes long, not counting trailing zero \
@@ -93,15 +97,9 @@ pub fn check_key_strength(strength: KeyStrength) -> Result<Option<String>> {
              issued with the old one."
         ))),
         KeyStrength::Hs256 { .. } => Ok(None),
+        KeyStrength::Fixed { .. } => Ok(None),
     }
 }
-
-/// What to do about an unsuitable RS256 key. Keep in step with the messages
-/// of [`Error::WeakRs256Key`], [`Error::UnsupportedRs256KeySize`] and
-/// [`Error::UnsupportedRs256Exponent`].
-const RS256_ADVICE: &str = "Generate a new key, e.g. with \
-    `openssl genrsa -traditional 4096 | base64 -w0`. \
-    Replacing the key invalidates every token issued with the old one.";
 
 /// The shortest RS256 modulus accepted, in bits.
 ///

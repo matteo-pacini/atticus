@@ -674,7 +674,7 @@ fn test_rs256_signing_configs() {
     let JWTSigningConfig::RS256SignAndVerify(_) = &config.jwt.signing_config else {
         panic!("expected RS256SignAndVerify");
     };
-    let signer: SignatureType = config.jwt.signing_config.into();
+    let signer = config.jwt.signing_config.signer().unwrap();
 
     let config = load_config_from_str(&config_with_signing(&format!(
         r#"token-rs256-pubkey-base64 = "{}""#,
@@ -684,8 +684,9 @@ fn test_rs256_signing_configs() {
     let JWTSigningConfig::RS256VerifyOnly(_) = &config.jwt.signing_config else {
         panic!("expected RS256VerifyOnly");
     };
-    let verifier: SignatureType = config.jwt.signing_config.into();
-    assert!(matches!(verifier, SignatureType::RS256PubkeyOnly(_)));
+    assert!(config.jwt.signing_config.signer().is_none());
+    let verifier = config.jwt.signing_config.verifier();
+    assert!(matches!(verifier, VerifyingKey::Rs256(_)));
 
     // The two fixtures are one key pair.
     let token = Token::new(
@@ -697,8 +698,10 @@ fn test_rs256_signing_configs() {
     assert_eq!(decoded.sub(), Some("tester"));
 
     let config = load_config_from_str(&config_with_storage(LOCAL_STORAGE)).unwrap();
-    let signature_type: SignatureType = config.jwt.signing_config.into();
-    assert!(matches!(signature_type, SignatureType::HS256(_)));
+    assert!(matches!(
+        config.jwt.signing_config.signer(),
+        Some(SigningKey::Hs256(_))
+    ));
 }
 
 #[test]
@@ -1346,7 +1349,8 @@ fn test_oobe_first_run() {
             config.jwt.signing_config,
             JWTSigningConfig::HS256SignAndVerify(_)
         ));
-        let token = Token::from_jwt(jwt, &config.jwt.signing_config.into(), &None, &None).unwrap();
+        let token =
+            Token::from_jwt(jwt, &config.jwt.signing_config.verifier(), &None, &None).unwrap();
         assert_eq!(token.sub(), Some("root"));
         return;
     }
@@ -1386,12 +1390,7 @@ fn test_check_jwt_key_strength_rs256() {
             JWTSigningConfig::RS256VerifyOnly(pubkey),
         ];
         for config in &configs {
-            let result = check_jwt_key_strength(config);
-            if pem == TEST_ONLY_RSA_2048 {
-                assert!(result.unwrap().unwrap().contains("2048 bits"));
-            } else {
-                assert_eq!(result.unwrap(), None);
-            }
+            assert_eq!(check_jwt_key_strength(config).unwrap(), None);
         }
     }
 }
@@ -1494,10 +1493,10 @@ fn test_config_debug_redacts_secrets() {
     );
 }
 
-/// [`JWTSigningConfig::verifier`] accepts and rejects the same tokens as the full
-/// [`SignatureType`] the configuration converts into.
+/// [`JWTSigningConfig::verifier`] accepts and rejects the same tokens as the verifying key of
+/// the configuration's [`SigningKey`], if it has one.
 #[test]
-fn test_verifier_matches_signature_type() {
+fn test_verifier_matches_signing_key() {
     let hs256 = config_with_storage(LOCAL_STORAGE);
     let rs256_secret = config_with_signing(&format!(
         r#"token-rs256-secret-base64 = "{}""#,
@@ -1520,21 +1519,24 @@ fn test_verifier_matches_signature_type() {
     let audiences = Some(HashSet::from(["a".to_string()]));
     let other_issuer = Some("other".to_string());
 
-    let rs256_signer: SignatureType = load_config_from_str(&rs256_secret)
+    let rs256_signer = load_config_from_str(&rs256_secret)
         .unwrap()
         .jwt
         .signing_config
-        .into();
-    let hs256_signer: SignatureType = load_config_from_str(&hs256)
+        .signer()
+        .unwrap();
+    let hs256_signer = load_config_from_str(&hs256)
         .unwrap()
         .jwt
         .signing_config
-        .into();
-    let other_signer: SignatureType = load_config_from_str(&other_hs256)
+        .signer()
+        .unwrap();
+    let other_signer = load_config_from_str(&other_hs256)
         .unwrap()
         .jwt
         .signing_config
-        .into();
+        .signer()
+        .unwrap();
     let jwts = [
         token.encode(&hs256_signer, &issuer, &audiences).unwrap(),
         token.encode(&rs256_signer, &issuer, &audiences).unwrap(),
@@ -1553,15 +1555,21 @@ fn test_verifier_matches_signature_type() {
         let signing_config = load_config_from_str(config).unwrap().jwt.signing_config;
         let verifier = signing_config.verifier();
         if !matches!(signing_config, JWTSigningConfig::HS256SignAndVerify(_)) {
-            assert!(matches!(verifier, SignatureType::RS256PubkeyOnly(_)));
+            assert!(matches!(verifier, VerifyingKey::Rs256(_)));
         }
-        let full: SignatureType = signing_config.into();
+        let full = signing_config.signer().map(|key| key.verifying_key());
+        assert_eq!(
+            full.is_none(),
+            matches!(signing_config, JWTSigningConfig::RS256VerifyOnly(_))
+        );
 
         for (jwt, expected) in jwts.iter().zip(expected) {
             let by_verifier = Token::from_jwt(jwt, &verifier, &issuer, &audiences);
-            let by_full = Token::from_jwt(jwt, &full, &issuer, &audiences);
             assert_eq!(by_verifier.is_ok(), expected, "{jwt}");
-            assert_eq!(by_full.is_ok(), expected, "{jwt}");
+            if let Some(full) = &full {
+                let by_full = Token::from_jwt(jwt, full, &issuer, &audiences);
+                assert_eq!(by_full.is_ok(), expected, "{jwt}");
+            }
             if let Ok(decoded) = by_verifier {
                 assert_eq!(decoded.sub(), Some("tester"));
             }

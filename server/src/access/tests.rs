@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Duration, Utc};
 use sea_orm::EntityTrait;
 
-use super::{HS256Key, SignatureType, Token};
+use super::{HS256Key, SigningKey, Token};
 use crate::database::entity::object::Entity as Object;
 use crate::testing::{Signing, TestServer, TokenSpec, rs256_keypair};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
@@ -12,13 +12,13 @@ use attic::cache::CacheNamePattern;
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 
-/// Mints a token granting pull on `cache`, signed with `signature_type`.
-fn pull_token_signed_with(cache: &str, signature_type: &SignatureType) -> String {
+/// Mints a token granting pull on `cache`, signed with `key`.
+fn pull_token_signed_with(cache: &str, key: &SigningKey) -> String {
     let mut token = Token::new("intruder".to_string(), &(Utc::now() + Duration::hours(1)));
     token
         .get_or_insert_permission_mut(CacheNamePattern::new(cache.to_string()).unwrap())
         .pull = true;
-    token.encode(signature_type, &None, &None).unwrap()
+    token.encode(key, &None, &None).unwrap()
 }
 
 async fn status_with_authorization(
@@ -71,7 +71,7 @@ async fn basic_auth_password_is_the_token() {
 #[tokio::test]
 async fn foreign_signature_is_treated_as_anonymous() {
     let server = server_with_caches().await;
-    let other_key = SignatureType::HS256(HS256Key::from_bytes(b"some other secret"));
+    let other_key = SigningKey::Hs256(HS256Key::from_bytes(b"some other secret"));
     let token = pull_token_signed_with("*", &other_key);
 
     let res = server.get("/private/nix-cache-info", Some(&token)).await;
@@ -197,7 +197,7 @@ async fn rs256_server_rejects_hs256_tokens() {
         HS256Key::from_bytes(b"any attacker secret"),
         HS256Key::from_bytes(public_pem.as_bytes()),
     ] {
-        let token = pull_token_signed_with("private", &SignatureType::HS256(key));
+        let token = pull_token_signed_with("private", &SigningKey::Hs256(key));
         let res = server.get("/private/nix-cache-info", Some(&token)).await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }

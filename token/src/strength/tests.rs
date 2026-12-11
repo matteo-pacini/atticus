@@ -91,7 +91,6 @@ fn test_rs256_measures_test_keys() {
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Silent,
-    WarnBelow3072,
     TooShort,
     TooLong,
     BadExponent,
@@ -113,7 +112,6 @@ fn outcome(strength: KeyStrength) -> Outcome {
     };
     match check_key_strength(strength) {
         Ok(None) => Outcome::Silent,
-        Ok(Some(msg)) if msg.contains("at least 3072 bits") => Outcome::WarnBelow3072,
         Ok(Some(msg)) => panic!("unexpected warning: {msg}"),
         Err(e) => error_outcome(e, bits),
     }
@@ -135,14 +133,16 @@ fn load_pubkey_outcome(pem: &str, bits: usize) -> Outcome {
     }
 }
 
+/// An accepted RS256 key gets no size warning: its advice would be a new RSA
+/// key, and RS256 is deprecated.
 #[test]
 fn test_rs256_policy_boundaries() {
     let expected = [
         (1023, Outcome::TooShort),
         (1024, Outcome::TooShort),
         (2047, Outcome::TooShort),
-        (2048, Outcome::WarnBelow3072),
-        (3071, Outcome::WarnBelow3072),
+        (2048, Outcome::Silent),
+        (3071, Outcome::Silent),
         (3072, Outcome::Silent),
         (4096, Outcome::Silent),
         (4097, Outcome::TooLong),
@@ -207,27 +207,30 @@ fn test_rs256_unparsable_pem_left_to_jwt_simple() {
     ));
 }
 
+/// The advice every refused RS256 key gets. RS256 is deprecated, so it
+/// points away from RSA rather than to a new RSA key.
+const RS256_ADVICE: &str = "RS256 is deprecated: instead of a new RSA key, switch to \
+    ML-DSA-44 or HS256. Replacing the key invalidates every token issued with the old one.";
+
 #[test]
 fn test_rs256_messages_say_what_to_do() {
     let messages = [
-        check_key_strength(KeyStrength::Rs256 { bits: 2047 })
-            .unwrap_err()
-            .to_string(),
-        check_key_strength(KeyStrength::Rs256 { bits: 4097 })
-            .unwrap_err()
-            .to_string(),
-        Error::UnsupportedRs256Exponent.to_string(),
-        check_key_strength(KeyStrength::Rs256 { bits: 2048 })
-            .unwrap()
-            .unwrap(),
+        check_key_strength(KeyStrength::Rs256 { bits: 2047 }).unwrap_err(),
+        check_key_strength(KeyStrength::Rs256 { bits: 4097 }).unwrap_err(),
+        Error::UnsupportedRs256Exponent,
     ];
-    for msg in &messages {
-        assert!(
-            msg.contains("openssl genrsa -traditional 4096 | base64 -w0"),
-            "{msg}"
-        );
-        assert!(msg.contains("invalidates every token"), "{msg}");
+    for msg in messages.map(|e| e.to_string()) {
+        assert!(msg.ends_with(RS256_ADVICE), "{msg}");
+        assert!(!msg.contains("openssl genrsa"), "{msg}");
     }
+}
+
+#[test]
+fn test_fixed_size_keys_do_not_warn() {
+    let strength = KeyStrength::Fixed {
+        alg: Algorithm::MlDsa44,
+    };
+    assert!(check_key_strength(strength).unwrap().is_none());
 }
 
 fn hs256_effective_len(secret: &[u8]) -> usize {

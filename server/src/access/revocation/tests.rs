@@ -6,6 +6,7 @@ use sea_orm::{ConnectionTrait, Database};
 use sea_orm_migration::MigratorTrait;
 
 use super::*;
+use crate::access::{Algorithm, decode_secret_base64};
 use crate::database::migration::Migrator;
 use crate::database::revocation::{Revocation, RevocationTarget};
 
@@ -120,6 +121,36 @@ async fn jti_revocation_spares_other_tokens_of_the_subject() {
         revocations.check(&token_with_jti("alice", "second"), now),
         TokenStatus::Valid
     );
+}
+
+#[tokio::test]
+async fn ml_dsa_44_token_is_checked_by_its_jti() {
+    let key = decode_secret_base64(
+        Algorithm::MlDsa44,
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    )
+    .unwrap();
+    let jwt = token_with_jti("alice", "ml-dsa-first")
+        .encode(&key, &None, &None)
+        .unwrap();
+    let token = Token::from_jwt(&jwt, &key.verifying_key(), &None, &None).unwrap();
+
+    let db = migrated_db().await;
+    let revocations = Revocations::default();
+    let t0 = Instant::now();
+    revocations.refresh(&db, t0).await.unwrap();
+    assert_eq!(revocations.check(&token, t0), TokenStatus::Valid);
+
+    let revocation = Revocation::JwtId {
+        jti: "ml-dsa-first".to_string(),
+        expires_at: None,
+    };
+    revocation::revoke(&db, &revocation, None, Utc::now())
+        .await
+        .unwrap();
+    let t1 = t0 + REFRESH_INTERVAL;
+    revocations.refresh(&db, t1).await.unwrap();
+    assert_eq!(revocations.check(&token, t1), TokenStatus::Revoked);
 }
 
 #[tokio::test]

@@ -22,7 +22,7 @@ use attic_server::database::registry;
 use attic_server::database::revocation::{
     self, Revocation, Snapshot, cutoff_before, default_cutoff,
 };
-use attic_token::{Error as TokenError, JWTError, SignatureType};
+use attic_token::{Error as TokenError, JWTError, VerifyingKey};
 
 /// Printed on stderr before revoking every token.
 const ALL_WARNING: &str = "\
@@ -120,10 +120,10 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let given_token = match &args.token {
         Some(token) => {
             let jwt = read_jwt(token, std::io::stdin())?;
-            let signature_type = config.jwt.signing_config.into();
+            let verifier = config.jwt.signing_config.verifier();
             match token_revocation(
                 &jwt,
-                &signature_type,
+                &verifier,
                 &config.jwt.token_bound_issuer,
                 &config.jwt.token_bound_audiences,
             )? {
@@ -242,11 +242,11 @@ fn read_jwt(arg: &str, mut stdin: impl Read) -> Result<String> {
 /// Returns the revocation of a single token, or `None` if it has expired.
 fn token_revocation(
     jwt: &str,
-    signature_type: &SignatureType,
+    verifier: &VerifyingKey,
     bound_issuer: &Option<String>,
     bound_audiences: &Option<HashSet<String>>,
 ) -> Result<Option<Revocation>> {
-    let token = match Token::from_jwt(jwt, signature_type, bound_issuer, bound_audiences) {
+    let token = match Token::from_jwt(jwt, verifier, bound_issuer, bound_audiences) {
         Ok(token) => token,
         Err(TokenError::TokenError(e))
             if matches!(e.downcast_ref(), Some(JWTError::TokenHasExpired)) =>
