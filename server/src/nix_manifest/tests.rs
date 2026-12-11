@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -214,6 +216,48 @@ fn test_deserialize_errors() {
         deserialize::<HypotheticalManifest>("StoreDir: /nix/store\nWantMassQuery: 2\n"),
         Err(Error::ExpectedBoolean)
     ));
+}
+
+/// An in-memory log sink for a `tracing_subscriber` fmt layer.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_deserialize_missing_colon_logs_bounded_line() {
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let long_line = format!("StoreDir \u{1b}[31m{}", "x".repeat(10_000));
+    let manifest = format!("{long_line}\nWantMassQuery: 1\nSECRET-NEXT-LINE\n");
+
+    let result = tracing::subscriber::with_default(subscriber, || {
+        deserialize::<HypotheticalManifest>(&manifest)
+    });
+    assert!(matches!(result, Err(Error::ExpectedColon)));
+
+    let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("Manifest line has no colon"), "{output}");
+    assert!(output.contains(r"StoreDir \u{1b}[31mxxx"), "{output}");
+    assert!(!output.contains('\u{1b}'), "{output}");
+    assert!(!output.contains(&"x".repeat(200)), "{output}");
+    assert!(!output.contains("SECRET-NEXT-LINE"), "{output}");
+    assert_eq!(output.lines().count(), 1, "{output}");
 }
 
 #[test]
