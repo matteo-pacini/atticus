@@ -39,6 +39,9 @@ use attic::cache::CacheName;
 use attic::error::AtticResult;
 use attic::nix_store::{NixStore, StorePath, StorePathHash, ValidPathInfo};
 
+#[cfg(test)]
+mod tests;
+
 type JobSender = channel::Sender<ValidPathInfo>;
 type JobReceiver = channel::Receiver<ValidPathInfo>;
 
@@ -452,17 +455,8 @@ impl PushPlan {
                 .upstream_cache_key_names
                 .as_ref()
                 .map_or([].as_slice(), |v| v.as_slice());
-            store_path_map.retain(|_, pi| {
-                for sig in &pi.sigs {
-                    if let Some((name, _)) = sig.split_once(':')
-                        && upstream_cache_key_names.iter().any(|u| name == u)
-                    {
-                        return false;
-                    }
-                }
-
-                true
-            });
+            store_path_map
+                .retain(|_, pi| !is_signed_by_upstream(&pi.sigs, upstream_cache_key_names));
         }
 
         let num_filtered_paths = store_path_map.len();
@@ -636,6 +630,15 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
             other => other,
         }
     }
+}
+
+/// Returns whether any of `sigs` (in `name:signature` form) was made by a key
+/// named in `upstream_cache_key_names`.
+fn is_signed_by_upstream(sigs: &[String], upstream_cache_key_names: &[String]) -> bool {
+    sigs.iter().any(|sig| {
+        sig.split_once(':')
+            .is_some_and(|(name, _)| upstream_cache_key_names.iter().any(|u| name == u))
+    })
 }
 
 // Just the average, no fancy sliding windows that cause wild fluctuations
