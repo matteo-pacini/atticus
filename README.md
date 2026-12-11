@@ -1,7 +1,7 @@
 # Atticus
 
 **Atticus** is a self-hostable, multi-tenant Nix binary cache server.
-It stores data on local disk or in S3-compatible storage, keeps its metadata in SQLite or PostgreSQL, and has support for global deduplication and garbage collection.
+It stores data on local disk, in S3-compatible storage or in Google Cloud Storage, keeps its metadata in SQLite or PostgreSQL, and has support for global deduplication and garbage collection.
 
 Atticus is a fork of [Attic](https://github.com/zhaofengli/attic) by Zhaofeng Li.
 
@@ -103,7 +103,7 @@ api-endpoint = "https://cache.example.com/"
 allowed-hosts = ["cache.example.com"]
 ```
 
-**Storage** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#storage)): local disk, or S3-compatible storage.
+**Storage** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#storage)): local disk, S3-compatible storage, or Google Cloud Storage.
 Without `[storage.credentials]`, S3 credentials come from the AWS SDK's default chain, for example `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 ```toml
@@ -122,6 +122,13 @@ endpoint = "https://s3.example.com"  # optional, for R2, MinIO, Garage, …
 [storage.credentials]
 access_key_id = "…"
 secret_access_key = "…"
+```
+
+```toml
+[storage]
+type = "gcs"
+bucket = "my-cache"
+credentials-file = "…"  # optional; Application Default Credentials otherwise
 ```
 
 **Database** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#database)): SQLite, or PostgreSQL for production.
@@ -179,7 +186,7 @@ token-rs256-secret-base64 = "…"  # openssl genrsa -traditional 4096 | base64 -
 
 - Put `atticusd` behind a reverse proxy that terminates HTTPS: see [Reverse proxy](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Reverse-Proxy) for nginx and Caddy.
 - Set `api-endpoint` and `allowed-hosts`.
-- To scale out, run `atticusd --mode db-migrations` on each upgrade, then any number of `atticusd --mode api-server` instances and a single `atticusd --mode garbage-collector`, sharing one PostgreSQL database and one S3 bucket.
+- To scale out, run `atticusd --mode db-migrations` on each upgrade, then any number of `atticusd --mode api-server` instances and a single `atticusd --mode garbage-collector`, sharing one PostgreSQL database and one S3 or Google Cloud Storage bucket.
 
 ## Documentation
 
