@@ -157,6 +157,10 @@ in
           - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
             RS256 JWT secret. Generate it with `openssl genrsa -traditional 4096 | base64 -w0`.
 
+          With S3 storage, also put the S3 keys here, as `AWS_ACCESS_KEY_ID`
+          and `AWS_SECRET_ACCESS_KEY`, rather than in
+          `settings.storage.credentials`, which lands in the Nix store.
+
           Use a quoted absolute path, such as `"/run/secrets/atticusd.env"`.
           A Nix path literal is deprecated: inside a flake, it points into the
           flake's copy in the world-readable Nix store.
@@ -271,7 +275,9 @@ in
       }
     ];
 
-    warnings = lib.optional (builtins.isPath cfg.environmentFile) "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store.";
+    warnings =
+      lib.optional (builtins.isPath cfg.environmentFile) "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store."
+      ++ lib.optional (cfg.settings.storage ? credentials) "services.atticusd.settings.storage.credentials is set; this will be rejected in a future release. Secrets in settings land in the world-readable Nix store. Remove it and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in services.atticusd.environmentFile instead, or let the AWS SDK's default credential chain find them (for example an instance role).";
 
     services.atticusd.adminUnitProperties = unitProperties;
 

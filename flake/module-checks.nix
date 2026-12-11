@@ -81,6 +81,29 @@
       }
     ];
 
+    s3Storage = credentials: evalNixos [
+      self.nixosModules.atticusd
+      {
+        services.atticusd = {
+          enable = true;
+          environmentFile = "/run/atticd.env";
+          settings.storage = {
+            type = "s3";
+            region = "us-east-1";
+            bucket = "atticus";
+          } // lib.optionalAttrs credentials {
+            credentials = {
+              access_key_id = "AKIA";
+              secret_access_key = "secret";
+            };
+          };
+        };
+      }
+    ];
+
+    s3CredentialsWarnings = config:
+      lib.filter (lib.hasPrefix "services.atticusd.settings.storage.credentials ") config.warnings;
+
     results = {
       "services.atticd.enable warns" = hasRenameWarning oldOptions "enable";
       "services.atticd.mode warns" = hasRenameWarning oldOptions "mode";
@@ -122,6 +145,10 @@
       "environmentFile: store path string fails the assertion" = lib.any
         (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
         storePathString.assertions;
+
+      "settings.storage.credentials warns" = lib.length (s3CredentialsWarnings (s3Storage true)) == 1;
+      "S3 without settings.storage.credentials does not warn" = s3CredentialsWarnings (s3Storage false) == [ ];
+      "local storage does not warn about S3 credentials" = s3CredentialsWarnings bothModules == [ ];
     };
 
     # A check that throws counts as failed, so the report lists it by name.
