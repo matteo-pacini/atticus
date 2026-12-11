@@ -567,6 +567,18 @@ impl Token {
         CachePermission::default()
     }
 
+    /// Returns whether the token grants push permission on at least one cache
+    /// pattern.
+    ///
+    /// A server can use this to refuse a push before it knows which cache the
+    /// push is for.
+    pub fn grants_push_anywhere(&self) -> bool {
+        self.attic_access()
+            .caches
+            .values()
+            .any(|permission| permission.push)
+    }
+
     fn attic_access(&self) -> &AtticAccess {
         &self.0.custom.attic_ns
     }
