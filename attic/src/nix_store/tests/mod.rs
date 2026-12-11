@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -287,6 +287,78 @@ async fn test_compute_fs_closure_multi() {
     eprintln!("Closure: {:#?}", actual);
 
     assert_eq!(expected, actual);
+}
+
+/// Instantiates the derivation that built [`test_nar::NO_DEPS`] and returns its
+/// `.drv` path, which `NO_DEPS` records as its deriver.
+fn instantiate_no_deps_drv() -> StorePath {
+    // The builder is imported by name and NAR serialisation, executable bit
+    // included, so the file must be named and moded as in the repo for the
+    // `.drv` to hash to the recorded deriver.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("no-deps.nix");
+    std::fs::write(
+        &file,
+        include_bytes!("../../testing/test_nar/drv/no-deps.nix"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cli = Command::new("nix-instantiate")
+        .arg(&file)
+        .output()
+        .expect("Failed to instantiate");
+    assert!(cli.status.success(), "nix-instantiate failed: {cli:?}");
+
+    let drv = std::str::from_utf8(&cli.stdout).unwrap().trim_end();
+    assert_eq!(
+        "/nix/store/dvz2n7iqlpa2rs9mqhx4mhkzrgrpca8v-attic-test-no-deps.drv",
+        drv
+    );
+
+    connect().parse_store_path(drv).unwrap()
+}
+
+#[tokio::test]
+async fn test_compute_fs_closure_derivers_outputs() {
+    let nar = test_nar::NO_DEPS;
+    nar.import().await.expect("Could not import test NAR");
+    let drv = instantiate_no_deps_drv();
+
+    let store = connect();
+    let output = store.parse_store_path(nar.path()).unwrap();
+
+    let closure = |path: &StorePath, include_outputs, include_derivers| {
+        let path = path.clone();
+        async move {
+            store
+                .compute_fs_closure(path, false, include_outputs, include_derivers)
+                .await
+                .expect("Could not compute closure")
+                .into_iter()
+                .collect::<HashSet<StorePath>>()
+        }
+    };
+
+    // The `.drv` and its builder source, but not the output.
+    let drv_closure = closure(&drv, false, false).await;
+    assert!(drv_closure.contains(&drv));
+    assert!(!drv_closure.contains(&output));
+
+    let mut expected = drv_closure.clone();
+    expected.insert(output.clone());
+
+    assert_eq!(nar.closure(), closure(&output, true, false).await);
+    assert_eq!(expected, closure(&output, false, true).await);
+    assert_eq!(expected, closure(&drv, true, false).await);
+
+    let multi: HashSet<StorePath> = store
+        .compute_fs_closure_multi(vec![output], false, false, true)
+        .await
+        .expect("Could not compute closure")
+        .into_iter()
+        .collect();
+    assert_eq!(expected, multi);
 }
 
 #[tokio::test]
