@@ -164,7 +164,6 @@ fn test_serialize_map() {
 }
 
 #[test]
-#[ignore = "string values containing a newline are emitted verbatim, injecting extra lines"]
 fn test_serialize_rejects_newline_in_value() {
     #[derive(Serialize)]
     struct WithDeriver {
@@ -172,10 +171,18 @@ fn test_serialize_rejects_newline_in_value() {
         deriver: String,
     }
 
-    let value = WithDeriver {
-        deriver: "x.drv\nURL: http://example.com/x.nar".to_string(),
-    };
-    assert!(serialize(&value).is_err());
+    for deriver in [
+        "x.drv\nURL: http://example.com/x.nar",
+        "x.drv\rURL: http://example.com/x.nar",
+    ] {
+        let value = WithDeriver {
+            deriver: deriver.to_string(),
+        };
+        assert!(
+            matches!(serialize(&value), Err(Error::LineBreakInValue)),
+            "{deriver:?}"
+        );
+    }
 }
 
 #[test]

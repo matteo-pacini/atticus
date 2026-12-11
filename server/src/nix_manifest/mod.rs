@@ -92,6 +92,9 @@ pub enum Error {
     /// Floating point numbers are unsupported.
     FloatUnsupported,
 
+    /// Values cannot contain line breaks.
+    LineBreakInValue,
+
     /// Custom error: {0}
     Custom(String),
 }
