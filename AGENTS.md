@@ -6,7 +6,7 @@ built and packaged with Nix (flake-parts + crane).
 
 ## Environment
 
-- Run every `cargo`/`just` command inside the dev shell (`direnv allow`, or
+- Run every `cargo` command inside the dev shell (`direnv allow`, or
   `nix develop -c <cmd>`). The `attic` crate links libnixstore through a `cxx`
   bridge found via pkg-config (Nix >= 2.24, C++23). Outside the shell the build
   fails in `attic/build.rs`.
@@ -66,13 +66,20 @@ Slower checks, for changes that warrant them:
 
 - Build the packages exactly as CI does:
   `nix build -L .#atticus .#atticus-client .#atticus-server`.
-- Run the unit tests against one Nix version, the way CI does:
-  `just ci-unit-tests 2.34`. On a cold Nix store this takes 10-20 min. The
-  recipe exits non-zero if any test binary fails.
+- Run the unit tests against one Nix version, the way CI does: run the script
+  of the `Run unit tests` step in `.github/workflows/ci.yml` with `NIX_KEY`
+  set, e.g. `NIX_KEY=2.34`. It builds
+  `.#internalMatrix.<system>."<key>".attic-tests` and runs every binary in its
+  `bin/`. On a cold Nix store this takes 10-20 min. It exits non-zero if any
+  test binary fails.
   Matrix keys are `default`, `2.28`, `2.30`, `2.31` and `2.34`.
 - If you touched `attic/src/nix_store/bindings/` (C++ version shims), also run
-  `just with-nix 2.28 cargo test --workspace`, the oldest version in the matrix.
-  C++ warnings from its older Nix headers are expected.
+  the tests against Nix 2.28, the oldest version in the matrix, from the dev
+  shell:
+  `(eval "$(jq -er '.["2.28"].shellHook' "$NIX_VERSIONS")" && CARGO_TARGET_DIR=target/nix-2.28 cargo test --workspace)`.
+  The subshell keeps the hook's variables out of your shell, and the separate
+  target dir avoids rebuilding the default one. C++ warnings from its older Nix
+  headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
   - The other variants are `basic-{sqlite,postgres}-{local,garage}`, `https`
     and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
@@ -109,7 +116,7 @@ or an unexpected range runs everything.
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes | yes |
 | `build (x86_64-linux)` | the packages | yes | yes |
 | `build (<system>)` | the packages on the other systems | no | yes |
-| `unit-tests (<runner>, nix <key>)` | `just ci-unit-tests <key>` | no | yes, unless docs-only |
+| `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary | no | yes, unless docs-only |
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 
@@ -158,8 +165,8 @@ Lockstep changes:
   ships; setup-nix's default `nix-version` is one too. `default` stays out of
   the matrix while it is the same derivation as `2.34`.
 - **Nix 2.28.** nixpkgs has removed `nix_2_28`. The next nixpkgs bump must drop
-  or move the `2.28` key, its unit cell and the `just with-nix 2.28` advice
-  above.
+  or move the `2.28` key, its unit cell and the Nix 2.28 `cargo test`
+  one-liner above.
 - **Action pins.** Actions are pinned to full commit SHAs, with the version as
   a comment (`@<sha> # v7.0.0`). Update both together.
 - **Workflow edits.** Run
