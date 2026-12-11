@@ -3,7 +3,7 @@
 use std::env;
 
 use anyhow::{Result, anyhow};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use enum_as_inner::EnumAsInner;
 
@@ -76,10 +76,18 @@ pub async fn run() -> Result<()> {
 }
 
 async fn gen_completions(shell: Option<String>) -> Result<()> {
-    let shell: Shell = shell
-        .ok_or_else(|| anyhow!("Must specify a shell."))?
-        .parse()
-        .unwrap();
+    let shell = shell.ok_or_else(|| anyhow!("Must specify a shell."))?;
+    let shell: Shell = shell.parse().map_err(|_| {
+        let known: Vec<_> = Shell::value_variants()
+            .iter()
+            .filter_map(|s| s.to_possible_value())
+            .map(|v| v.get_name().to_owned())
+            .collect();
+        anyhow!(
+            "Unknown shell \"{shell}\". Supported shells: {}.",
+            known.join(", ")
+        )
+    })?;
 
     clap_complete::generate(
         shell,
