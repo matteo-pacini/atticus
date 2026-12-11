@@ -23,7 +23,7 @@ struct KeyFile(PathBuf);
 
 impl KeyFile {
     fn new() -> Self {
-        let key = rsa::RsaPrivateKey::from_pkcs1_pem(RS256_PRIVATE_KEY_PEM).unwrap();
+        let key = rsa::PrivateKey::from_pkcs1_pem(RS256_PRIVATE_KEY_PEM).unwrap();
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let json = serde_json::json!({
             "type": "service_account",
