@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::routing::post;
 use opentelemetry::Value;
 use opentelemetry_http::HttpClient;
@@ -437,4 +438,84 @@ async fn failure_reports_are_rate_limited() {
         "{reports:?}"
     );
     assert!(!reports[0].contains(&addr.to_string()), "{reports:?}");
+}
+
+/// Names the test that a re-executed child of this test binary runs.
+const CHILD_ENV: &str = "ATTICUS_TEST_OTEL_CHILD";
+
+/// Runs in a re-executed copy of the test binary with a controlled
+/// environment; does nothing in a normal test run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn child_exports_through_the_environment() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+
+    let telemetry = Telemetry::from_env()
+        .unwrap()
+        .expect("the environment turns export on");
+    let subscriber = tracing_subscriber::registry().with(telemetry.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        let _span = tracing::info_span!("upload_path").entered();
+    });
+    drop(telemetry);
+}
+
+/// `Telemetry::from_env` takes the endpoint and the headers from the
+/// standard variables, and sends to `<endpoint>/v1/traces`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_environment_configures_the_exporter() {
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let header = headers
+            .get("x-test")
+            .map(|value| value.to_str().unwrap().to_owned());
+        tx.send((method.to_string(), uri.path().to_owned(), header))
+            .unwrap();
+        async { StatusCode::OK }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let test = "telemetry::tests::child_exports_through_the_environment";
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, test);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("OTEL_") {
+            child.env_remove(key);
+        }
+    }
+    child
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
+        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-test=1");
+
+    let output = tokio::task::spawn_blocking(move || child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "child failed: {}\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "child did not run the test:\n{stdout}"
+    );
+
+    assert_eq!(
+        requests
+            .try_recv()
+            .expect("the collector received no export"),
+        (
+            "POST".to_owned(),
+            "/v1/traces".to_owned(),
+            Some("1".to_owned())
+        )
+    );
 }
