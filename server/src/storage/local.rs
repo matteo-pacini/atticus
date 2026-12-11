@@ -132,10 +132,19 @@ impl LocalBackend {
         Ok(Self { config })
     }
 
-    fn get_path(&self, p: &str) -> PathBuf {
+    /// Returns the path of the file named `p`, under two levels of
+    /// directories named after its first one and two characters.
+    ///
+    /// Fails if `p` could resolve outside the storage root: if it contains
+    /// a path separator or NUL, or is `.` or `..`.
+    fn get_path(&self, p: &str) -> ServerResult<PathBuf> {
+        if p.contains(['/', '\0']) || p == "." || p == ".." {
+            return Err(ErrorKind::StorageError(anyhow::anyhow!("Invalid file name {p:?}")).into());
+        }
+
         let level1 = &p[0..1];
         let level2 = &p[0..2];
-        self.config.path.join(level1).join(level2).join(p)
+        Ok(self.config.path.join(level1).join(level2).join(p))
     }
 }
 
@@ -145,7 +154,7 @@ impl StorageBackend for LocalBackend {
         name: String,
         mut stream: &mut (dyn AsyncRead + Unpin + Send),
     ) -> ServerResult<RemoteFile> {
-        let path = self.get_path(&name);
+        let path = self.get_path(&name)?;
         fs::create_dir_all(path.parent().unwrap())
             .await
             .map_err(|e| {
@@ -155,10 +164,10 @@ impl StorageBackend for LocalBackend {
                     e
                 ))
             })?;
-        let mut file = File::create(self.get_path(&name)).await.map_err(|e| {
+        let mut file = File::create(&path).await.map_err(|e| {
             ErrorKind::StorageError(anyhow::anyhow!(
                 "Failed to create file {}: {}",
-                self.get_path(&name).display(),
+                path.display(),
                 e
             ))
         })?;
@@ -171,7 +180,7 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn delete_file(&self, name: String) -> ServerResult<()> {
-        fs::remove_file(self.get_path(&name))
+        fs::remove_file(self.get_path(&name)?)
             .await
             .map_err(ServerError::storage_error)?;
 
@@ -188,7 +197,7 @@ impl StorageBackend for LocalBackend {
             .into());
         };
 
-        fs::remove_file(self.get_path(&file.name))
+        fs::remove_file(self.get_path(&file.name)?)
             .await
             .map_err(ServerError::storage_error)?;
 
@@ -209,7 +218,7 @@ impl StorageBackend for LocalBackend {
             .into());
         };
 
-        let file = File::open(self.get_path(&file.name))
+        let file = File::open(self.get_path(&file.name)?)
             .await
             .map_err(ServerError::storage_error)?;
 

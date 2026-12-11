@@ -234,7 +234,6 @@ async fn foreign_remote_files_are_rejected() {
 }
 
 #[tokio::test]
-#[ignore = "file names are joined onto the storage root unchecked, so `..` components and absolute names write outside it"]
 async fn names_cannot_escape_root() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("a/storage");
