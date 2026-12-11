@@ -83,7 +83,6 @@ in
       devShells.default = pkgs.mkShell (lib.recursiveUpdate {
         inputsFrom = [
           self'.packages.atticus
-          self'.packages.book
         ];
 
         packages = lib.flatten (lib.attrValues cfg.packageSets);

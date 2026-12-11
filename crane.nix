@@ -24,10 +24,10 @@ let
   ignoredPaths = [
     ".ci"
     ".github"
-    "book"
     "flake"
     "integration-tests"
     "nixos"
+    "scripts"
     "target"
   ];
 

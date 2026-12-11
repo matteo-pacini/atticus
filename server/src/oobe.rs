@@ -106,9 +106,9 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
     eprintln!();
     eprintln!("    atticus login local http://localhost:8080 {root_token}");
     eprintln!();
-    eprintln!("Documentations and guides:");
+    eprintln!("Documentation and guides:");
     eprintln!();
-    eprintln!("    https://matteo-pacini.github.io/atticus/");
+    eprintln!("    https://github.com/matteo-pacini/atticus/wiki");
     eprintln!();
     eprintln!("Enjoy!");
     eprintln!("-----------------");
