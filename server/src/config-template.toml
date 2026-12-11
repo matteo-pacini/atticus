@@ -180,16 +180,7 @@ interval = "12 hours"
 #token-bound-audiences = ["some-audience1", "some-audience2"]
 
 [jwt.signing]
-# JWT RS256 secret key
-#
-# Set this to the base64-encoded private half of an RSA PEM PKCS1 key.
-# You can also set it via the `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64`
-# environment variable.
-#
-# Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
-# Keys shorter than 2048 bits are deprecated and print a warning; keys
-# shorter than 1024 bits are refused.
-token-rs256-secret-base64 = "%token_rs256_secret_base64%"
+# Set exactly one of the keys below.
 
 # JWT HS256 secret key
 #
@@ -199,4 +190,20 @@ token-rs256-secret-base64 = "%token_rs256_secret_base64%"
 #
 # Use at least 32 random bytes, e.g. `openssl rand -base64 32`. Shorter
 # secrets print a warning; trailing zero bytes do not count.
-#token-hs256-secret-base64 = ""
+token-hs256-secret-base64 = "%token_hs256_secret_base64%"
+
+# JWT RS256 secret key
+#
+# Use RS256 only if a separate party must verify tokens without being
+# able to mint them: that party is given only the public key, as
+# `token-rs256-pubkey-base64`. To use it, set this key instead of
+# `token-hs256-secret-base64`.
+#
+# Set this to the base64-encoded private half of an RSA PEM PKCS1 key.
+# You can also set it via the `ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64`
+# environment variable.
+#
+# Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
+# Keys shorter than 2048 bits are deprecated and print a warning; keys
+# shorter than 1024 bits are refused.
+#token-rs256-secret-base64 = ""

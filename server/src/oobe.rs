@@ -16,11 +16,11 @@ use std::path::Path;
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Months, Utc};
-use rsa::pkcs1::EncodeRsaPrivateKey;
+use rand::CryptoRng;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
-use crate::access::{SignatureType, Token, decode_token_rs256_secret_base64};
+use crate::access::{HS256Key, SignatureType, Token};
 use crate::config;
 use attic::cache::CacheNamePattern;
 
@@ -62,18 +62,13 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
     let storage_path = data_path.join("storage");
     fs::create_dir_all(&storage_path).await?;
 
-    let rs256_secret_base64 = {
-        let mut rng = rand::rng();
-        let private_key = rsa::PrivateKey::new(&mut rng, 4096)?;
-        let pkcs1_pem = private_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?;
-
-        BASE64_STANDARD.encode(pkcs1_pem.as_bytes())
-    };
+    let hs256_secret = generate_hs256_secret(&mut rand::rng());
+    let hs256_secret_base64 = BASE64_STANDARD.encode(hs256_secret);
 
     let config_content = CONFIG_TEMPLATE
         .replace("%database_url%", &database_url)
         .replace("%storage_path%", storage_path.to_str().unwrap())
-        .replace("%token_rs256_secret_base64%", &rs256_secret_base64);
+        .replace("%token_hs256_secret_base64%", &hs256_secret_base64);
 
     write_config(config_path, &config_content).await?;
 
@@ -91,8 +86,8 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
         perm.configure_cache_retention = true;
         perm.destroy_cache = true;
 
-        let key = decode_token_rs256_secret_base64(&rs256_secret_base64).unwrap();
-        token.encode(&SignatureType::RS256(Box::new(key)), &None, &None)?
+        let key = HS256Key::from_bytes(&hs256_secret);
+        token.encode(&SignatureType::HS256(key), &None, &None)?
     };
 
     eprintln!();
@@ -132,6 +127,22 @@ async fn write_config(path: &Path, content: &str) -> Result<()> {
     file.write_all(content.as_bytes()).await?;
     file.flush().await?;
     Ok(())
+}
+
+/// Generates a 32-byte HS256 secret from `rng`.
+///
+/// The secret never ends in a zero byte, so all 32 bytes count towards the
+/// key-strength check (see `KeyStrength::of_hs256`).
+fn generate_hs256_secret<R: CryptoRng + ?Sized>(rng: &mut R) -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    loop {
+        rng.fill_bytes(&mut secret);
+        // Redraw rather than patch the last byte, so the secret stays
+        // uniform over the accepted values.
+        if secret[31] != 0 {
+            return secret;
+        }
+    }
 }
 
 #[cfg(test)]
