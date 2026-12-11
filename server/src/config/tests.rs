@@ -756,6 +756,129 @@ fn test_garbage_collection_durations() {
     assert_eq!(load("90m", "1h 30m").0, Duration::from_secs(5400));
 }
 
+/// The base configuration with `pool` added to `[database]` and `url` as `database.url`.
+fn config_with_database_pool(url: &str, pool: &str) -> String {
+    config_with_database_url(url)
+        .replace("heartbeat = false", &format!("heartbeat = false\n{pool}"))
+}
+
+#[test]
+fn test_database_pool_defaults() {
+    let database = load_config_from_str(&config_with_storage(LOCAL_STORAGE))
+        .unwrap()
+        .database;
+    assert_eq!(database.max_connections, None);
+    assert_eq!(database.acquire_timeout, Duration::from_secs(30));
+
+    let options = database.connect_options();
+    assert_eq!(options.get_url(), "sqlite::memory:");
+    assert_eq!(options.get_max_connections(), None, "driver default");
+    assert_eq!(options.get_acquire_timeout(), Some(Duration::from_secs(30)));
+}
+
+#[test]
+fn test_database_pool_settings() {
+    let load = |url: &str, pool: &str| {
+        load_config_from_str(&config_with_database_pool(url, pool))
+            .unwrap()
+            .database
+    };
+
+    let database = load(
+        "postgresql:///attic",
+        "max-connections = 50\nacquire-timeout = \"2m\"",
+    );
+    assert_eq!(database.max_connections, Some(50));
+    assert_eq!(database.acquire_timeout, Duration::from_secs(120));
+    let options = database.connect_options();
+    assert_eq!(options.get_max_connections(), Some(50));
+    assert_eq!(
+        options.get_acquire_timeout(),
+        Some(Duration::from_secs(120))
+    );
+
+    assert_eq!(
+        load("postgres://db/attic", "acquire-timeout = \"1m 30s\"").acquire_timeout,
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        load("sqlite::memory:", "max-connections = 1").max_connections,
+        Some(1)
+    );
+}
+
+#[test]
+fn test_invalid_database_pool_settings_are_rejected() {
+    let sqlite_error = "a SQLite database must use 1 connection";
+    let cases = [
+        ("sqlite::memory:", "max-connections = 2", sqlite_error),
+        (
+            "sqlite:///var/lib/atticd/server.db?mode=rwc",
+            "max-connections = 10",
+            sqlite_error,
+        ),
+        ("SQLite::memory:", "max-connections = 2", sqlite_error),
+        (
+            "postgresql:///attic",
+            "max-connections = 0",
+            "max-connections must be at least 1",
+        ),
+        (
+            "postgresql:///attic",
+            "max-connections = -1",
+            "invalid value",
+        ),
+        (
+            "postgresql:///attic",
+            "acquire-timeout = \"0s\"",
+            "acquire-timeout must be greater than zero",
+        ),
+        ("postgresql:///attic", "acquire-timeout = \"soon\"", "soon"),
+        (
+            "postgresql:///attic",
+            "acquire-timeout = 30",
+            "invalid type",
+        ),
+    ];
+
+    for (url, pool, expected) in cases {
+        assert_rejected(&config_with_database_pool(url, pool), expected);
+    }
+}
+
+/// `atticusd --mode check-config -f` loads the file through `load_config`.
+#[tokio::test]
+async fn test_check_config_rejects_a_sqlite_pool_above_one() {
+    let dir = TempDir::new();
+
+    let path = write_file(
+        dir.path(),
+        "server.toml",
+        &config_with_database_pool("sqlite:///var/lib/atticd/server.db", "max-connections = 4"),
+    );
+    let error = load_config(Some(&path), false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("a SQLite database must use 1 connection"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn test_connect_database_applies_the_pool_settings() {
+    let config: DatabaseConfig = toml::from_str(
+        r#"
+        url = "sqlite::memory:"
+        acquire-timeout = "7s"
+        "#,
+    )
+    .unwrap();
+    let db = crate::connect_database(&config).await.unwrap();
+    let options = db.get_sqlite_connection_pool().options();
+
+    assert_eq!(options.get_acquire_timeout(), Duration::from_secs(7));
+    assert_eq!(options.get_max_connections(), 1);
+}
+
 #[test]
 fn test_compression_level() {
     let level = |compression: &str| {

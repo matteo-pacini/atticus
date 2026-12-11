@@ -43,7 +43,7 @@ use axum::{
     http::{Uri, uri::Scheme},
 };
 use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, query::Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, query::Statement};
 use tokio::net::TcpListener;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -263,12 +263,12 @@ pub async fn run_api_server(
     Ok(())
 }
 
-/// Connects to the configured database.
+/// Connects to the configured database, with the pool size and acquire timeout of `config`.
 ///
 /// On SQLite, every connection the pool opens gets the performance pragmas
 /// and a 5 s busy timeout. A connection whose pragmas fail is not handed out.
 pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseConnection> {
-    let mut options = ConnectOptions::new(config.url.clone());
+    let mut options = config.connect_options();
     // See https://phiresky.github.io/blog/2020/sqlite-performance-tuning/
     options.map_sqlx_sqlite_opts(|opts| {
         opts.journal_mode(SqliteJournalMode::Wal)

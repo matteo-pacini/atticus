@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use async_compression::Level as CompressionLevel;
 use attic_token::SignatureType;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use sea_orm::ConnectOptions;
 use serde::{Deserialize, de, de::IgnoredAny};
 use xdg::BaseDirectories;
 
@@ -319,6 +320,15 @@ pub struct DatabaseConfig {
     /// If enabled, a heartbeat query will be sent every minute.
     pub heartbeat: bool,
 
+    /// Maximum number of connections in the pool.
+    ///
+    /// `None` keeps the driver's default: 10 on PostgreSQL, 1 on SQLite. On SQLite it is at
+    /// most 1, because the migrations only work on a single connection.
+    pub max_connections: Option<u32>,
+
+    /// How long a query waits for a free connection from the pool before it fails.
+    pub acquire_timeout: Duration,
+
     /// Unrecognized keys in `[database]`.
     unknown: UnknownKeys,
 }
@@ -332,6 +342,15 @@ struct DatabaseConfigToml {
     /// See [`DatabaseConfig::heartbeat`].
     #[serde(default = "default_db_heartbeat")]
     heartbeat: bool,
+
+    /// See [`DatabaseConfig::max_connections`].
+    #[serde(rename = "max-connections")]
+    max_connections: Option<u32>,
+
+    /// See [`DatabaseConfig::acquire_timeout`].
+    #[serde(rename = "acquire-timeout")]
+    #[serde(with = "humantime_serde", default = "default_db_acquire_timeout")]
+    acquire_timeout: Duration,
 
     /// Unrecognized keys.
     #[serde(flatten)]
@@ -691,12 +710,47 @@ impl TryFrom<DatabaseConfigToml> for DatabaseConfig {
             None => load_database_url_from_env().map_err(|e| format!("{e:#}"))?,
         };
 
+        match toml.max_connections {
+            Some(0) => return Err("database.max-connections must be at least 1".to_owned()),
+            Some(max) if max > 1 && is_sqlite_url(&url) => {
+                return Err(format!(
+                    "database.max-connections is {max}, but a SQLite database must use 1 \
+                    connection, because the migrations only work on a single connection; \
+                    remove the key or set it to 1"
+                ));
+            }
+            _ => {}
+        }
+        if toml.acquire_timeout.is_zero() {
+            return Err("database.acquire-timeout must be greater than zero".to_owned());
+        }
+
         Ok(Self {
             url,
             heartbeat: toml.heartbeat,
+            max_connections: toml.max_connections,
+            acquire_timeout: toml.acquire_timeout,
             unknown: toml.unknown,
         })
     }
+}
+
+impl DatabaseConfig {
+    /// Returns the options to connect to this database with: the URL and the pool settings.
+    pub(crate) fn connect_options(&self) -> ConnectOptions {
+        let mut options = ConnectOptions::new(self.url.clone());
+        if let Some(max_connections) = self.max_connections {
+            options.max_connections(max_connections);
+        }
+        options.acquire_timeout(self.acquire_timeout);
+        options
+    }
+}
+
+/// Returns whether `url` is a SQLite URL, by its scheme, as sea-orm decides.
+fn is_sqlite_url(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("sqlite"))
 }
 
 impl CompressionConfig {
@@ -830,6 +884,11 @@ fn default_listen_address() -> SocketAddr {
 
 fn default_db_heartbeat() -> bool {
     false
+}
+
+/// The sqlx default, so leaving the key out changes nothing.
+fn default_db_acquire_timeout() -> Duration {
+    Duration::from_secs(30)
 }
 
 fn default_soft_delete_caches() -> bool {

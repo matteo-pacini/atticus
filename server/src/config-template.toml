@@ -49,6 +49,14 @@ url = "%database_url%"
 # If enabled, a heartbeat query will be sent every minute
 #heartbeat = false
 
+# Maximum number of pooled connections (default 10; SQLite only supports 1)
+#
+# Raise it if concurrent pushes fail with "Connection pool timed out".
+#max-connections = 10
+
+# How long a query waits for a free pooled connection before it fails
+#acquire-timeout = "30s"
+
 # File storage configuration
 [storage]
 # Storage type

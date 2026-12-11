@@ -67,6 +67,8 @@ let
 
         services.atticusd.settings = {
           database.url = "postgresql:///attic?host=/run/postgresql";
+          database.max-connections = 20;
+          database.acquire-timeout = "1m";
         };
       };
       testScriptPost = ''
