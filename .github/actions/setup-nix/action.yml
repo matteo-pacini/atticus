@@ -7,9 +7,11 @@ inputs:
     required: false
     default: "2.34.9"
   hatchet-protocol:
-    description: nothing-but-nix strategy (holster, carve, cleave, rampage).
+    description: >-
+      nothing-but-nix strategy (holster, carve, cleave, rampage).
+      Defaults to cleave on Linux and holster on macOS.
     required: false
-    default: cleave
+    default: ""
   witness-carnage:
     description: Run the nothing-but-nix purge in the foreground.
     required: false
@@ -21,7 +23,10 @@ runs:
     # Must run before the installer.
     - uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
       with:
-        hatchet-protocol: ${{ inputs.hatchet-protocol }}
+        # On macOS the purge overlaps the installer's /nix volume creation,
+        # and its `mdutil -i off /nix` can then fail with "Volume /nix is
+        # transitioning". The macOS jobs fit in the runner's free space.
+        hatchet-protocol: ${{ inputs.hatchet-protocol || (runner.os == 'macOS' && 'holster' || 'cleave') }}
         witness-carnage: ${{ inputs.witness-carnage }}
         # quick-install refuses a root-owned /nix.
         nix-permission-edict: true
