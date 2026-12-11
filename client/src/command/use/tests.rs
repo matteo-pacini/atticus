@@ -245,3 +245,221 @@ async fn test_use_with_real_server() {
         fs::read_to_string(&netrc).unwrap()
     );
 }
+
+fn render_demo(format: PrintFormat, is_private: bool) -> String {
+    render(format, "https://cache.example/demo", "demo:key", is_private)
+}
+
+#[test]
+fn test_render_nix_conf() {
+    assert_eq!(
+        "extra-substituters = https://cache.example/demo\n\
+         extra-trusted-public-keys = demo:key\n",
+        render_demo(PrintFormat::NixConf, false)
+    );
+    assert_eq!(
+        "extra-substituters = https://cache.example/demo\n\
+         extra-trusted-public-keys = demo:key\n\
+         # The cache is private. Put this line in a netrc file outside the\n\
+         # Nix store, e.g. a sops-nix or agenix secret:\n\
+         #   machine cache.example password <TOKEN>\n\
+         # and point Nix at it:\n\
+         # netrc-file = <NETRC_PATH>\n",
+        render_demo(PrintFormat::NixConf, true)
+    );
+}
+
+#[test]
+fn test_render_nixos() {
+    assert_eq!(
+        r#"nix.settings = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+};
+"#,
+        render_demo(PrintFormat::Nixos, false)
+    );
+    assert_eq!(
+        r#"nix.settings = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+  # The cache is private. Put this line in a netrc file outside the
+  # Nix store, e.g. a sops-nix or agenix secret:
+  #   machine cache.example password <TOKEN>
+  # and point Nix at it:
+  # netrc-file = "<NETRC_PATH>";
+};
+"#,
+        render_demo(PrintFormat::Nixos, true)
+    );
+}
+
+#[test]
+fn test_render_home_manager() {
+    assert_eq!(
+        r#"# The Nix daemon honours these settings only for trusted users. Otherwise the system
+# configuration must list the substituter in trusted-substituters, the key in
+# trusted-public-keys and, for a private cache, the netrc in netrc-file.
+# Standalone Home Manager also needs nix.package, e.g. nix.package = pkgs.nix;
+nix.settings = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+};
+"#,
+        render_demo(PrintFormat::HomeManager, false)
+    );
+    assert_eq!(
+        r#"# The Nix daemon honours these settings only for trusted users. Otherwise the system
+# configuration must list the substituter in trusted-substituters, the key in
+# trusted-public-keys and, for a private cache, the netrc in netrc-file.
+# Standalone Home Manager also needs nix.package, e.g. nix.package = pkgs.nix;
+nix.settings = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+  # The cache is private. Put this line in a netrc file outside the
+  # Nix store, e.g. a sops-nix or agenix secret:
+  #   machine cache.example password <TOKEN>
+  # and point Nix at it:
+  # netrc-file = "<NETRC_PATH>";
+};
+"#,
+        render_demo(PrintFormat::HomeManager, true)
+    );
+}
+
+#[test]
+fn test_render_flake() {
+    assert_eq!(
+        r#"# Nix asks before using nixConfig unless accept-flake-config is set.
+nixConfig = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+};
+"#,
+        render_demo(PrintFormat::Flake, false)
+    );
+    assert_eq!(
+        r#"# Nix asks before using nixConfig unless accept-flake-config is set.
+nixConfig = {
+  extra-substituters = [ "https://cache.example/demo" ];
+  extra-trusted-public-keys = [ "demo:key" ];
+  # The cache is private, and nixConfig cannot carry a netrc file.
+  # Put this line in the netrc file Nix uses (see `atticus use --print nix-conf`):
+  #   machine cache.example password <TOKEN>
+};
+"#,
+        render_demo(PrintFormat::Flake, true)
+    );
+}
+
+#[test]
+fn test_render_escapes_nix_strings() {
+    assert_eq!(
+        r#"# Nix asks before using nixConfig unless accept-flake-config is set.
+nixConfig = {
+  extra-substituters = [ "https://cache.example/a\"b\\c\${d}$e" ];
+  extra-trusted-public-keys = [ "k:\${x}" ];
+};
+"#,
+        render(
+            PrintFormat::Flake,
+            r#"https://cache.example/a"b\c${d}$e"#,
+            "k:${x}",
+            false,
+        )
+    );
+}
+
+#[test]
+fn test_render_substituter_without_host() {
+    assert!(
+        render(PrintFormat::NixConf, "file:///srv/cache", "demo:key", true)
+            .contains("#   machine <HOST> password <TOKEN>\n")
+    );
+}
+
+/// `use --print` takes the private flag from the server and writes nothing.
+#[tokio::test]
+async fn test_use_print() {
+    let fake = FakeServer::start().await;
+    let mut config = cache_config("https://cache.example/demo", Some("demo:key"));
+    config.is_public = Some(false);
+    fake.respond_json(Method::GET, CACHE_CONFIG, 200, &config);
+    let dir = tempfile::tempdir().unwrap();
+
+    let opts = Opts::try_parse_from(["atticus", "use", "--print", "home-manager", "demo"]).unwrap();
+    assert_eq!(
+        Some(PrintFormat::HomeManager),
+        opts.command.as_use().unwrap().print
+    );
+    run(
+        opts,
+        client_config(dir.path(), fake.url(), Some("secret")),
+        Some(dir.path().join("nix/nix.conf")),
+        Some(dir.path().join("nix/netrc")),
+    )
+    .await
+    .unwrap();
+
+    assert!(!dir.path().join("nix").exists());
+    assert_eq!(fake.requests()[0].headers["authorization"], "bearer secret");
+}
+
+/// When nix.conf can't be written, the error names it and points at
+/// `--print`.
+#[tokio::test]
+async fn test_use_unwritable_nix_conf() {
+    let fake = FakeServer::start().await;
+    fake.respond_json(
+        Method::GET,
+        CACHE_CONFIG,
+        200,
+        &cache_config("https://cache.example/demo", Some("demo:key")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    // A file in place of its directory fails the write even for root.
+    fs::write(dir.path().join("nix"), "").unwrap();
+    let nix_conf = dir.path().join("nix/nix.conf");
+
+    let err = use_demo(client_config(dir.path(), fake.url(), None), dir.path())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        format!(
+            "Could not write {}. To configure Nix yourself, see `atticus use --print nix-conf demo-server:demo`.",
+            nix_conf.display()
+        ),
+        err.to_string()
+    );
+}
+
+/// The same holds for the netrc.
+#[tokio::test]
+async fn test_use_unwritable_netrc() {
+    let fake = FakeServer::start().await;
+    fake.respond_json(
+        Method::GET,
+        CACHE_CONFIG,
+        200,
+        &cache_config("https://cache.example/demo", Some("demo:key")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("nix"), "").unwrap();
+    let netrc = dir.path().join("nix/netrc");
+
+    let err = use_demo(
+        client_config(dir.path(), fake.url(), Some("secret")),
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        format!(
+            "Could not write {}. To configure Nix yourself, see `atticus use --print nix-conf demo-server:demo`.",
+            netrc.display()
+        ),
+        err.to_string()
+    );
+}
