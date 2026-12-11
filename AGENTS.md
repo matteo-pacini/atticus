@@ -209,6 +209,11 @@ vulnerability that `deny.toml` doesn't ignore; unmaintained and unsound
 advisories are warnings. Run it locally with
 `nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c cargo deny check -W unmaintained -W unsound advisories`.
 
+`.github/workflows/deny-scheduled.yml` runs the same check on `main` daily. It
+isn't a PR check. On failure it opens an issue labelled `cargo-deny`, or
+comments on the open one. It never closes the issue. GitHub disables
+scheduled workflows after 60 days without repository activity.
+
 ## Pull requests
 
 - `main` is protected: no direct pushes, PRs only, squash merges only, so its

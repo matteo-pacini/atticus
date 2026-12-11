@@ -1,0 +1,102 @@
+name: cargo-deny (scheduled)
+
+# Checks main's Cargo.lock against advisories published since it last changed:
+# CI's deny job only runs when a change touches the dependency files.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: deny (scheduled)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
+      - name: Date bucket
+        id: date
+        run: echo "day=$(date -u +%Y-%m-%d)" >>"$GITHUB_OUTPUT"
+      # The same cache as CI's deny job. This run saves it once a day.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: advisory-db
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: cargo-deny-advisory-db-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-deny-advisory-db-${{ steps.date.outputs.day }}-
+            cargo-deny-advisory-db-
+      # JSON goes to a file for the issue; the log gets one line per error.
+      - name: cargo deny check advisories
+        id: deny
+        shell: bash
+        env:
+          REPORT: ${{ runner.temp }}/deny.json
+          SUMMARY: ${{ runner.temp }}/deny.md
+        run: |
+          status=0
+          # Redirect inside: nix writes its own progress to stderr too.
+          # shellcheck disable=SC2016
+          nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c sh -c \
+            'exec cargo deny --format json check -W unmaintained -W unsound advisories 2>"$REPORT"' || status=$?
+          jq -r 'select(.type == "diagnostic") | .fields | select(.severity == "error")
+            | if .advisory then
+                "- [\(.advisory.id)](https://rustsec.org/advisories/\(.advisory.id).html) `\(.graphs[0].Krate.name) \(.graphs[0].Krate.version)` (\(.code)): \(.advisory.title)"
+              else "- \(.code // "error"): \(.message)" end' "$REPORT" >"$SUMMARY" || cat "$REPORT"
+          cat "$SUMMARY"
+          exit "$status"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && !startsWith(steps.advisory-db.outputs.cache-matched-key, format('cargo-deny-advisory-db-{0}-', steps.date.outputs.day)) }}
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: ${{ steps.advisory-db.outputs.cache-primary-key }}
+      # One open tracking issue, found by its label: created on the first
+      # failure, commented on by later ones. Nothing closes it; a maintainer
+      # does once the advisories are fixed or ignored with a reason.
+      - name: Open or update the tracking issue
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          DENY_OUTCOME: ${{ steps.deny.outcome }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUMMARY: ${{ runner.temp }}/deny.md
+          BODY: ${{ runner.temp }}/issue.md
+        run: |
+          set -euo pipefail
+          if [ "$DENY_OUTCOME" != failure ]; then
+            echo "cargo deny: $DENY_OUTCOME; nothing to report"
+            exit 0
+          fi
+          {
+            echo "The scheduled cargo-deny run on main failed: $RUN_URL"
+            echo
+            if [ -s "$SUMMARY" ]; then
+              cat "$SUMMARY"
+            else
+              echo "No advisory errors were parsed; see the run log."
+            fi
+            echo
+            echo "Fix each one, or ignore it in deny.toml with a reason and an unblock condition."
+          } >"$BODY"
+          gh label create cargo-deny --force --color B60205 \
+            --description "Advisories reported by the scheduled cargo-deny run"
+          number=$(gh issue list --label cargo-deny --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file "$BODY"
+          else
+            gh issue create --title "cargo-deny: advisories on main" --label cargo-deny --body-file "$BODY"
+          fi
