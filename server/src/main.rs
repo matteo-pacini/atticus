@@ -1,4 +1,5 @@
 use std::env;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -116,19 +117,15 @@ fn run_shutdown_handler() -> CancellationToken {
         let mut sigterm = signal(SignalKind::terminate()).expect("Could not listen for SIGTERM");
         let mut sigint = signal(SignalKind::interrupt()).expect("Could not listen for SIGINT");
 
-        tokio::select! {
-            _ = sigterm.recv() => {
-                eprintln!("Received SIGTERM, exiting gracefully...");
-            }
-            _ = sigint.recv() => {
-                eprintln!("Received SIGINT, exiting gracefully...");
-            }
+        let signal_name = tokio::select! {
+            _ = sigterm.recv() => "SIGTERM",
+            _ = sigint.recv() => "SIGINT",
             _ = shutdown.cancelled() => {
                 return;
             }
-        }
+        };
 
-        shutdown.cancel();
+        begin_shutdown(io::stderr(), signal_name, &shutdown);
     }
 
     let shutdown = CancellationToken::new();
@@ -141,6 +138,15 @@ fn run_shutdown_handler() -> CancellationToken {
     });
 
     shutdown
+}
+
+/// Reports `signal_name` to `out` and cancels `shutdown`.
+///
+/// Write errors are ignored, so shutdown proceeds even when `out` is a closed
+/// pipe.
+fn begin_shutdown(mut out: impl Write, signal_name: &str, shutdown: &CancellationToken) {
+    let _ = writeln!(out, "Received {signal_name}, exiting gracefully...");
+    shutdown.cancel();
 }
 
 fn init_logging(tokio_console: bool) {
@@ -174,4 +180,41 @@ fn dump_version() {
 
     #[cfg(not(debug_assertions))]
     eprintln!("Atticus Server {} (release)", env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn begin_shutdown_cancels_when_output_is_a_broken_pipe() {
+        let shutdown = CancellationToken::new();
+
+        begin_shutdown(BrokenPipe, "SIGTERM", &shutdown);
+
+        assert!(shutdown.is_cancelled());
+    }
+
+    #[test]
+    fn begin_shutdown_reports_the_signal() {
+        let shutdown = CancellationToken::new();
+        let mut out = Vec::new();
+
+        begin_shutdown(&mut out, "SIGINT", &shutdown);
+
+        assert_eq!(out, b"Received SIGINT, exiting gracefully...\n");
+        assert!(shutdown.is_cancelled());
+    }
 }
