@@ -9,4 +9,4 @@ members = [
 ]
 
 [workspace.package]
-rust-version = "1.95"
+rust-version = "1.99"
