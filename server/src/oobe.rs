@@ -64,7 +64,7 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
 
     let rs256_secret_base64 = {
         let mut rng = rand::rng();
-        let private_key = rsa::RsaPrivateKey::new(&mut rng, 4096)?;
+        let private_key = rsa::PrivateKey::new(&mut rng, 4096)?;
         let pkcs1_pem = private_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?;
 
         BASE64_STANDARD.encode(pkcs1_pem.as_bytes())
