@@ -51,8 +51,11 @@ pub struct S3StorageConfig {
 
     /// S3 credentials.
     ///
-    /// If not specified, it's read from the `AWS_ACCESS_KEY_ID` and
-    /// `AWS_SECRET_ACCESS_KEY` environment variables.
+    /// If not specified, the AWS SDK's default chain resolves them, in order:
+    /// the `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (and optional
+    /// `AWS_SESSION_TOKEN`) environment variables, the shared config and
+    /// credentials files (`AWS_PROFILE`), web identity tokens (EKS IRSA),
+    /// ECS/EKS container credentials, then the EC2 instance metadata service.
     credentials: Option<S3CredentialsConfig>,
 
     /// Unrecognized keys.

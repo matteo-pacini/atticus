@@ -76,8 +76,16 @@ path = "%storage_path%"
 
 # Credentials
 #
-# If unset, the credentials are read from the `AWS_ACCESS_KEY_ID` and
-# `AWS_SECRET_ACCESS_KEY` environment variables.
+# If unset, the AWS SDK's default chain resolves them, in order:
+# - the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and optional
+#   `AWS_SESSION_TOKEN`) environment variables,
+# - the shared AWS config and credentials files (`AWS_PROFILE`),
+# - web identity tokens (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`,
+#   e.g. EKS IRSA),
+# - ECS/EKS container credentials,
+# - the EC2 instance metadata service (instance role).
+# Prefer the environment variables over this table: they keep the secret
+# out of the config file.
 #[storage.credentials]
 #  access_key_id = ""
 #  secret_access_key = ""
