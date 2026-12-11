@@ -152,7 +152,7 @@ async fn get_store_path_info(
     let mut narinfo = object.to_nar_info(&nar)?;
 
     if narinfo.signature().is_none() {
-        let keypair = cache.keypair()?;
+        let keypair = cache.decrypt_keypair(state.keyring(), state.require_encrypted())?;
         narinfo.sign(&keypair);
     }
 

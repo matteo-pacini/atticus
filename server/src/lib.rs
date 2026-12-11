@@ -54,6 +54,7 @@ use tower_http::trace::TraceLayer;
 
 use access::http::{AuthState, apply_auth};
 use attic::cache::CacheName;
+use cache_keyring::CacheKeyring;
 use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
@@ -74,6 +75,9 @@ pub struct StateInner {
 
     /// Handle to the storage backend.
     storage: OnceCell<Arc<StorageBackendImpl>>,
+
+    /// Keys that encrypt cache signing keypairs at rest.
+    keyring: Option<Arc<CacheKeyring>>,
 }
 
 /// Request state.
@@ -102,12 +106,23 @@ struct RequestStateInner {
 }
 
 impl StateInner {
-    async fn new(config: Config) -> State {
+    async fn new(config: Config, keyring: Option<Arc<CacheKeyring>>) -> State {
         Arc::new(Self {
             config,
             database: OnceCell::new(),
             storage: OnceCell::new(),
+            keyring,
         })
+    }
+
+    /// Returns the keyring for cache signing keypairs, if one is configured.
+    fn keyring(&self) -> Option<&CacheKeyring> {
+        self.keyring.as_deref()
+    }
+
+    /// Returns whether plaintext cache signing keypairs are rejected.
+    fn require_encrypted(&self) -> bool {
+        self.config.cache_key_encryption.require_encrypted
     }
 
     /// Returns a handle to the database.
@@ -221,7 +236,9 @@ pub async fn run_api_server(
 ) -> Result<()> {
     eprintln!("Starting API server...");
 
-    let state = StateInner::new(config).await;
+    let keyring = CacheKeyring::load(&config.cache_key_encryption, |k| std::env::var_os(k))?;
+    let state = StateInner::new(config, keyring.map(Arc::new)).await;
+    cache_keyring::startup::check(&state).await.report()?;
 
     let listen = if let Some(cli_listen) = cli_listen {
         cli_listen
@@ -294,7 +311,7 @@ pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseC
 pub async fn run_migrations(config: Config) -> Result<()> {
     eprintln!("Running migrations...");
 
-    let state = StateInner::new(config).await;
+    let state = StateInner::new(config, None).await;
     let db = state.database().await?;
     Migrator::up(db, None).await?;
     db.close_by_ref().await?;
