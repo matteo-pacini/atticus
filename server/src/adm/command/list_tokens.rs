@@ -64,7 +64,8 @@ pub enum StatusFilter {
     /// Revoked tokens, expired or not.
     ///
     /// A token revoked by its JWT ID shows as expired once its revocation is
-    /// pruned, a day after the token expires. Subject and all-token
+    /// pruned, by the first garbage collection more than a day after the
+    /// token expires, if garbage collection is enabled. Subject and all-token
     /// revocations are never pruned.
     Revoked,
 
@@ -153,7 +154,8 @@ async fn list(
 /// Returns the status of `token` at `now`, in unix seconds.
 ///
 /// A token stays revoked after it expires, for as long as the revocation is
-/// stored: revocations by JWT ID are pruned a day after the token expires.
+/// stored: garbage collection, if enabled, prunes a revocation by JWT ID once
+/// the token has been expired for more than a day.
 fn status(token: &IssuedTokenModel, snapshot: &Snapshot, now: i64) -> Status {
     let revoked_by = snapshot.revoked_by(
         Some(&token.sub),

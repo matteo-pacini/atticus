@@ -22,6 +22,7 @@ use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
 use crate::database::entity::pin_object::{self, Entity as PinObject};
+use crate::database::revocation;
 use crate::storage::{StorageBackend, StorageBackendImpl};
 
 /// The most batches of Deleted chunks one garbage collection run reaps.
@@ -75,9 +76,11 @@ pub async fn run_garbage_collection(state: State, shutdown: CancellationToken) {
 pub async fn run_garbage_collection_once(state: &State) -> Result<()> {
     tracing::info!("Running garbage collection...");
 
-    run_time_based_garbage_collection(state, Utc::now()).await?;
+    let now = Utc::now();
+    run_time_based_garbage_collection(state, now).await?;
     run_reap_orphan_nars(state).await?;
     run_reap_orphan_chunks(state).await?;
+    run_prune_token_revocations(state, now).await?;
 
     Ok(())
 }
@@ -369,6 +372,21 @@ async fn reap_deleted_chunks(
     }
 
     Ok(deleted)
+}
+
+/// Deletes the token revocations that expired more than
+/// [`revocation::PRUNE_MARGIN_SECS`] before `now`.
+///
+/// Revocations without an expiry, which include every revocation by subject
+/// and of all tokens, are kept.
+#[instrument(skip_all)]
+async fn run_prune_token_revocations(state: &State, now: DateTime<Utc>) -> Result<()> {
+    let db = state.database().await?;
+    let deleted = revocation::prune_expired(db, now.timestamp()).await?;
+
+    tracing::info!("Pruned {} expired token revocations", deleted);
+
+    Ok(())
 }
 
 #[cfg(test)]
