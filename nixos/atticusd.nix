@@ -151,11 +151,16 @@ in
 
       environmentFile = lib.mkOption {
         description = ''
-          Path to an EnvironmentFile containing required environment
-          variables:
+          Path to an EnvironmentFile containing the JWT signing key, as one of
+          these environment variables:
 
+          - ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64 (recommended): The base64-encoded
+            HS256 JWT secret, at least 32 random bytes. Generate it with
+            `openssl rand -base64 32`.
           - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
             RS256 JWT secret. Generate it with `openssl genrsa -traditional 4096 | base64 -w0`.
+            Use RS256 only if a separate party must verify tokens without being able to
+            mint them.
 
           With S3 storage, also put the S3 keys here, as `AWS_ACCESS_KEY_ID`
           and `AWS_SECRET_ACCESS_KEY`, rather than in
@@ -258,9 +263,14 @@ in
         message = ''
           <option>services.atticusd.environmentFile</option> is not set.
 
-          Run `openssl genrsa -traditional 4096 | base64 -w0` and create a file with the following contents:
+          Run `openssl rand -base64 32` and create a file with the following contents:
 
-          ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64="output from command"
+          ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64="output from command"
+
+          To use RS256 instead, which only makes sense if a separate party must verify
+          tokens without being able to mint them, run
+          `openssl genrsa -traditional 4096 | base64 -w0` and set
+          ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 instead.
 
           Then, set `services.atticusd.environmentFile` to the quoted absolute path of the file.
         '';

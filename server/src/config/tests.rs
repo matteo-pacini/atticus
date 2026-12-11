@@ -175,16 +175,10 @@ fn is_child(test: &str) -> bool {
 
 /// Re-executes this test binary to run only `test`, with every server environment
 /// variable removed and `vars` set, and asserts that it passed.
-fn run_child(test: &str, vars: &[(&str, &str)]) -> std::process::Output {
-    run_child_with_args(test, vars, &[])
-}
-
-/// Like [`run_child`], passing `args` to the child's test harness as well.
-fn run_child_with_args(test: &str, vars: &[(&str, &str)], args: &[&str]) -> Output {
+fn run_child(test: &str, vars: &[(&str, &str)]) -> Output {
     let mut child = std::process::Command::new(env::current_exe().unwrap());
     child
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .args(args)
         .env(CHILD_ENV, test);
     for (key, _) in env::vars_os() {
         let key_str = key.to_string_lossy();
@@ -258,10 +252,7 @@ fn test_template_is_valid() {
     let template = include_str!("../config-template.toml")
         .replace("%database_url%", "sqlite::memory:")
         .replace("%storage_path%", "/var/lib/atticus/storage")
-        .replace(
-            r#"token-rs256-secret-base64 = "%token_rs256_secret_base64%""#,
-            &format!(r#"token-hs256-secret-base64 = "{HS256_SECRET_BASE64}""#),
-        );
+        .replace("%token_hs256_secret_base64%", HS256_SECRET_BASE64);
 
     let config = load_config_from_str(&template).unwrap();
     assert!(config.unknown_keys().is_empty());
@@ -1079,20 +1070,43 @@ fn test_xdg_paths() {
 }
 
 #[test]
-fn test_oobe_template_with_rs256_key() {
-    // The substitutions that the out-of-box setup makes.
+fn test_template_rs256_alternative_is_valid() {
+    // Swap the active HS256 key for the commented RS256 alternative.
     let template = include_str!("../config-template.toml")
-        .replace("%database_url%", "sqlite:///var/lib/atticus/server.db")
+        .replace("%database_url%", "sqlite::memory:")
         .replace("%storage_path%", "/var/lib/atticus/storage")
         .replace(
-            "%token_rs256_secret_base64%",
-            &base64(RS256_PRIVATE_KEY_PEM),
+            r#"token-hs256-secret-base64 = "%token_hs256_secret_base64%""#,
+            "",
+        )
+        .replace(
+            r#"#token-rs256-secret-base64 = """#,
+            &format!(
+                r#"token-rs256-secret-base64 = "{}""#,
+                base64(RS256_PRIVATE_KEY_PEM)
+            ),
         );
 
     let config = load_config_from_str(&template).unwrap();
     assert!(matches!(
         config.jwt.signing_config,
         JWTSigningConfig::RS256SignAndVerify(_)
+    ));
+    assert!(config.unknown_keys().is_empty());
+}
+
+#[test]
+fn test_oobe_template() {
+    // The substitutions that the out-of-box setup makes.
+    let template = include_str!("../config-template.toml")
+        .replace("%database_url%", "sqlite:///var/lib/atticus/server.db")
+        .replace("%storage_path%", "/var/lib/atticus/storage")
+        .replace("%token_hs256_secret_base64%", HS256_SECRET_BASE64);
+
+    let config = load_config_from_str(&template).unwrap();
+    assert!(matches!(
+        config.jwt.signing_config,
+        JWTSigningConfig::HS256SignAndVerify(_)
     ));
     assert!(matches!(config.storage, StorageConfig::Local(_)));
     assert_eq!(config.database.url, "sqlite:///var/lib/atticus/server.db");
@@ -1102,23 +1116,24 @@ fn test_oobe_template_with_rs256_key() {
 }
 
 #[test]
-#[ignore = "slow: generates an RSA-4096 key"]
 fn test_oobe_first_run() {
     const TEST: &str = "config::tests::test_oobe_first_run";
     if !is_child(TEST) {
         let config_home = TempDir::new();
         let data_home = TempDir::new();
-        let output = run_child_with_args(
+        let output = run_child(
             TEST,
             &[
                 ("XDG_CONFIG_HOME", config_home.path_str()),
                 ("XDG_DATA_HOME", data_home.path_str()),
             ],
-            &["--include-ignored"],
         );
 
-        // The printed root token is signed with the key written to the configuration.
+        // The generated key passes the key-strength check without a warning.
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("warning"), "warning printed:\n{stderr}");
+
+        // The printed root token is signed with the key written to the configuration.
         let jwt = stderr
             .lines()
             .find_map(|line| {
@@ -1129,6 +1144,10 @@ fn test_oobe_first_run() {
         let written =
             std::fs::read_to_string(config_home.path().join("atticus/server.toml")).unwrap();
         let config = load_config_from_str(&written).unwrap();
+        assert!(matches!(
+            config.jwt.signing_config,
+            JWTSigningConfig::HS256SignAndVerify(_)
+        ));
         let token = Token::from_jwt(jwt, &config.jwt.signing_config.into(), &None, &None).unwrap();
         assert_eq!(token.sub(), Some("root"));
         return;
