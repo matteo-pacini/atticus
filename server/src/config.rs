@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,6 +70,15 @@ const ENV_DATABASE_URL: &str = "ATTICUS_SERVER_DATABASE_URL";
 
 /// Deprecated name of [`ENV_DATABASE_URL`].
 const ENV_DATABASE_URL_DEPRECATED: &str = "ATTIC_SERVER_DATABASE_URL";
+
+/// Configuration keys, as paths of table names, whose values are secrets.
+///
+/// `database.url` is checked separately, as only a URL with a password is secret.
+const SECRET_KEYS: &[&[&str]] = &[
+    &["jwt", "signing", "token-rs256-secret-base64"],
+    &["jwt", "signing", "token-hs256-secret-base64"],
+    &["storage", "credentials", "secret_access_key"],
+];
 
 /// Unrecognized keys of a configuration table, collected with `#[serde(flatten)]`.
 ///
@@ -840,8 +850,58 @@ fn default_max_nar_info_size() -> usize {
 fn load_config_from_path(path: &Path) -> Result<Config> {
     tracing::info!("Using configurations: {:?}", path);
 
-    let config = std::fs::read_to_string(path)?;
-    parse_config(&config, &path.display().to_string())
+    let s = std::fs::read_to_string(path)?;
+    let config = parse_config(&s, &path.display().to_string())?;
+
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if let Some(warning) = permission_warning(path, mode, &s) {
+        eprintln!("{warning}");
+    }
+
+    Ok(config)
+}
+
+/// Returns a warning if the configuration `s`, read from `path`, holds a secret and its
+/// `mode` lets the group or others read it.
+fn permission_warning(path: &Path, mode: u32, s: &str) -> Option<String> {
+    if mode & 0o044 == 0 || !holds_secret(s) {
+        return None;
+    }
+
+    Some(format!(
+        "warning: {path} holds secrets but has mode {mode:04o}, so other users can read it; \
+        run `chmod 600 {path}`",
+        path = path.display(),
+        mode = mode & 0o777,
+    ))
+}
+
+/// Returns whether the configuration `s` holds a secret itself, rather than taking it from
+/// the environment.
+fn holds_secret(s: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(s) else {
+        return false;
+    };
+    let get = |key: &[&str]| -> Option<&toml::Value> {
+        let (last, parents) = key.split_last()?;
+        parents
+            .iter()
+            .try_fold(&table, |table, name| table.get(*name)?.as_table())?
+            .get(*last)
+    };
+
+    SECRET_KEYS.iter().any(|key| get(key).is_some())
+        || get(&["database", "url"])
+            .and_then(toml::Value::as_str)
+            .is_some_and(url_has_password)
+}
+
+/// Returns whether the URL `url` has a password in its userinfo, as in
+/// `postgres://user:password@host/db`.
+fn url_has_password(url: &str) -> bool {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next()?.rsplit_once('@'))
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
 }
 
 fn load_config_from_str(s: &str) -> Result<Config> {

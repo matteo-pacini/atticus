@@ -18,6 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Months, Utc};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
 
 use crate::access::{SignatureType, Token, decode_token_rs256_secret_base64};
 use crate::config;
@@ -74,7 +75,7 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
         .replace("%storage_path%", storage_path.to_str().unwrap())
         .replace("%token_rs256_secret_base64%", &rs256_secret_base64);
 
-    fs::write(config_path, config_content.as_bytes()).await?;
+    write_config(config_path, &config_content).await?;
 
     // Generate a JWT token
     let root_token = {
@@ -116,3 +117,22 @@ pub async fn run_oobe(config_path: &Path) -> Result<()> {
 
     Ok(())
 }
+
+/// Creates the configuration file at `path` with mode 0600 and writes `content` to it.
+///
+/// Fails if `path` already exists.
+async fn write_config(path: &Path, content: &str) -> Result<()> {
+    // The mode is set at creation, so the signing key is never readable by others.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.write_all(content.as_bytes()).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
