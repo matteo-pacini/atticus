@@ -285,7 +285,9 @@ pub(crate) async fn mark_accessed<C: ConnectionTrait>(
     // Writing the rows, not only reading them, closes a race with garbage
     // collection on PostgreSQL: a concurrent DELETE waits for this
     // transaction, then re-checks its condition and keeps the rows; or, if
-    // it deleted them first, the count falls short.
+    // it deleted them first, the count falls short. The two can also
+    // deadlock; PostgreSQL then aborts one of them, and an aborted pin
+    // returns a database error rather than the retry error.
     let mut updated = 0;
     for batch in hashes.chunks(BATCH_SIZE) {
         updated += Object::update_many()
