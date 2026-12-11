@@ -16,3 +16,20 @@ updates:
     commit-message:
       # Dependabot appends the colon: ".github: Bump …".
       prefix: ".github"
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    # The default. The minor-patch group counts as one PR, so this leaves room
+    # for up to four ungrouped major bumps at a time.
+    open-pull-requests-limit: 5
+    # Majors match no group, so each comes as its own PR. Security updates are
+    # not grouped either: applies-to defaults to version-updates.
+    groups:
+      minor-patch:
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      # Not "Cargo.lock": a major bump also edits Cargo.toml requirements.
+      prefix: "cargo"
