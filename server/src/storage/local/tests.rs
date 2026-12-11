@@ -130,7 +130,6 @@ async fn new_rejects_garbage_version() {
 }
 
 #[tokio::test]
-#[ignore = "a VERSION newer than supported is silently rewritten to 1 instead of refusing to start"]
 async fn new_rejects_newer_version() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("VERSION"), "2").unwrap();

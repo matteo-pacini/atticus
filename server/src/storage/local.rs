@@ -47,6 +47,9 @@ pub struct LocalRemoteFile {
     pub name: String,
 }
 
+/// The newest on-disk layout this server reads and writes.
+const LAYOUT_VERSION: u32 = 1;
+
 async fn read_version(storage_path: &Path) -> ServerResult<u32> {
     let version_path = storage_path.join("VERSION");
     let v = match fs::read_to_string(&version_path).await {
@@ -124,10 +127,20 @@ impl LocalBackend {
         })?;
 
         let version = read_version(&config.path).await?;
+        if version > LAYOUT_VERSION {
+            return Err(ErrorKind::StorageError(anyhow::anyhow!(
+                "Storage directory {} has layout version {}, but this server supports up to {}; \
+                 it was written by a newer server",
+                config.path.display(),
+                version,
+                LAYOUT_VERSION
+            ))
+            .into());
+        }
         if version == 0 {
             upgrade_0_to_1(&config.path).await?;
         }
-        write_version(&config.path, 1).await?;
+        write_version(&config.path, LAYOUT_VERSION).await?;
 
         Ok(Self { config })
     }
