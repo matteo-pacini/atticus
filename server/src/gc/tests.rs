@@ -1,10 +1,26 @@
-use chrono::{Duration as ChronoDuration, Utc};
-use sea_orm::ActiveValue::Set;
-use sea_orm::{EntityTrait, QueryOrder};
+use std::time::Duration;
 
-use super::run_time_based_garbage_collection;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use sea_orm::ActiveValue::Set;
+use sea_orm::{EntityTrait, PaginatorTrait, QueryOrder, QuerySelect};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    run_garbage_collection, run_garbage_collection_once, run_reap_orphan_chunks,
+    run_reap_orphan_nars, run_time_based_garbage_collection,
+};
+use crate::database::AtticDatabase;
+use crate::database::entity::Json as DbJson;
+use crate::database::entity::cache;
+use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
+use crate::database::entity::chunkref::Entity as ChunkRef;
+use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
-use crate::testing::TestServer;
+use crate::narinfo::Compression;
+use crate::testing::{TestServer, eventually};
+use attic::hash::Hash;
+
+const DAY: i32 = 86400;
 
 /// Returns the store path hashes of all objects, sorted.
 async fn object_hashes(server: &TestServer) -> Vec<String> {
@@ -18,18 +34,244 @@ async fn object_hashes(server: &TestServer) -> Vec<String> {
         .collect()
 }
 
+/// Returns the IDs of all NARs, sorted.
+async fn nar_ids(server: &TestServer) -> Vec<i64> {
+    Nar::find()
+        .order_by_asc(nar::Column::Id)
+        .all(server.db())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect()
+}
+
+/// Returns the state of chunk `id`, or `None` if its row is gone.
+async fn chunk_state(server: &TestServer, id: i64) -> Option<ChunkState> {
+    Chunk::find_by_id(id)
+        .select_only()
+        .column(chunk::Column::State)
+        .into_tuple()
+        .one(server.db())
+        .await
+        .unwrap()
+}
+
+/// Seeds a cache with the given retention period, in seconds.
+async fn seed_cache_with_retention(
+    server: &TestServer,
+    name: &str,
+    retention: Option<i32>,
+) -> cache::Model {
+    server
+        .seed_cache(name, |c| c.retention_period = Set(retention))
+        .await
+}
+
+/// Seeds an object created `created` ago and last accessed `accessed` ago.
+async fn seed_aged_object(
+    server: &TestServer,
+    cache: &cache::Model,
+    nar: &nar::Model,
+    store_path_hash: &str,
+    created: ChronoDuration,
+    accessed: Option<ChronoDuration>,
+) {
+    let now = Utc::now();
+    server
+        .seed_object(cache.id, nar.id, store_path_hash, |o| {
+            o.created_at = Set(now - created);
+            o.last_accessed_at = Set(accessed.map(|a| now - a));
+        })
+        .await;
+}
+
 /// Seeds a cache without its own retention period, holding one object per
 /// `(store_path_hash, age)`, each created `age` ago and never accessed.
 async fn seed_aged_objects(server: &TestServer, objects: &[(&str, ChronoDuration)]) {
     let cache = server.seed_cache("test", |_| {}).await;
     let nar = server.seed_nar(|_| {}).await;
     for (hash, age) in objects {
+        seed_aged_object(server, &cache, &nar, hash, *age, None).await;
+    }
+}
+
+/// Writes storage file `name` and seeds a chunk backed by it, then applies `f`
+/// before insertion.
+async fn seed_chunk_with_file(
+    server: &TestServer,
+    name: &str,
+    f: impl FnOnce(&mut chunk::ActiveModel),
+) -> chunk::Model {
+    let remote_file = server.put_storage_file(name, b"chunk data").await;
+    server
+        .seed_chunk(|c| {
+            c.remote_file_id = Set(remote_file.remote_file_id());
+            c.remote_file = Set(DbJson(remote_file));
+            f(c);
+        })
+        .await
+}
+
+async fn run_full_pass(server: &TestServer) {
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+    run_reap_orphan_nars(server.state()).await.unwrap();
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_considers_creation_and_last_access() {
+    let server = TestServer::new().await;
+    let cache = seed_cache_with_retention(&server, "test", Some(DAY)).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let (hour, two_days) = (ChronoDuration::hours(1), ChronoDuration::days(2));
+    seed_aged_object(&server, &cache, &nar, "never-accessed", two_days, None).await;
+    seed_aged_object(
+        &server,
+        &cache,
+        &nar,
+        "accessed-recently",
+        two_days,
+        Some(hour),
+    )
+    .await;
+    seed_aged_object(&server, &cache, &nar, "created-recently", hour, None).await;
+    seed_aged_object(
+        &server,
+        &cache,
+        &nar,
+        "accessed-long-ago",
+        two_days,
+        Some(two_days),
+    )
+    .await;
+
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        object_hashes(&server).await,
+        ["accessed-recently", "created-recently"]
+    );
+}
+
+#[tokio::test]
+async fn zero_retention_disables_collection() {
+    // No default and no per-cache period.
+    let server = TestServer::new().await;
+    let cache = seed_cache_with_retention(&server, "unset", None).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let decade = ChronoDuration::days(3650);
+    seed_aged_object(&server, &cache, &nar, "unset", decade, None).await;
+
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(object_hashes(&server).await, ["unset"]);
+
+    // A per-cache 0 overrides a non-zero default.
+    let server = TestServer::with_config(
+        r#"
+        [garbage-collection]
+        default-retention-period = "1day"
+        "#,
+    )
+    .await;
+    let cache = seed_cache_with_retention(&server, "explicit-zero", Some(0)).await;
+    let nar = server.seed_nar(|_| {}).await;
+    seed_aged_object(&server, &cache, &nar, "explicit-zero", decade, None).await;
+
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(object_hashes(&server).await, ["explicit-zero"]);
+}
+
+#[tokio::test]
+async fn default_retention_applies_only_to_caches_without_their_own() {
+    let server = TestServer::with_config(
+        r#"
+        [garbage-collection]
+        default-retention-period = "1day"
+        "#,
+    )
+    .await;
+    let default = seed_cache_with_retention(&server, "default", None).await;
+    let long = seed_cache_with_retention(&server, "long", Some(30 * DAY)).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let (hour, two_days) = (ChronoDuration::hours(1), ChronoDuration::days(2));
+    seed_aged_object(&server, &default, &nar, "default-old", two_days, None).await;
+    seed_aged_object(&server, &default, &nar, "default-young", hour, None).await;
+    seed_aged_object(&server, &long, &nar, "long-old", two_days, None).await;
+
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(object_hashes(&server).await, ["default-young", "long-old"]);
+}
+
+#[tokio::test]
+async fn nar_shared_with_another_cache_survives_full_pass() {
+    let server = TestServer::new().await;
+    let expiring = seed_cache_with_retention(&server, "expiring", Some(DAY)).await;
+    let keeping = seed_cache_with_retention(&server, "keeping", None).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let chunk = seed_chunk_with_file(&server, "shared-chunk", |_| {}).await;
+    server.seed_chunkref(nar.id, 0, Some(chunk.id)).await;
+    let two_days = ChronoDuration::days(2);
+    seed_aged_object(&server, &expiring, &nar, "expiring", two_days, None).await;
+    seed_aged_object(&server, &keeping, &nar, "keeping", two_days, None).await;
+
+    run_full_pass(&server).await;
+
+    assert_eq!(object_hashes(&server).await, ["keeping"]);
+    assert_eq!(nar_ids(&server).await, [nar.id]);
+    assert_eq!(
+        chunk_state(&server, chunk.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(server.storage_files(), ["shared-chunk"]);
+}
+
+#[tokio::test]
+async fn retention_cutoff_is_exclusive() {
+    let server = TestServer::new().await;
+    let cache = seed_cache_with_retention(&server, "test", Some(DAY)).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let cutoff = now - ChronoDuration::seconds(DAY.into());
+    let second = ChronoDuration::seconds(1);
+    let objects = [
+        ("at-cutoff", cutoff, None),
+        ("before-cutoff", cutoff - second, None),
+        ("accessed-at-cutoff", cutoff - second, Some(cutoff)),
+        (
+            "accessed-before-cutoff",
+            cutoff - second,
+            Some(cutoff - second),
+        ),
+    ];
+    for (hash, created, accessed) in objects {
         server
             .seed_object(cache.id, nar.id, hash, |o| {
-                o.created_at = Set(Utc::now() - *age);
+                o.created_at = Set(created);
+                o.last_accessed_at = Set(accessed);
             })
             .await;
     }
+
+    run_time_based_garbage_collection(server.state(), now)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        object_hashes(&server).await,
+        ["accessed-at-cutoff", "at-cutoff"]
+    );
 }
 
 #[tokio::test]
@@ -51,7 +293,7 @@ async fn default_retention_beyond_i32_seconds_keeps_young_objects() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 
@@ -78,7 +320,7 @@ async fn default_retention_of_2_pow_32_seconds_still_collects() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 
@@ -103,9 +345,328 @@ async fn default_retention_before_earliest_time_keeps_everything() {
     )
     .await;
 
-    run_time_based_garbage_collection(server.state())
+    run_time_based_garbage_collection(server.state(), Utc::now())
         .await
         .unwrap();
 
     assert_eq!(object_hashes(&server).await, ["fresh", "old"]);
+}
+
+#[tokio::test]
+async fn reap_orphan_nars_deletes_only_unreferenced_valid_unheld_nars() {
+    let server = TestServer::new().await;
+    let cache = server.seed_cache("test", |_| {}).await;
+    let orphan = server.seed_nar(|_| {}).await;
+    let chunk = server.seed_chunk(|_| {}).await;
+    server.seed_chunkref(orphan.id, 0, Some(chunk.id)).await;
+    let held = server.seed_nar(|n| n.holders_count = Set(1)).await;
+    let pending = server
+        .seed_nar(|n| n.state = Set(NarState::PendingUpload))
+        .await;
+    let used = server.seed_nar(|_| {}).await;
+    server.seed_object(cache.id, used.id, "used", |_| {}).await;
+
+    run_reap_orphan_nars(server.state()).await.unwrap();
+
+    assert_eq!(nar_ids(&server).await, [held.id, pending.id, used.id]);
+    assert_eq!(ChunkRef::find().count(server.db()).await.unwrap(), 0);
+    // The chunk itself is only reaped by the chunk pass.
+    assert_eq!(
+        chunk_state(&server, chunk.id).await,
+        Some(ChunkState::Valid)
+    );
+}
+
+#[tokio::test]
+async fn shared_chunk_is_reaped_after_its_last_nar() {
+    let server = TestServer::new().await;
+    let nar1 = server.seed_nar(|_| {}).await;
+    let nar2 = server.seed_nar(|_| {}).await;
+    let chunk = seed_chunk_with_file(&server, "shared-chunk", |_| {}).await;
+    server.seed_chunkref(nar1.id, 0, Some(chunk.id)).await;
+    let nar2_ref = server.seed_chunkref(nar2.id, 0, Some(chunk.id)).await;
+    // Keep nar2 alive for the first pass.
+    let cache = server.seed_cache("test", |_| {}).await;
+    let object = server
+        .seed_object(cache.id, nar2.id, "keeper", |_| {})
+        .await;
+
+    run_reap_orphan_nars(server.state()).await.unwrap();
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(nar_ids(&server).await, [nar2.id]);
+    assert_eq!(
+        chunk_state(&server, chunk.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(server.storage_files(), ["shared-chunk"]);
+
+    Object::delete_by_id(object.id)
+        .exec(server.db())
+        .await
+        .unwrap();
+    run_reap_orphan_nars(server.state()).await.unwrap();
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(nar_ids(&server).await, Vec::<i64>::new());
+    assert!(
+        ChunkRef::find_by_id(nar2_ref.id)
+            .one(server.db())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(chunk_state(&server, chunk.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn reap_orphan_chunks_keeps_held_pending_and_referenced_chunks() {
+    let server = TestServer::new().await;
+    let held = seed_chunk_with_file(&server, "held", |c| c.holders_count = Set(1)).await;
+    let pending = seed_chunk_with_file(&server, "pending", |c| {
+        c.state = Set(ChunkState::PendingUpload)
+    })
+    .await;
+    let referenced = seed_chunk_with_file(&server, "referenced", |_| {}).await;
+    let nar = server.seed_nar(|_| {}).await;
+    server.seed_chunkref(nar.id, 0, Some(referenced.id)).await;
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(chunk_state(&server, held.id).await, Some(ChunkState::Valid));
+    assert_eq!(
+        chunk_state(&server, pending.id).await,
+        Some(ChunkState::PendingUpload)
+    );
+    assert_eq!(
+        chunk_state(&server, referenced.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(server.storage_files(), ["held", "pending", "referenced"]);
+}
+
+#[tokio::test]
+async fn failed_chunk_file_deletion_does_not_block_other_chunks() {
+    let server = TestServer::new().await;
+    // A chunk whose file was never written: deleting it from storage fails.
+    let missing = server.seed_chunk(|_| {}).await;
+    let present = seed_chunk_with_file(&server, "present", |_| {}).await;
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(chunk_state(&server, present.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+    assert_ne!(
+        chunk_state(&server, missing.id).await,
+        Some(ChunkState::Valid)
+    );
+}
+
+#[tokio::test]
+#[ignore = "a deleted chunk whose storage file is already gone is never removed from the database"]
+async fn chunk_with_missing_file_is_removed() {
+    let server = TestServer::new().await;
+    let missing = server.seed_chunk(|_| {}).await;
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(chunk_state(&server, missing.id).await, None);
+}
+
+#[tokio::test]
+#[ignore = "deleted chunks whose storage files are gone fill the per-run batch and starve real deletions"]
+async fn chunks_with_missing_files_do_not_starve_deletions() {
+    let server = TestServer::new().await;
+    // One SQLite batch worth of deleted chunks with no file.
+    for _ in 0..500 {
+        server
+            .seed_chunk(|c| c.state = Set(ChunkState::Deleted))
+            .await;
+    }
+    let orphan = seed_chunk_with_file(&server, "orphan", |_| {}).await;
+
+    for _ in 0..2 {
+        run_reap_orphan_chunks(server.state()).await.unwrap();
+    }
+
+    assert_eq!(chunk_state(&server, orphan.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn reap_orphan_chunks_deletes_at_most_500_per_run_on_sqlite() {
+    let server = TestServer::new().await;
+    for i in 0..501 {
+        seed_chunk_with_file(&server, &format!("chunk-{i:03}"), |_| {}).await;
+    }
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    let remaining: Vec<ChunkState> = Chunk::find()
+        .select_only()
+        .column(chunk::Column::State)
+        .into_tuple()
+        .all(server.db())
+        .await
+        .unwrap();
+    assert_eq!(remaining, [ChunkState::Deleted]);
+    assert_eq!(server.storage_files().len(), 1);
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(Chunk::find().count(server.db()).await.unwrap(), 0);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn run_garbage_collection_returns_when_disabled_or_cancelled() {
+    let server = TestServer::with_config(
+        r#"
+        [garbage-collection]
+        interval = "0s"
+        "#,
+    )
+    .await;
+    // Interval 0 disables GC even though nothing ever cancels the token.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_garbage_collection(server.config().clone(), CancellationToken::new()),
+    )
+    .await
+    .expect("disabled GC must return immediately");
+
+    let server = TestServer::builder()
+        .config(
+            r#"
+            [garbage-collection]
+            interval = "1h"
+            "#,
+        )
+        .file_db()
+        .build()
+        .await;
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_garbage_collection(server.config().clone(), cancelled),
+    )
+    .await
+    .expect("GC with a cancelled token must return immediately");
+
+    // Cancelled while sleeping between runs, after the first run.
+    let nar = server.seed_nar(|_| {}).await;
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(run_garbage_collection(
+        server.config().clone(),
+        shutdown.clone(),
+    ));
+    eventually("the first GC run to reap the orphan NAR", || async {
+        Nar::find_by_id(nar.id)
+            .one(server.db())
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("GC must stop promptly when cancelled")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn run_garbage_collection_once_runs_all_passes() {
+    let server = TestServer::builder()
+        .config(
+            r#"
+            [garbage-collection]
+            default-retention-period = "1day"
+            "#,
+        )
+        .file_db()
+        .build()
+        .await;
+    let cache = server.seed_cache("test", |_| {}).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let chunk = seed_chunk_with_file(&server, "chunk", |_| {}).await;
+    server.seed_chunkref(nar.id, 0, Some(chunk.id)).await;
+    let two_days = ChronoDuration::days(2);
+    seed_aged_object(&server, &cache, &nar, "expired", two_days, None).await;
+
+    run_garbage_collection_once(server.config().clone())
+        .await
+        .unwrap();
+
+    assert_eq!(object_hashes(&server).await, Vec::<String>::new());
+    assert_eq!(nar_ids(&server).await, Vec::<i64>::new());
+    assert_eq!(chunk_state(&server, chunk.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn locked_nar_is_reaped_only_after_release() {
+    let server = TestServer::new().await;
+    let nar = server.seed_nar(|_| {}).await;
+    let hash = Hash::from_typed(&nar.nar_hash).unwrap();
+
+    let guard = server.db().find_and_lock_nar(&hash).await.unwrap().unwrap();
+    run_reap_orphan_nars(server.state()).await.unwrap();
+    assert_eq!(nar_ids(&server).await, [nar.id]);
+
+    drop(guard);
+    server.wait_holders_zero().await;
+    run_reap_orphan_nars(server.state()).await.unwrap();
+    assert_eq!(nar_ids(&server).await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn locked_chunk_is_reaped_only_after_release() {
+    let server = TestServer::new().await;
+    let chunk = seed_chunk_with_file(&server, "chunk", |_| {}).await;
+    let hash = Hash::from_typed(&chunk.chunk_hash).unwrap();
+
+    let guard = server
+        .db()
+        .find_and_lock_chunk(&hash, Compression::None)
+        .await
+        .unwrap()
+        .unwrap();
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+    assert_eq!(
+        chunk_state(&server, chunk.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(server.storage_files(), ["chunk"]);
+
+    drop(guard);
+    server.wait_holders_zero().await;
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+    assert_eq!(chunk_state(&server, chunk.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+/// Objects of a soft-deleted cache can no longer be served, and retention GC is
+/// the only thing that reclaims their space, so it still collects them.
+#[tokio::test]
+async fn retention_collects_objects_of_soft_deleted_caches() {
+    let server = TestServer::new().await;
+    let cache = server
+        .seed_cache("deleted", |c| {
+            c.retention_period = Set(Some(DAY));
+            c.deleted_at = Set(Some(Utc::now()));
+        })
+        .await;
+    let nar = server.seed_nar(|_| {}).await;
+    let (hour, two_days) = (ChronoDuration::hours(1), ChronoDuration::days(2));
+    seed_aged_object(&server, &cache, &nar, "expired", two_days, None).await;
+    seed_aged_object(&server, &cache, &nar, "young", hour, None).await;
+
+    run_time_based_garbage_collection(server.state(), Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(object_hashes(&server).await, ["young"]);
 }
