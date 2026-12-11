@@ -150,7 +150,6 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 #[test]
-#[ignore = "the average speed divides by whole milliseconds, so it is absurd when less than a millisecond has elapsed"]
 fn test_average_speed_below_one_millisecond() {
     assert_eq!(
         format!("{}/s", HumanBytes(20_000)),
