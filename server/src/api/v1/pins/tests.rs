@@ -1,6 +1,6 @@
 use super::*;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Query;
 use sea_orm::{ActiveModelTrait, Database, PaginatorTrait};
 use sea_orm_migration::MigratorTrait;
@@ -312,4 +312,53 @@ async fn finding_a_missing_pin_is_no_such_pin() {
             "{e}"
         );
     }
+}
+
+async fn last_accessed(
+    db: &DatabaseConnection,
+    cache: &CacheModel,
+    c: char,
+) -> Option<DateTime<Utc>> {
+    Object::find()
+        .filter(object::Column::CacheId.eq(cache.id))
+        .filter(object::Column::StorePathHash.eq(hash(c)))
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_accessed_at
+}
+
+#[tokio::test]
+async fn pinning_marks_the_closure_accessed() {
+    let (db, a, b) = closure_fixture().await;
+    let before = Utc::now();
+
+    pin_path(&db, &a, &name("keep"), &path('0'), &push_only())
+        .await
+        .unwrap();
+    for c in ['0', '1', '2'] {
+        assert!(last_accessed(&db, &a, c).await.unwrap() >= before, "{c}");
+    }
+    assert_eq!(last_accessed(&db, &b, '4').await, None);
+}
+
+#[tokio::test]
+async fn marking_a_deleted_object_accessed_asks_to_retry() {
+    let (db, a, _) = closure_fixture().await;
+
+    // `3` stands for an object that garbage collection deleted after the
+    // closure was read.
+    let txn = db.begin().await.unwrap();
+    let e = mark_accessed(&txn, a.id, &BTreeSet::from([hash('0'), hash('3')]))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("retry"), "{e}");
+    drop(txn);
+
+    assert_eq!(last_accessed(&db, &a, '0').await, None);
+    mark_accessed(&db, a.id, &BTreeSet::from([hash('0'), hash('1')]))
+        .await
+        .unwrap();
+    assert!(last_accessed(&db, &a, '0').await.is_some());
 }

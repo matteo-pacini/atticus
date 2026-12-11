@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
 
 use axum::extract::{Extension, Json, Path};
+use chrono::Utc;
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect,
     TransactionTrait,
@@ -245,6 +246,8 @@ pub(crate) async fn pin_path(
         return Err(ErrorKind::NoSuchObject.into());
     }
 
+    mark_accessed(&txn, cache.id, &closure).await?;
+
     let rows: Vec<_> = closure
         .into_iter()
         .map(|hash| pin_object::ActiveModel {
@@ -264,6 +267,45 @@ pub(crate) async fn pin_path(
     txn.commit().await.map_err(ServerError::database_error)?;
 
     Ok(outcome)
+}
+
+/// Sets `last_accessed_at` of the objects of cache `cache_id` whose hashes are
+/// in `closure` to now.
+///
+/// Fails with a request error that asks the client to retry if any of them
+/// no longer exists.
+pub(crate) async fn mark_accessed<C: ConnectionTrait>(
+    db: &C,
+    cache_id: i64,
+    closure: &BTreeSet<String>,
+) -> ServerResult<()> {
+    let now = Utc::now();
+    let hashes: Vec<_> = closure.iter().cloned().collect();
+
+    // Writing the rows, not only reading them, closes a race with garbage
+    // collection on PostgreSQL: a concurrent DELETE waits for this
+    // transaction, then re-checks its condition and keeps the rows; or, if
+    // it deleted them first, the count falls short.
+    let mut updated = 0;
+    for batch in hashes.chunks(BATCH_SIZE) {
+        updated += Object::update_many()
+            .col_expr(object::Column::LastAccessedAt, Expr::value(now))
+            .filter(object::Column::CacheId.eq(cache_id))
+            .filter(object::Column::StorePathHash.is_in(batch.iter().cloned()))
+            .exec(db)
+            .await
+            .map_err(ServerError::database_error)?
+            .rows_affected;
+    }
+
+    if updated < hashes.len() as u64 {
+        return Err(ErrorKind::RequestError(anyhow::anyhow!(
+            "Objects in the closure were deleted while pinning; retry"
+        ))
+        .into());
+    }
+
+    Ok(())
 }
 
 /// Returns the store path of the pin `name` of the cache with ID `cache_id`.
