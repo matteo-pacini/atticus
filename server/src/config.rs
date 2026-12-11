@@ -903,11 +903,58 @@ fn holds_secret(s: &str) -> bool {
 }
 
 /// Returns whether the URL `url` has a password in its userinfo, as in
-/// `postgres://user:password@host/db`.
+/// `postgres://user:password@host/db`, or in a query parameter, as in
+/// `postgres://host/db?password=password`.
+///
+/// A query parameter holds a password if its name, percent-decoded and with case ignored,
+/// contains `password` and its value is not empty.
 fn url_has_password(url: &str) -> bool {
-    url.split_once("://")
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next()?.rsplit_once('@'))
-        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let in_userinfo = rest
+        .split(['/', '?', '#'])
+        .next()
+        .and_then(|authority| authority.rsplit_once('@'))
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'));
+
+    let query = rest
+        .split('#')
+        .next()
+        .and_then(|rest| rest.split_once('?'))
+        .map_or("", |(_, query)| query);
+    let in_query = query.split('&').any(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            !value.is_empty() && percent_decode(key).to_lowercase().contains("password")
+        })
+    });
+
+    in_userinfo || in_query
+}
+
+/// Decodes the `%XX` escapes and `+` in the URL query component `s`, leaving a malformed
+/// escape as it is.
+fn percent_decode(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let escaped = (byte == b'%')
+            .then(|| tail.get(..2))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(decoded) => {
+                bytes.push(decoded);
+                rest = &tail[2..];
+            }
+            None => {
+                bytes.push(if byte == b'+' { b' ' } else { byte });
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn load_config_from_str(s: &str) -> Result<Config> {
