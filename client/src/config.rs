@@ -155,10 +155,11 @@ impl fmt::Debug for ServerTokenConfig {
 }
 
 impl ServerTokenConfig {
-    /// Get the token either directly from the config or through the token file
+    /// Get the token either directly from the config or through the token file,
+    /// without leading or trailing whitespace.
     pub fn get(&self) -> Result<String> {
         match self {
-            ServerTokenConfig::Raw { token } => Ok(token.clone()),
+            ServerTokenConfig::Raw { token } => Ok(token.trim().to_string()),
             ServerTokenConfig::File { token_file } => Ok(read_to_string(token_file)
                 .map(|t| t.trim().to_string())
                 .with_context(|| format!("Failed to read token from {token_file}"))?),
@@ -501,6 +502,9 @@ mod tests {
         assert_eq!(Some("secret".to_string()), server.token().unwrap());
         assert!(warnings.is_empty());
 
+        let (server, _) = parse_server("token = \" secret\\r\\n\"").unwrap();
+        assert_eq!(Some("secret".to_string()), server.token().unwrap());
+
         let (server, warnings) = parse_server("token-file = \"/run/token\"").unwrap();
         assert!(matches!(
             &server.token,
@@ -560,11 +564,7 @@ mod tests {
 
             let serialized = toml::to_string(&data).unwrap();
             let parsed: ConfigData = toml::from_str(&serialized).unwrap();
-            assert_eq!(
-                format!("{:?}", data.servers),
-                format!("{:?}", parsed.servers),
-                "{serialized}"
-            );
+            assert_eq!(serialized, toml::to_string(&parsed).unwrap());
         }
     }
 
@@ -753,8 +753,8 @@ mod tests {
         assert_eq!(0o600, mode(&path));
         let loaded = Config::from_path(path.clone()).unwrap();
         assert_eq!(
-            format!("{:?}", config.servers),
-            format!("{:?}", loaded.servers)
+            toml::to_string(&config.data).unwrap(),
+            toml::to_string(&loaded.data).unwrap()
         );
 
         fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();

@@ -187,15 +187,16 @@ pub async fn run(opts: Opts, config: Config) -> Result<()> {
 }
 
 async fn list_caches(sub: List, config: Config) -> Result<()> {
-    let server = if let Some(server_name) = &sub.server {
-        config
+    let (server_name, server) = if let Some(server_name) = &sub.server {
+        let server = config
             .servers
             .get(server_name)
-            .ok_or_else(|| anyhow!("Server \"{}\" does not exist", server_name.as_str()))?
+            .ok_or_else(|| anyhow!("Server \"{}\" does not exist", server_name.as_str()))?;
+        (server_name, server)
     } else {
-        config.default_server()?.1
+        config.default_server()?
     };
-    let api = ApiClient::from_server_config(server.clone())?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
     let response = api.list_caches().await?;
 
     for cache in response.caches {
@@ -207,7 +208,7 @@ async fn list_caches(sub: List, config: Config) -> Result<()> {
 
 async fn create_cache(sub: Create, config: Config) -> Result<()> {
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
-    let api = ApiClient::from_server_config(server.clone())?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
 
     let request = CreateCacheRequest {
         // TODO: Make this configurable?
@@ -232,7 +233,7 @@ async fn configure_cache(sub: Configure, config: Config) -> Result<()> {
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
     let patch = build_patch(&sub)?;
 
-    let api = ApiClient::from_server_config(server.clone())?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
     api.configure_cache(cache, &patch).await?;
 
     eprintln!(
@@ -314,7 +315,7 @@ async fn destroy_cache(sub: Destroy, config: Config) -> Result<()> {
         }
     }
 
-    let api = ApiClient::from_server_config(server.clone())?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
     api.destroy_cache(cache).await?;
 
     eprintln!("🗑️ The cache was destroyed.");
@@ -323,8 +324,8 @@ async fn destroy_cache(sub: Destroy, config: Config) -> Result<()> {
 }
 
 async fn show_cache_config(sub: Info, config: Config) -> Result<()> {
-    let (_, server, cache) = config.resolve_cache(&sub.cache)?;
-    let api = ApiClient::from_server_config(server.clone())?;
+    let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
     let cache_config = api.get_cache_config(cache).await?;
 
     if let Some(is_public) = cache_config.is_public {

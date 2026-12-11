@@ -16,6 +16,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 
+use crate::cache::ServerName;
 use crate::config::ServerConfig;
 use crate::version::ATTIC_DISTRIBUTOR;
 use attic::api::v1::cache_config::{CacheConfig, CreateCacheRequest, ListCachesResponse};
@@ -65,13 +66,18 @@ pub struct StructuredApiError {
 }
 
 impl ApiClient {
-    pub fn from_server_config(config: ServerConfig) -> Result<Self> {
-        let client = build_http_client(config.token()?.as_deref())?;
-
-        Ok(Self {
-            endpoint: parse_endpoint(&config.endpoint)?,
-            client,
-        })
+    /// Creates a client for the server `name`, configured by `config`.
+    ///
+    /// An invalid endpoint or token is an error that names the server; it
+    /// never includes the token.
+    pub fn from_server_config(name: &ServerName, config: ServerConfig) -> Result<Self> {
+        let build = || -> Result<Self> {
+            Ok(Self {
+                client: build_http_client(config.token()?.as_deref())?,
+                endpoint: parse_endpoint(&config.endpoint)?,
+            })
+        };
+        build().with_context(|| format!("Invalid configuration for server \"{}\"", name.as_str()))
     }
 
     /// Sets the API endpoint of this client.
@@ -276,7 +282,11 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
     headers.insert(USER_AGENT, HeaderValue::from_str(ATTIC_USER_AGENT).unwrap());
 
     if let Some(token) = token {
-        let mut auth_header = HeaderValue::from_str(&format!("bearer {}", token)).unwrap();
+        let mut auth_header = HeaderValue::from_str(&format!("bearer {}", token)).map_err(|_| {
+            anyhow!(
+                "The token contains a character that is not allowed in an HTTP header, such as a line break"
+            )
+        })?;
         auth_header.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_header);
     }

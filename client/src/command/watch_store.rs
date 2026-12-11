@@ -54,7 +54,7 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
     let store_dir = store.store_dir().to_owned();
 
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
-    let mut api = ApiClient::from_server_config(server.clone())?;
+    let mut api = ApiClient::from_server_config(server_name, server.clone())?;
 
     // Confirm remote cache validity, query cache config
     let cache_config = api.get_cache_config(cache).await?;

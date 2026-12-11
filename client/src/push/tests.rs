@@ -32,12 +32,15 @@ fn cache_name() -> CacheName {
 }
 
 fn api(endpoint: &str, token: Option<&str>) -> ApiClient {
-    ApiClient::from_server_config(ServerConfig {
-        endpoint: endpoint.to_string(),
-        token: token.map(|token| ServerTokenConfig::Raw {
-            token: token.to_string(),
-        }),
-    })
+    ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        ServerConfig {
+            endpoint: endpoint.to_string(),
+            token: token.map(|token| ServerTokenConfig::Raw {
+                token: token.to_string(),
+            }),
+        },
+    )
     .unwrap()
 }
 

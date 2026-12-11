@@ -60,7 +60,7 @@ pub async fn run(
 
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
 
-    let api = ApiClient::from_server_config(server.clone())?;
+    let api = ApiClient::from_server_config(server_name, server.clone())?;
     let cache_config = api.get_cache_config(cache).await?;
 
     let substituter = cache_config

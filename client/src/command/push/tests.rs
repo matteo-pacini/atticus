@@ -349,12 +349,15 @@ async fn test_push_to_real_server() {
         let server = TestServer::new().await;
         let url = server.spawn_tcp().await;
         let token = server.admin_token();
-        let api = ApiClient::from_server_config(ServerConfig {
-            endpoint: url.clone(),
-            token: Some(ServerTokenConfig::Raw {
-                token: token.clone(),
-            }),
-        })
+        let api = ApiClient::from_server_config(
+            &"demo".parse().unwrap(),
+            ServerConfig {
+                endpoint: url.clone(),
+                token: Some(ServerTokenConfig::Raw {
+                    token: token.clone(),
+                }),
+            },
+        )
         .unwrap();
         let cache = CacheName::new("demo".to_string()).unwrap();
         api.create_cache(
