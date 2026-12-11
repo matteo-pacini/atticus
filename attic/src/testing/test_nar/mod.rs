@@ -163,6 +163,12 @@ impl TestNar {
         self.nar
     }
 
+    /// Returns the dump produced by `nix-store --export`, which
+    /// `nix-store --import` reads to add the path to a store.
+    pub fn export(&self) -> &[u8] {
+        self.export
+    }
+
     /// Creates a new test target.
     pub fn get_target(&self) -> io::Result<Arc<NarDump>> {
         let target = NarDump::new(self.clone())?;
