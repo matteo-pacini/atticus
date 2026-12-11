@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 
-use crate::testing::{TestServer, body_bytes, body_string, fake_nar_info};
+use crate::testing::{TestServer, body_bytes, body_json, body_string, eventually, fake_nar_info};
 use attic::api::v1::upload_path::{ATTIC_NAR_INFO, UploadPathResultKind};
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
@@ -99,4 +99,98 @@ async fn errors_map_to_status_codes() {
     .body(Body::from(nar))
     .unwrap();
     assert_eq!(server.send(req).await.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unknown_route_is_json_not_found() {
+    let server = TestServer::new().await;
+
+    let res = server.get("/a/b/c/d", None).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = body_json(res).await;
+    assert_eq!(body["code"], 404);
+    assert_eq!(body["error"], "NotFound");
+}
+
+/// A known route with the wrong method gets axum's plain 405, not a JSON
+/// error.
+#[tokio::test]
+async fn wrong_method_is_method_not_allowed() {
+    let server = TestServer::new().await;
+    let req = TestServer::req(Method::DELETE, "/_api/v1/upload-path", None)
+        .body(Body::empty())
+        .unwrap();
+
+    let res = server.send(req).await;
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body_bytes(res).await.is_empty());
+}
+
+#[tokio::test]
+async fn root_serves_placeholder_page() {
+    let server = TestServer::new().await;
+
+    let res = server.get("/", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let content_type = res.headers()["content-type"].to_str().unwrap();
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+}
+
+/// The real server loop serves HTTP on the given address and returns once
+/// shutdown is requested.
+#[tokio::test]
+async fn api_server_serves_until_shutdown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
+
+    let server = TestServer::new().await;
+    // The probe is dropped before the server binds, so another process could
+    // take the port in between; unlikely enough for a test.
+    let addr = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(crate::run_api_server(
+        Some(addr),
+        server.config().clone(),
+        shutdown.clone(),
+    ));
+
+    eventually("the API server to accept connections", || async move {
+        TcpStream::connect(addr).await.is_ok()
+    })
+    .await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    shutdown.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_database_uses_wal() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    // In-memory databases always report `memory`, hence a database file.
+    let server = TestServer::builder().file_db().build().await;
+    let db = server.db();
+
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "PRAGMA journal_mode",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get_by_index::<String>(0).unwrap(), "wal");
 }

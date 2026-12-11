@@ -228,3 +228,6 @@ pub(crate) async fn create_cache(
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
