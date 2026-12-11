@@ -3,14 +3,15 @@
 //! We automatically edit the user's `netrc` to add cache server
 //! tokens.
 //!
-//! This is a very naive implementation. The whole thing should be
-//! refactored to be cleaner and operate on streams.
+//! The file is edited in place: only the password of the machine being
+//! configured changes, or a new entry is added. Everything else, including
+//! comments, macros, other entries and formatting, is kept as it is.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use tokio::fs::{self, OpenOptions};
@@ -19,37 +20,40 @@ use xdg::BaseDirectories;
 
 use crate::config::Redacted;
 
-/// The permission the configuration file should have.
+/// The permission a new netrc file gets.
 const FILE_MODE: u32 = 0o600;
 
-#[derive(Debug)]
+/// A Nix netrc file. Its `Debug` output redacts the contents, which hold
+/// passwords.
 pub struct NixNetrc {
     /// Path to write the modified netrc back to.
     path: Option<PathBuf>,
 
-    /// Machines in the netrc file.
-    machines: HashMap<String, Machine>,
+    /// The contents of the file, as edited so far.
+    text: String,
 }
 
-/// A machine entry. Its `Debug` output redacts the password.
+impl fmt::Debug for NixNetrc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NixNetrc")
+            .field("path", &self.path)
+            .field("text", &Redacted)
+            .finish()
+    }
+}
+
+/// An entry of a netrc file, as read by curl. Its `Debug` output redacts
+/// the password.
 #[derive(PartialEq, Eq)]
 struct Machine {
     /// A password.
     password: Option<String>,
-
-    /// Any other tokens that we must preserve.
-    ///
-    /// We output in pairs when reserializing. Curl allows the key
-    /// and value to be on different lines, but who knows about other
-    /// implementations?
-    other: Vec<String>,
 }
 
 impl fmt::Debug for Machine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Machine")
             .field("password", &self.password.as_ref().map(|_| Redacted))
-            .field("other", &self.other)
             .finish()
     }
 }
@@ -63,15 +67,16 @@ impl NixNetrc {
 
     /// Loads the netrc at `path`, which need not exist yet.
     pub async fn load(path: Option<PathBuf>) -> Result<Self> {
-        let machines = match &path {
+        let text = match &path {
             Some(path) if path.exists() => {
-                let content = fs::read_to_string(path).await?;
-                parse_machines(&content)?
+                let text = fs::read_to_string(path).await?;
+                parse_machines(&text)?;
+                text
             }
-            _ => HashMap::new(),
+            _ => String::new(),
         };
 
-        Ok(Self { path, machines })
+        Ok(Self { path, text })
     }
 
     /// Returns the path to the netrc file.
@@ -80,112 +85,273 @@ impl NixNetrc {
     }
 
     /// Saves the modified configuration file.
+    ///
+    /// The new contents are written to a temporary file next to the netrc,
+    /// which then replaces it, so a failed write leaves the old file intact.
+    /// If the netrc is a symlink, the file it points to is replaced. The
+    /// directory is created if it doesn't exist.
     pub async fn save(&self) -> Result<()> {
-        if let Some(path) = &self.path {
-            let mut content = String::new();
-            serialize_machines(&mut content, &self.machines)?;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| anyhow!("Don't know how to save the netrc"))?;
 
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).await?;
+        // Replace the file a symlink points to, not the symlink. A dangling
+        // symlink is written through, which creates its target.
+        let target = match fs::canonicalize(path).await {
+            Ok(target) => target,
+            Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
+            Err(e) => return Err(e.into()),
+        };
+
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir).await?;
+        }
+
+        match write_replacing(&target, &self.text).await {
+            Ok(()) => Ok(()),
+            // The atomic replacement needs to create a file in the directory.
+            // When only the file itself is writable, write it in place,
+            // keeping its mode.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && target.exists() => {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)
+                    .await?;
+                file.write_all(self.text.as_bytes()).await?;
+                file.sync_all().await?;
+                Ok(())
             }
-
-            // This isn't atomic, so some other process might chmod it
-            // to something else before we write. We don't handle this case.
-            if path.exists() {
-                let permissions = Permissions::from_mode(FILE_MODE);
-                fs::set_permissions(path, permissions).await?;
-            }
-
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(FILE_MODE)
-                .open(path)
-                .await?;
-
-            file.write_all(content.as_bytes()).await?;
-            // A tokio File completes writes in the background; without this
-            // the write may still be pending when the file is dropped.
-            file.flush().await?;
-            Ok(())
-        } else {
-            Err(anyhow!("Don't know how to save the netrc"))
+            Err(e) => Err(e.into()),
         }
     }
 
-    /// Adds a token as a password.
+    /// Sets the password of `machine` to `token`.
+    ///
+    /// The first entry for `machine` gets the new password, replacing its
+    /// password if it has one. Without an entry, one is added before the
+    /// `default` entry, or at the end.
     pub fn add_token(&mut self, machine: String, token: String) {
-        if let Some(m) = self.machines.get_mut(&machine) {
-            m.password = Some(token);
-        } else {
-            self.machines.insert(
-                machine,
-                Machine {
-                    password: Some(token),
-                    other: Vec::new(),
-                },
-            );
+        let (range, insert) = self.token_edit(&machine, &token);
+        self.text.replace_range(range, &insert);
+    }
+
+    /// Returns the byte range of the text to replace, and its replacement, to
+    /// set the password of `machine` to `token`.
+    fn token_edit(&self, machine: &str, token: &str) -> (std::ops::Range<usize>, String) {
+        let tokens = tokenize(&self.text);
+
+        let mut i = 0;
+        let mut entry = None;
+        while i < tokens.tokens.len() {
+            match tokens.tokens[i].text {
+                "machine" => {
+                    if entry.is_some() {
+                        break;
+                    }
+                    if tokens.tokens.get(i + 1).map(|t| t.text) == Some(machine) {
+                        entry = Some(i + 1);
+                    }
+                    i += 2;
+                }
+                "default" if entry.is_some() => break,
+                "password" if entry.is_some() => {
+                    if let Some(value) = tokens.tokens.get(i + 1) {
+                        return (value.start..value.end, token.to_string());
+                    }
+                    break;
+                }
+                "login" | "account" | "password" | "macdef" => i += 2,
+                _ => i += 1,
+            }
         }
+
+        if let Some(name) = entry {
+            let end = tokens.tokens[name].end;
+            return (end..end, format!(" password {token}"));
+        }
+
+        let block = format!("machine {machine}\npassword {token}\n");
+        if let Some(default) = tokens.tokens.iter().find(|t| t.text == "default") {
+            return (default.start..default.start, block);
+        }
+
+        let end = self.text.len();
+        let mut insert = String::new();
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            insert.push('\n');
+        }
+        if tokens.open_macdef {
+            // A macro body runs to the first empty line.
+            insert.push('\n');
+        }
+        insert.push_str(&block);
+        (end..end, insert)
     }
 }
 
+/// Writes `text` to a new file next to `path` and renames it over `path`.
+async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = dir.join(format!(".{name}.atticus-{}-{nanos}", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .open(&temp)
+        .await?;
+
+    let result = async {
+        file.write_all(text.as_bytes()).await?;
+        file.sync_all().await?;
+        fs::rename(&temp, path).await
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp).await;
+    }
+    result
+}
+
+/// A token of a netrc file and its byte range.
+struct Token<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+/// The tokens of a netrc file, read the way curl reads them.
+struct Tokens<'a> {
+    tokens: Vec<Token<'a>>,
+
+    /// Whether the file ends inside a macro body.
+    open_macdef: bool,
+}
+
+/// Splits a netrc file into tokens.
+///
+/// A line whose first non-blank character is `#` is a comment. The body of
+/// a `macdef` runs from the next line to the first empty line, and is not
+/// tokenized. A token that starts with `"` runs to the next unescaped `"`.
+fn tokenize(netrc: &str) -> Tokens<'_> {
+    let bytes = netrc.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut line_start = true;
+    let mut open_macdef = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'#' if line_start => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => {
+                line_start = false;
+                let start = i;
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i = (i + 1).min(bytes.len());
+                    while !netrc.is_char_boundary(i) {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                        i += 1;
+                    }
+                }
+                tokens.push(Token {
+                    text: &netrc[start..i],
+                    start,
+                    end: i,
+                });
+
+                let n = tokens.len();
+                if n >= 2 && tokens[n - 2].text == "macdef" {
+                    // Skip the body: the rest of this line, then every line up
+                    // to and including the first empty one.
+                    open_macdef = true;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    while i < bytes.len() {
+                        i += 1;
+                        let line_end = netrc[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                        let empty = netrc[i..line_end].trim_end_matches('\r').is_empty();
+                        if empty && line_end < bytes.len() {
+                            i = line_end + 1;
+                            open_macdef = false;
+                            break;
+                        }
+                        i = line_end;
+                    }
+                    line_start = true;
+                }
+            }
+        }
+    }
+
+    Tokens {
+        tokens,
+        open_macdef,
+    }
+}
+
+/// Reads the entries of a netrc file, keyed by machine name, with `""` for
+/// the `default` entry.
 fn parse_machines(netrc: &str) -> Result<HashMap<String, Machine>> {
+    let tokens = tokenize(netrc).tokens;
     let mut machines = HashMap::new();
-    let mut cur_machine = None;
+    let mut cur_machine: Option<(String, Machine)> = None;
 
-    let mut cur;
-    let mut remaining = netrc;
-    while !remaining.is_empty() {
-        (cur, remaining) = get_next_token(remaining);
-
-        match cur {
-            "" => {
-                break;
-            }
-            "default" => {
-                if let Some((name, machine)) = cur_machine {
-                    machines.insert(name, machine);
+    let mut tokens = tokens.iter().map(|t| t.text);
+    while let Some(token) = tokens.next() {
+        match token {
+            "machine" | "default" => {
+                if let Some((name, machine)) = cur_machine.take() {
+                    machines.entry(name).or_insert(machine);
                 }
-
-                cur_machine = Some((
-                    "".to_string(),
-                    Machine {
-                        password: None,
-                        other: Vec::new(),
-                    },
-                ));
-            }
-            "machine" => {
-                let (m_name, m_remaining) = get_next_token(remaining);
-                remaining = m_remaining;
-
-                if let Some((name, machine)) = cur_machine {
-                    machines.insert(name, machine);
-                }
-
-                cur_machine = Some((
-                    m_name.to_string(),
-                    Machine {
-                        password: None,
-                        other: Vec::new(),
-                    },
-                ));
+                let name = if token == "default" {
+                    Some("")
+                } else {
+                    tokens.next()
+                };
+                // A `machine` keyword without a name starts no entry.
+                cur_machine = name.map(|name| (name.to_string(), Machine { password: None }));
             }
             "password" => {
-                let (m_password, m_remaining) = get_next_token(remaining);
-                remaining = m_remaining;
-
+                let password = tokens.next();
                 if let Some((_, machine)) = &mut cur_machine {
-                    machine.password = Some(m_password.to_string());
+                    machine.password = password.map(str::to_string);
                 } else {
                     return Err(anyhow!("Password field outside a machine block"));
                 }
             }
+            "login" | "account" | "macdef" => {
+                if cur_machine.is_none() {
+                    return Err(anyhow!("Unknown token {} outside a machine block", token));
+                }
+                tokens.next();
+            }
             tok => {
-                if let Some((_, machine)) = &mut cur_machine {
-                    machine.other.push(tok.to_string());
-                } else {
+                if cur_machine.is_none() {
                     return Err(anyhow!("Unknown token {} outside a machine block", tok));
                 }
             }
@@ -193,96 +359,72 @@ fn parse_machines(netrc: &str) -> Result<HashMap<String, Machine>> {
     }
 
     if let Some((name, machine)) = cur_machine {
-        machines.insert(name, machine);
+        machines.entry(name).or_insert(machine);
     }
 
     Ok(machines)
 }
 
-fn serialize_machines(w: &mut impl fmt::Write, machines: &HashMap<String, Machine>) -> Result<()> {
-    for (name, machine) in machines.iter() {
-        if name.is_empty() {
-            writeln!(w, "default")?;
-        } else {
-            writeln!(w, "machine {}", name)?;
-        }
-
-        if let Some(password) = &machine.password {
-            writeln!(w, "password {}", password)?;
-        }
-
-        for chunk in machine.other.chunks(2) {
-            writeln!(w, "{}", chunk.join(" "))?;
-        }
-    }
-
-    Ok(())
-}
-
-fn get_next_token(s: &str) -> (&str, &str) {
-    let s = strip_leading_whitespace(s);
-    if let Some(idx) = s.find(['\n', ' ', '\t']) {
-        (&s[..idx], strip_leading_whitespace(&s[idx + 1..]))
-    } else {
-        (s, "")
-    }
-}
-
-fn strip_leading_whitespace(s: &str) -> &str {
-    if let Some(idx) = s.find(|c| c != '\n' && c != ' ' && c != '\t') {
-        &s[idx..]
-    } else {
-        ""
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
     fn test_debug_redacts_password() {
-        let machines = parse_machines(
-            "machine cache.example login atticus password NetrcT0kenRw5Lp\nmachine bare.example\n",
-        )
-        .unwrap();
+        let text =
+            "machine cache.example login atticus password NetrcT0kenRw5Lp\nmachine bare.example\n";
 
-        let debug = format!("{machines:?}");
+        let debug = format!("{:?}", parse_machines(text).unwrap());
         assert!(!debug.contains("NetrcT0kenRw5Lp"), "{debug}");
         assert!(debug.contains("password: Some(<redacted>)"), "{debug}");
         assert!(debug.contains("password: None"), "{debug}");
-        assert!(debug.contains(r#"["login", "atticus"]"#), "{debug}");
+
+        let debug = format!("{:?}", netrc(text));
+        assert!(!debug.contains("NetrcT0kenRw5Lp"), "{debug}");
+        assert!(debug.contains("text: <redacted>"), "{debug}");
     }
 
-    #[test]
-    fn test_netrc_strip() {
-        assert_eq!("", strip_leading_whitespace("   "));
-        assert_eq!("a", strip_leading_whitespace("   a"));
-        assert_eq!("abc", strip_leading_whitespace("   \t\t\n\nabc"));
-        assert_eq!("abc", strip_leading_whitespace("abc"));
+    fn netrc(text: &str) -> NixNetrc {
+        NixNetrc {
+            path: None,
+            text: text.to_string(),
+        }
+    }
+
+    fn edit(text: &str, machine: &str, token: &str) -> String {
+        let mut netrc = netrc(text);
+        netrc.add_token(machine.to_string(), token.to_string());
+        netrc.text
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
     fn test_netrc_tokenization() {
-        assert_eq!(("", ""), get_next_token(""));
-        assert_eq!(("", ""), get_next_token(" "));
-        assert_eq!(("", ""), get_next_token("\n"));
-        assert_eq!(("", ""), get_next_token("\t"));
+        let text = "machine a password \"p q\"\n  # c d\nmacdef m\nx y\n\nlogin l";
+        let tokens: Vec<_> = tokenize(text).tokens.iter().map(|t| t.text).collect();
+        assert_eq!(
+            vec![
+                "machine", "a", "password", "\"p q\"", "macdef", "m", "login", "l"
+            ],
+            tokens
+        );
 
-        assert_eq!(("a", ""), get_next_token("a "));
-        assert_eq!(("a", ""), get_next_token(" a"));
-        assert_eq!(("a", ""), get_next_token("  a "));
+        // A `#` that doesn't start a line is part of a token.
+        let tokens: Vec<_> = tokenize("password a#b #c")
+            .tokens
+            .iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(vec!["password", "a#b", "#c"], tokens);
 
-        assert_eq!(("abc", ""), get_next_token("abc"));
-
-        assert_eq!(("a", "b"), get_next_token("a b"));
-        assert_eq!(("a", "b c"), get_next_token("a b c"));
-        assert_eq!(("a", "b\nc"), get_next_token("a\nb\nc"));
-        assert_eq!(("a", "b\nc"), get_next_token("a\tb\nc"));
-
-        assert_eq!(("a", "b c"), get_next_token("a       b c"));
-        assert_eq!(("a", "b\nc"), get_next_token("a\n\n\nb\nc"));
-        assert_eq!(("a", "b\nc"), get_next_token("a\n\t\nb\nc"));
+        assert!(tokenize("macdef m\nbody\n").open_macdef);
+        assert!(!tokenize("macdef m\nbody\n\n").open_macdef);
     }
 
     #[test]
@@ -291,75 +433,59 @@ mod tests {
             "default password hunter2 machine localhost login login password 114514",
         )
         .unwrap();
-        eprintln!("{:#?}", machines);
 
         assert_eq!(Some("114514".to_string()), machines["localhost"].password);
-
-        let mut serialized = String::new();
-        serialize_machines(&mut serialized, &machines).unwrap();
-        eprintln!("{}", serialized);
-
-        let reparse = parse_machines(&serialized).unwrap();
-        assert_eq!(machines, reparse);
-    }
-
-    #[tokio::test]
-    async fn test_netrc_save_contents() {
-        let path = std::env::temp_dir().join(format!(
-            "attic-test-netrc-save-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-
-        let mut netrc = NixNetrc {
-            path: Some(path.clone()),
-            machines: HashMap::new(),
-        };
-
-        // The write must be complete when save() returns; repeat so an
-        // incomplete write shows up reliably.
-        let mut results = Vec::new();
-        for i in 0..20 {
-            netrc.add_token("a.example".to_string(), format!("token{i}"));
-            netrc.save().await.unwrap();
-            let written = std::fs::read_to_string(&path).unwrap();
-            results.push((netrc.machines["a.example"].password.clone(), written));
-        }
-        std::fs::remove_file(&path).unwrap();
-
-        for (expected, written) in results {
-            let machines = parse_machines(&written).unwrap();
-            assert_eq!(1, machines.len(), "{written:?}");
-            assert_eq!(expected, machines["a.example"].password);
-        }
-    }
-
-    fn serialize(machines: &HashMap<String, Machine>) -> String {
-        let mut out = String::new();
-        serialize_machines(&mut out, machines).unwrap();
-        out
+        assert_eq!(Some("hunter2".to_string()), machines[""].password);
     }
 
     #[test]
     fn test_netrc_add_token() {
-        let mut netrc = NixNetrc {
-            path: None,
-            machines: parse_machines("machine a.example login alice password old\n").unwrap(),
-        };
-
-        netrc.add_token("a.example".to_string(), "new".to_string());
+        let text = "machine a.example login alice password old\n";
         assert_eq!(
-            "machine a.example\npassword new\nlogin alice\n",
-            serialize(&netrc.machines),
+            "machine a.example login alice password new\n",
+            edit(text, "a.example", "new")
         );
 
-        netrc.add_token("b.example".to_string(), "tok".to_string());
-        assert_eq!(2, netrc.machines.len());
-        assert_eq!(Some("tok"), netrc.machines["b.example"].password.as_deref());
-        assert!(netrc.machines["b.example"].other.is_empty());
+        assert_eq!(
+            "machine a.example login alice password old\nmachine b.example\npassword tok\n",
+            edit(text, "b.example", "tok")
+        );
+
+        // An entry without a password gets one after its name.
+        assert_eq!(
+            "machine a.example password tok login alice\n",
+            edit("machine a.example login alice\n", "a.example", "tok")
+        );
+
+        // The first entry for a machine is the one curl uses.
+        assert_eq!(
+            "machine a.example password new\nmachine a.example password other\n",
+            edit(
+                "machine a.example password old\nmachine a.example password other\n",
+                "a.example",
+                "new"
+            )
+        );
+
+        assert_eq!(
+            "machine a.example\npassword tok\n",
+            edit("", "a.example", "tok")
+        );
+    }
+
+    /// Everything but the password being replaced is kept byte for byte.
+    #[test]
+    fn test_netrc_edit_keeps_other_bytes() {
+        let text = "# my credentials\r\n\nmachine  a.example\tlogin  alice\n  password old # not a comment\n\nmachine b.example password \"q r\" macdef init\ncd /pub\n\ndefault login anonymous password me@example\n";
+
+        assert_eq!(
+            text.replace("password old", "password new"),
+            edit(text, "a.example", "new")
+        );
+        assert_eq!(
+            text.replace("password \"q r\"", "password tok"),
+            edit(text, "b.example", "tok")
+        );
     }
 
     #[test]
@@ -375,18 +501,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "a comment line before the first machine is rejected as an unknown token"]
     fn test_netrc_parse_leading_comment() {
-        let machines = parse_machines("# my credentials\nmachine a.example password p\n").unwrap();
+        let text = "# my credentials\nmachine a.example password p\n";
+        let machines = parse_machines(text).unwrap();
         assert_eq!(Some("p"), machines["a.example"].password.as_deref());
+
+        assert_eq!(
+            "# my credentials\nmachine a.example password q\n",
+            edit(text, "a.example", "q")
+        );
     }
 
     #[test]
-    #[ignore = "comment words inside a machine block are kept as tokens and written back as non-comment lines"]
     fn test_netrc_comment_in_block() {
-        let machines =
-            parse_machines("machine a.example password p\n# alpha beta gamma\n").unwrap();
-        let out = serialize(&machines);
+        let out = edit(
+            "machine a.example password p\n# alpha beta gamma\n",
+            "b.example",
+            "q",
+        );
 
         for line in out.lines() {
             if ["alpha", "beta", "gamma"].iter().any(|w| line.contains(w)) {
@@ -396,44 +528,74 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            Some("q"),
+            parse_machines(&out).unwrap()["b.example"]
+                .password
+                .as_deref()
+        );
     }
 
     #[test]
-    #[ignore = "a trailing `machine` keyword without a name is written back as `default`, which matches every host"]
     fn test_netrc_trailing_bare_machine() {
-        let machines = parse_machines("machine a.example password p\nmachine\n").unwrap();
-        let out = serialize(&machines);
+        let text = "machine a.example password p\nmachine\n";
+        assert!(!parse_machines(text).unwrap().contains_key(""));
+
+        let out = edit(text, "a.example", "q");
         assert!(!out.contains("default"), "{out:?}");
+        assert_eq!("machine a.example password q\nmachine\n", out);
     }
 
     #[test]
-    #[ignore = "`default` can be written before `machine` entries, where it shadows them"]
     fn test_netrc_default_last() {
-        // Machines live in a HashMap whose iteration order is randomised per
-        // instance; repeat so an order-dependent writer is caught reliably.
-        for _ in 0..20 {
-            let machines = parse_machines(
-                "machine a.example password a\nmachine b.example password b\ndefault password d\n",
-            )
-            .unwrap();
-            let out = serialize(&machines);
-            assert!(out.ends_with("default\npassword d\n"), "{out:?}");
-        }
+        let out = edit(
+            "machine a.example password a\nmachine b.example password b\ndefault password d\n",
+            "c.example",
+            "c",
+        );
+
+        assert_eq!(
+            "machine a.example password a\nmachine b.example password b\nmachine c.example\npassword c\ndefault password d\n",
+            out
+        );
+        assert!(out.ends_with("default password d\n"), "{out:?}");
     }
 
     #[test]
-    #[ignore = "`macdef` bodies are tokenized like credentials and lose their terminating blank line"]
     fn test_netrc_macdef() {
-        let machines = parse_machines(
-            "machine a.example password p macdef init\ncd /pub\npassword leak\n\nmachine b.example password q\n",
-        )
-        .unwrap();
+        let text = "machine a.example password p macdef init\ncd /pub\npassword leak\n\nmachine b.example password q\n";
+        let machines = parse_machines(text).unwrap();
         assert_eq!(Some("p"), machines["a.example"].password.as_deref());
 
-        let out = serialize(&machines);
+        let out = edit(text, "a.example", "new");
         assert!(
             out.contains("macdef init\ncd /pub\npassword leak\n\n"),
             "{out:?}"
+        );
+        let machines = parse_machines(&out).unwrap();
+        assert_eq!(Some("new"), machines["a.example"].password.as_deref());
+        assert_eq!(Some("q"), machines["b.example"].password.as_deref());
+    }
+
+    /// A new entry after a macro that runs to the end of the file is not
+    /// part of the macro.
+    #[test]
+    fn test_netrc_add_after_open_macdef() {
+        let out = edit(
+            "machine a.example password p macdef init\ncd /pub\n",
+            "b.example",
+            "q",
+        );
+
+        assert_eq!(
+            "machine a.example password p macdef init\ncd /pub\n\nmachine b.example\npassword q\n",
+            out
+        );
+        assert_eq!(
+            Some("q"),
+            parse_machines(&out).unwrap()["b.example"]
+                .password
+                .as_deref()
         );
     }
 
@@ -444,26 +606,107 @@ mod tests {
 
         let mut netrc = NixNetrc {
             path: Some(path.clone()),
-            machines: HashMap::new(),
+            text: String::new(),
         };
         netrc.add_token("a.example".to_string(), "tok".to_string());
         netrc.save().await.unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(FILE_MODE, mode);
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(netrc.machines, parse_machines(&written).unwrap());
+        assert_eq!(FILE_MODE, mode(&path));
+        assert_eq!(netrc.text, std::fs::read_to_string(&path).unwrap());
 
+        // The replacement is a new file, readable by its owner only.
         std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
         netrc.add_token("b.example".to_string(), "tok2".to_string());
         netrc.save().await.unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(FILE_MODE, mode);
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(netrc.machines, parse_machines(&written).unwrap());
+        assert_eq!(FILE_MODE, mode(&path));
+        assert_eq!(netrc.text, std::fs::read_to_string(&path).unwrap());
+
+        // No temporary files are left behind.
+        assert_eq!(1, std::fs::read_dir(dir.path()).unwrap().count());
 
         netrc.path = None;
         assert!(netrc.save().await.is_err());
+    }
+
+    /// The netrc is replaced, not rewritten: a reader that opened the old
+    /// file still sees all of it.
+    #[tokio::test]
+    async fn test_netrc_save_replaces_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        std::fs::write(&path, "machine a.example password old\n").unwrap();
+        let old = std::fs::File::open(&path).unwrap();
+
+        let mut netrc = NixNetrc {
+            path: Some(path.clone()),
+            text: std::fs::read_to_string(&path).unwrap(),
+        };
+        netrc.add_token("a.example".to_string(), "new".to_string());
+        netrc.save().await.unwrap();
+
+        assert_eq!(
+            "machine a.example password old\n",
+            std::io::read_to_string(old).unwrap()
+        );
+        assert_eq!(
+            "machine a.example password new\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_netrc_save_through_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secrets/netrc");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "machine a.example password old\n").unwrap();
+        let link = dir.path().join("netrc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut netrc = NixNetrc {
+            path: Some(link.clone()),
+            text: std::fs::read_to_string(&link).unwrap(),
+        };
+        netrc.add_token("a.example".to_string(), "new".to_string());
+        netrc.save().await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            "machine a.example password new\n",
+            std::fs::read_to_string(&target).unwrap()
+        );
+    }
+
+    /// When the netrc's directory can't take a new file but the netrc is
+    /// writable, the netrc is written in place and keeps its mode.
+    #[tokio::test]
+    async fn test_netrc_save_in_read_only_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        std::fs::write(&path, "machine a.example password old\n").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o555)).unwrap();
+
+        // Permissions don't stop root: there is no read-only directory to test.
+        if std::fs::write(dir.path().join("probe"), "").is_ok() {
+            std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let mut netrc = NixNetrc {
+            path: Some(path.clone()),
+            text: std::fs::read_to_string(&path).unwrap(),
+        };
+        netrc.add_token("a.example".to_string(), "new".to_string());
+        let result = netrc.save().await;
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+
+        result.unwrap();
+        assert_eq!(
+            "machine a.example password new\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        assert_eq!(0o640, mode(&path));
     }
 }
