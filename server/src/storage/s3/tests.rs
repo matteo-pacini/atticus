@@ -384,7 +384,12 @@ struct FakeS3Log {
     aborted: Option<u64>,
     /// The body of `CompleteMultipartUpload`.
     completion: Option<String>,
+    /// Every request, in the order the fake finished reading them.
+    requests: Vec<RecordedRequest>,
 }
+
+/// A request's head (request line and headers) and body.
+type RecordedRequest = (String, Vec<u8>);
 
 /// How [`FakeS3`] answers `UploadPart`.
 #[derive(Clone, Copy)]
@@ -439,8 +444,8 @@ impl FakeS3 {
         S3Backend::new(config).await.unwrap()
     }
 
-    /// Reads one request and returns its request line and body.
-    fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    /// Reads one request, answering `Expect: 100-continue`, and returns its head and body.
+    fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
         let mut request = Vec::new();
         let mut buf = [0; 64 * 1024];
         let header_end = loop {
@@ -454,14 +459,16 @@ impl FakeS3 {
             request.extend_from_slice(&buf[..n]);
         };
         let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
-        let length = head
-            .lines()
-            .find_map(|l| {
+        let header = |name: &str| {
+            head.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().unwrap())
+                k.eq_ignore_ascii_case(name).then(|| v.trim())
             })
-            .unwrap_or(0);
+        };
+        if header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+        }
+        let length = header("content-length").map_or(0, |v| v.parse::<usize>().unwrap());
         let mut body = request[header_end..].to_vec();
         while body.len() < length {
             let n = stream.read(&mut buf).ok()?;
@@ -470,8 +477,20 @@ impl FakeS3 {
             }
             body.extend_from_slice(&buf[..n]);
         }
-        let line = head.lines().next().unwrap_or_default().to_owned();
-        Some((line, body))
+        Some((head, body))
+    }
+
+    /// The request's `x-amz-checksum-*` header lines, each ending in CRLF, as S3
+    /// returns them for an `UploadPart`.
+    fn checksum_headers(head: &str) -> String {
+        head.lines()
+            .filter(|l| {
+                let name = l.split_once(':').map_or("", |(k, _)| k);
+                name.to_ascii_lowercase().starts_with("x-amz-checksum-")
+                    && !name.eq_ignore_ascii_case("x-amz-checksum-type")
+            })
+            .map(|l| format!("{l}\r\n"))
+            .collect()
     }
 
     /// Whether the client closed the connection.
@@ -483,9 +502,14 @@ impl FakeS3 {
     }
 
     fn serve(mut stream: TcpStream, seq: u64, behaviour: PartBehaviour, log: &Mutex<FakeS3Log>) {
-        let Some((line, body)) = Self::read_request(&mut stream) else {
+        let Some((head, body)) = Self::read_request(&mut stream) else {
             return;
         };
+        let line = head.lines().next().unwrap_or_default().to_owned();
+        log.lock()
+            .unwrap()
+            .requests
+            .push((head.clone(), body.clone()));
         let part_number = line
             .split(['?', '&', ' '])
             .find_map(|p| p.strip_prefix("partNumber="))
@@ -516,7 +540,7 @@ impl FakeS3 {
                     log.lock().unwrap().parts_served.push(part);
                     Some((
                         "200 OK",
-                        format!("ETag: \"etag-{part}\"\r\n"),
+                        format!("ETag: \"etag-{part}\"\r\n{}", Self::checksum_headers(&head)),
                         String::new(),
                     ))
                 }
@@ -862,4 +886,78 @@ async fn streaming_a_missing_object_is_incomplete_nar() {
         *requests.lock().unwrap(),
         ["GET /configured-bucket/dir/abc.chunk?x-id=GetObject HTTP/1.1"]
     );
+}
+
+/// A file of two full parts and a short one is sent as `CreateMultipartUpload`,
+/// three `UploadPart`s and a `CompleteMultipartUpload` that lists the parts in order
+/// with their ETags and nothing else: Garage and AWS reject the completion with
+/// `InvalidDigest` if it echoes the parts' checksums (upstream issue 267).
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_file_above_part_size_is_multipart() {
+    let s3 = FakeS3::start(PartBehaviour {
+        delay: Duration::ZERO,
+        fail: None,
+    });
+    let backend = s3.backend().await;
+    let data: Vec<u8> = (0..2 * CHUNK_SIZE + 100).map(|i| (i % 251) as u8).collect();
+
+    let file = backend
+        .upload_file("key".to_owned(), &mut data.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(file, s3_file("eu-west-1", "configured-bucket", "key"));
+
+    let log = s3.log.lock().unwrap();
+    let requests = &log.requests;
+    let lines: Vec<&str> = requests
+        .iter()
+        .map(|(head, _)| head.lines().next().unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5, "{lines:#?}");
+    assert!(
+        lines[0].starts_with("POST /configured-bucket/key?uploads"),
+        "{lines:#?}"
+    );
+    let mut parts: Vec<(&str, &[u8])> = requests[1..4]
+        .iter()
+        .map(|(head, body)| {
+            // The fake echoes these, so an echo in the completion is caught below.
+            assert!(
+                !FakeS3::checksum_headers(head).is_empty(),
+                "UploadPart without a checksum:\n{head}"
+            );
+            let line = head.lines().next().unwrap();
+            assert!(line.starts_with("PUT /configured-bucket/key?"), "{line}");
+            assert!(line.contains("uploadId=upload-1"), "{line}");
+            let part = line
+                .split(['?', '&', ' '])
+                .find_map(|p| p.strip_prefix("partNumber="))
+                .unwrap();
+            (part, body.as_slice())
+        })
+        .collect();
+    parts.sort();
+    assert_eq!(
+        parts.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        parts.iter().map(|(_, b)| *b).collect::<Vec<_>>().concat(),
+        data
+    );
+
+    let (head, body) = &requests[4];
+    let line = head.lines().next().unwrap();
+    assert!(
+        line.starts_with("POST /configured-bucket/key?uploadId=upload-1"),
+        "{line}"
+    );
+    let completion = String::from_utf8_lossy(body);
+    let expected: String = (1..=3)
+        .map(|n| {
+            format!("<Part><ETag>&quot;etag-{n}&quot;</ETag><PartNumber>{n}</PartNumber></Part>")
+        })
+        .collect();
+    assert!(completion.contains(&expected), "{completion}");
+    assert!(!completion.contains("Checksum"), "{completion}");
 }
