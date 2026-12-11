@@ -237,9 +237,11 @@ impl SigningProvider for FailingSigner {
     }
 }
 
-/// Serves one request with `body` as a GCS media download and returns the request line.
+/// Serves one request with `status` and `body` as a GCS media download and returns
+/// the request line.
 fn serve_object_once(
     listener: TcpListener,
+    status: &'static str,
     body: &'static [u8],
 ) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
@@ -255,7 +257,7 @@ fn serve_object_once(
         }
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-goog-generation: 1\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nx-goog-generation: 1\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .unwrap();
@@ -273,7 +275,7 @@ async fn signing_failure_falls_back_to_streaming() {
     config.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
     let mut backend = GcsBackend::new(config).await.unwrap();
     backend.signer = Some(Signer::from(FailingSigner));
-    let server = serve_object_once(listener, b"nar bytes");
+    let server = serve_object_once(listener, "200 OK", b"nar bytes");
 
     let file = gcs_file("bucket", "abc.chunk");
     let Download::AsyncRead(mut stream) = backend.download_file_db(&file, false).await.unwrap()
@@ -289,6 +291,73 @@ async fn signing_failure_falls_back_to_streaming() {
         request.starts_with("GET /storage/v1/b/bucket/o/abc.chunk?"),
         "{request}"
     );
+}
+
+/// Streams `configured-bucket/dir/abc.chunk` from an endpoint that answers with
+/// `status` and `body`, and returns the download's error.
+async fn streamed_download_error(status: &'static str, body: &'static [u8]) -> ServerError {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let key = KeyFile::new();
+    let mut config = backend_config(&key.0);
+    config.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let backend = GcsBackend::new(config).await.unwrap();
+    let server = serve_object_once(listener, status, body);
+
+    let file = gcs_file("configured-bucket", "dir/abc.chunk");
+    let Err(e) = backend.download_file_db(&file, true).await else {
+        panic!("the download must fail");
+    };
+
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("GET /storage/v1/b/configured-bucket/o/dir%2Fabc.chunk?"),
+        "{request}"
+    );
+    e
+}
+
+/// A streamed download of an object missing from the bucket is `IncompleteNar`
+/// (503), whether the 404 body is a JSON error or plain text, and the
+/// client-facing error names no bucket, object or endpoint.
+#[tokio::test]
+async fn streaming_a_missing_object_is_incomplete_nar() {
+    let bodies: [&'static [u8]; 2] = [
+        br#"{"error":{"code":404,"message":"No such object: configured-bucket/dir/abc.chunk","errors":[{"message":"No such object: configured-bucket/dir/abc.chunk","domain":"global","reason":"notFound"}]}}"#,
+        b"No such object: configured-bucket/dir/abc.chunk",
+    ];
+    for missing in bodies {
+        let e = streamed_download_error("404 Not Found", missing).await;
+
+        let response = axum::response::IntoResponse::into_response(e);
+        let status = response.status();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+        assert!(body.contains("\"IncompleteNar\""), "{body}");
+        for secret in ["configured-bucket", "abc.chunk", "127.0.0.1"] {
+            assert!(!body.contains(secret), "{secret} leaked: {body}");
+        }
+    }
+}
+
+/// A 404 for a missing bucket is a misconfiguration, not a missing object: it
+/// stays a storage error (500).
+#[tokio::test]
+async fn streaming_from_a_missing_bucket_is_a_storage_error() {
+    let e = streamed_download_error(
+        "404 Not Found",
+        br#"{"error":{"code":404,"message":"The specified bucket does not exist.","errors":[{"message":"The specified bucket does not exist.","domain":"global","reason":"notFound"}]}}"#,
+    )
+    .await;
+
+    assert!(e.to_string().starts_with("Storage error:"), "{e}");
 }
 
 #[tokio::test]

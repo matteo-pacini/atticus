@@ -1,6 +1,6 @@
 use super::*;
 
-fn samples() -> [RemoteFile; 4] {
+fn samples() -> [RemoteFile; 5] {
     [
         RemoteFile::S3(S3RemoteFile {
             region: "eu-west-1".to_owned(),
@@ -18,6 +18,10 @@ fn samples() -> [RemoteFile; 4] {
         RemoteFile::Http(HttpRemoteFile {
             url: "https://example.com/nar/abc".to_owned(),
         }),
+        RemoteFile::Gcs(GcsRemoteFile {
+            bucket: "my-bucket".to_owned(),
+            name: "dir/abc.chunk".to_owned(),
+        }),
     ]
 }
 
@@ -31,6 +35,7 @@ fn remote_file_id() {
             "local:abc.chunk",
             "azure:myaccount/my-container/abc.chunk",
             "http:https://example.com/nar/abc",
+            "gcs:my-bucket/dir/abc.chunk",
         ]
     );
 }
@@ -43,6 +48,7 @@ fn remote_file_json_shape() {
         r#"{"Local":{"name":"abc.chunk"}}"#,
         r#"{"Azure":{"account":"myaccount","container":"my-container","key":"abc.chunk"}}"#,
         r#"{"Http":{"url":"https://example.com/nar/abc"}}"#,
+        r#"{"GCS":{"bucket":"my-bucket","name":"dir/abc.chunk"}}"#,
     ];
 
     for (file, json) in samples().iter().zip(expected) {
