@@ -9,9 +9,13 @@ on:
     branches: [main]
     tags: ["v*"]
 
+# One group per PR, and one per pushed ref: a newer push to main cancels
+# the superseded main run, so only the newest main commit gets a full run.
+# That run must cover every commit it supersedes, so a push is never
+# docs-only (see the changes job).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -33,9 +37,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # docs_only=true only if every changed file is *.md (any depth). Any
-      # error, an empty list or a new-branch push gives false, and the step
-      # still succeeds: a false answer only runs more jobs.
+      # docs_only=true only if every changed file in a pull request is *.md
+      # (any depth). A push, any error or an empty list gives false, and the
+      # step still succeeds: a false answer only runs more jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -43,8 +47,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
-          AFTER_SHA: ${{ github.sha }}
         run: |
           set -u
           list=$(mktemp)
@@ -55,15 +57,7 @@ jobs:
                 from=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || return 1
                 to=$HEAD_SHA
                 ;;
-              push)
-                [ -n "${BEFORE_SHA:-}" ] && [ -n "${AFTER_SHA:-}" ] || return 1
-                case "$BEFORE_SHA" in
-                  *[!0]*) ;;
-                  *) echo "before is all zeros (new branch)"; return 1 ;;
-                esac
-                from=$BEFORE_SHA
-                to=$AFTER_SHA
-                ;;
+              push) echo "push: always full"; return 1 ;;
               *) echo "unexpected event: ${EVENT_NAME:-}"; return 1 ;;
             esac
           }

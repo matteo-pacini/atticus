@@ -106,9 +106,11 @@ Marking a PR ready starts a full run on the same head SHA. A draft run never
 produces a check named `ci-ok`, so it can't satisfy the requirement before
 the full run has passed.
 
-A change that touches only Markdown files (`*.md`, at any depth) is docs-only.
-Both modes then skip the unit and VM test jobs. Detection fails safe: an error
-or an unexpected range runs everything.
+A pull request that touches only Markdown files (`*.md`, at any depth) is
+docs-only. Both modes then skip the unit and VM test jobs. Detection fails
+safe: an error or an unexpected range runs everything. A push is never
+docs-only: on pushes to `main`, every job runs, because a push cancels the
+superseded run on `main` and must test the commits that run would have.
 
 | Job | Runs | Draft | Full |
 |---|---|---|---|
