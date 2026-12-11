@@ -45,7 +45,7 @@ async fn test_rejects_upload_info_that_corrupts_narinfo() {
     server.create_cache("demo", false).await;
     let nar = b"contents".to_vec();
 
-    let cases: [(&str, Mutation); 10] = [
+    let cases: [(&str, Mutation); 11] = [
         (
             "store path without parent",
             (|i| i.store_path = "/".to_string()),
@@ -70,6 +70,10 @@ async fn test_rejects_upload_info_that_corrupts_narinfo() {
         (
             "newline in deriver",
             (|i| i.deriver = Some("x.drv\nURL: http://example.com/x.nar".to_string())),
+        ),
+        (
+            "newline in system",
+            (|i| i.system = Some("x86_64-linux\nURL: x".to_string())),
         ),
         (
             "carriage return in ca",
@@ -851,7 +855,6 @@ async fn test_concurrent_uploads_to_two_caches() {
 }
 
 #[tokio::test]
-#[ignore = "the system of an uploaded path is dropped, so the narinfo never has a System field"]
 async fn test_system_is_served() {
     let server = TestServer::new().await;
     server.create_cache("demo", false).await;
