@@ -23,6 +23,9 @@ pub use otel::{Telemetry, TelemetryError};
 #[cfg(not(feature = "otel"))]
 pub use disabled::Telemetry;
 
+#[cfg(all(test, feature = "otel"))]
+mod tests;
+
 /// The target of the request span, as in tower-http's `DefaultMakeSpan`.
 const REQUEST_SPAN_TARGET: &str = "tower_http::trace::make_span";
 
