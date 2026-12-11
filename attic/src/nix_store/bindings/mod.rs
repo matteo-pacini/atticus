@@ -43,10 +43,15 @@ pub unsafe fn open_nix_store() -> AtticResult<FfiNixStore> {
 // (tokio, crossbeam, flume)
 mod mpsc {
     // Tokio
-    pub use tokio::sync::mpsc::{
-        UnboundedReceiver, UnboundedSender, error::SendError, unbounded_channel,
-    };
+    pub use tokio::sync::mpsc::{Receiver, Sender, channel, error::SendError};
 }
+
+/// Number of messages buffered between the Nix C++ writer and the async reader.
+///
+/// The writer dumps the store on a blocking thread, usually faster than the reader
+/// uploads. Once the channel is full the writer waits for the reader, so a slow reader
+/// holds at most this many writes in memory rather than most of the NAR.
+const CHANNEL_CAPACITY: usize = 64;
 
 /// Async write request.
 #[derive(Debug)]
@@ -57,40 +62,47 @@ enum AsyncWriteMessage {
 }
 
 /// Async write request sender.
+///
+/// Every method blocks while the channel is full, until the reader takes a message, and
+/// fails once the reader is dropped. Call them only from a blocking context, such as a
+/// `spawn_blocking` thread: they panic on a thread that runs an async runtime.
 #[derive(Clone)]
 pub struct AsyncWriteSender {
-    sender: mpsc::UnboundedSender<AsyncWriteMessage>,
+    sender: mpsc::Sender<AsyncWriteMessage>,
 }
 
 impl AsyncWriteSender {
+    /// Sends a chunk of data.
     fn send(&mut self, data: &[u8]) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Data(Vec::from(data));
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
+    /// Signals that all data has been sent.
     fn eof(&mut self) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Eof;
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
+    /// Sends an error, which the reader yields as [`AtticError::CxxError`].
     pub(crate) fn rust_error(
         &mut self,
         error: impl std::error::Error,
     ) -> Result<(), impl std::error::Error> {
         let message = AsyncWriteMessage::Error(error.to_string());
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 }
 
 /// A wrapper of the `AsyncWrite` trait for the synchronous Nix C++ land.
 pub struct AsyncWriteAdapter {
-    receiver: mpsc::UnboundedReceiver<AsyncWriteMessage>,
+    receiver: mpsc::Receiver<AsyncWriteMessage>,
     eof: bool,
 }
 
 impl AsyncWriteAdapter {
     pub fn new() -> (Self, Box<AsyncWriteSender>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
 
         let r = Self {
             receiver,
@@ -254,3 +266,6 @@ mod ffi {
         fn ca(self: Pin<&mut CPathInfo>) -> String;
     }
 }
+
+#[cfg(test)]
+mod tests;
