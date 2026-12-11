@@ -110,6 +110,10 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           hatchet-protocol: holster
+          # target/ and ~/.cargo are on /, where auto keeps only 10 GiB:
+          # the builds plus the rust-cache save, whose `cargo metadata
+          # --all-features` fetches crates for every platform, overflow it.
+          root-safe-haven: 30720
       - name: Realise the dev shell
         run: nix develop -c true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -16,6 +16,12 @@ inputs:
     description: Run the nothing-but-nix purge in the foreground.
     required: false
     default: "false"
+  root-safe-haven:
+    description: >-
+      MB of / that nothing-but-nix keeps out of the /nix pool, or auto.
+      Ignored on macOS.
+    required: false
+    default: auto
 
 runs:
   using: composite
@@ -28,6 +34,7 @@ runs:
         # transitioning". The macOS jobs fit in the runner's free space.
         hatchet-protocol: ${{ inputs.hatchet-protocol || (runner.os == 'macOS' && 'holster' || 'cleave') }}
         witness-carnage: ${{ inputs.witness-carnage }}
+        root-safe-haven: ${{ inputs.root-safe-haven }}
         # quick-install refuses a root-owned /nix.
         nix-permission-edict: true
 
