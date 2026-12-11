@@ -13,6 +13,9 @@ use super::{Download, RemoteFile, StorageBackend};
 use crate::config::{UnknownKeys, keys};
 use crate::error::{ErrorKind, ServerError, ServerResult};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug)]
 pub struct LocalBackend {
     config: LocalStorageConfig,

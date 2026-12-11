@@ -4,6 +4,9 @@ mod gcs;
 mod local;
 mod s3;
 
+#[cfg(test)]
+mod tests;
+
 use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
