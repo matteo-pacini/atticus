@@ -101,7 +101,7 @@ impl AsyncWriteAdapter {
         (r, sender)
     }
 
-    /// Write everything the sender sends to us.
+    /// Write everything the sender sends to us, then flush the writer.
     pub async fn write_all(mut self, mut writer: Box<dyn AsyncWrite + Unpin>) -> AtticResult<()> {
         let writer = writer.as_mut();
 
@@ -119,6 +119,7 @@ impl AsyncWriteAdapter {
         if !self.eof {
             Err(io::Error::from(io::ErrorKind::BrokenPipe).into())
         } else {
+            writer.flush().await?;
             Ok(())
         }
     }
