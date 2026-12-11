@@ -7,7 +7,7 @@ use crate::database::entity::cache::Entity as Cache;
 
 #[tokio::test]
 async fn run_migrations_keeps_the_shared_connection_open() {
-    let config: Config = toml::from_str(
+    let mut config: Config = toml::from_str(
         r#"
         [database]
         url = "sqlite::memory:"
@@ -27,6 +27,7 @@ async fn run_migrations_keeps_the_shared_connection_open() {
         "#,
     )
     .unwrap();
+    config.database.acquire_timeout = crate::testing::TEST_DATABASE_ACQUIRE_TIMEOUT;
     let state = StateInner::new(config).await;
 
     run_migrations(&state).await.unwrap();
@@ -50,7 +51,7 @@ async fn run_migrations_keeps_the_shared_connection_open() {
 #[tokio::test]
 async fn run_migrations_on_a_file_database_uses_one_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let config: Config = toml::from_str(&format!(
+    let mut config: Config = toml::from_str(&format!(
         r#"
         [database]
         url = "sqlite://{}?mode=rwc"
@@ -71,6 +72,7 @@ async fn run_migrations_on_a_file_database_uses_one_connection() {
         dir.path().join("server.db").display()
     ))
     .unwrap();
+    config.database.acquire_timeout = crate::testing::TEST_DATABASE_ACQUIRE_TIMEOUT;
     let state = StateInner::new(config).await;
 
     run_migrations(&state).await.unwrap();
@@ -98,11 +100,12 @@ async fn sqlite_pragmas_apply_to_every_pooled_connection() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let config: DatabaseConfig = toml::from_str(&format!(
+    let mut config: DatabaseConfig = toml::from_str(&format!(
         r#"url = "sqlite://{}/server.db?mode=rwc""#,
         dir.display(),
     ))
     .unwrap();
+    config.acquire_timeout = crate::testing::TEST_DATABASE_ACQUIRE_TIMEOUT;
     let db = connect_database(&config).await.unwrap();
     let pool = db.get_sqlite_connection_pool();
 

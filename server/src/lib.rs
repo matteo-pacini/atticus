@@ -273,13 +273,19 @@ pub async fn run_api_server(
 /// and a 5 s busy timeout. A connection whose pragmas fail is not handed out.
 pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseConnection> {
     let mut options = config.connect_options();
+
+    #[cfg(not(test))]
+    let busy_timeout = Duration::from_secs(5);
+    #[cfg(test)]
+    let busy_timeout = testing::TEST_DATABASE_BUSY_TIMEOUT;
+
     // See https://phiresky.github.io/blog/2020/sqlite-performance-tuning/
-    options.map_sqlx_sqlite_opts(|opts| {
+    options.map_sqlx_sqlite_opts(move |opts| {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .pragma("temp_store", "memory")
             .pragma("mmap_size", "30000000000")
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(busy_timeout)
     });
 
     Database::connect(options)

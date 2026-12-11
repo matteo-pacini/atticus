@@ -35,7 +35,8 @@ use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    ActiveModelTrait, ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter,
 };
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
@@ -67,6 +68,30 @@ pub const RS256_PRIVATE_KEY_PEM: &str = include_str!("rs256-private.pem");
 
 /// The `Host` header that [`TestServer::req`] sends.
 pub const TEST_HOST: &str = "localhost";
+
+/// The `database.acquire-timeout` of every test server configuration,
+/// instead of the 30 s default.
+///
+/// SeaORM gives an SQLite pool a single connection, and opening it (WAL
+/// setup and the pragmas in `connect_database`) needs CPU and disk time. On
+/// a heavily loaded machine that can take longer than 30 s, and the test
+/// then fails with "pool timed out while waiting for an open connection".
+pub(crate) const TEST_DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long the crate's own tests let SQLite wait for a lock, instead of
+/// the server's 5 s, for the same reason. `connect_database` applies it.
+#[cfg(test)]
+pub(crate) const TEST_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Opens a connection to the database at `url`, outside any server, with
+/// [`TEST_DATABASE_ACQUIRE_TIMEOUT`].
+pub async fn connect_test_database(url: &str) -> DatabaseConnection {
+    let mut options = ConnectOptions::new(url);
+    options.acquire_timeout(TEST_DATABASE_ACQUIRE_TIMEOUT);
+    Database::connect(options)
+        .await
+        .expect("failed to connect to the test database")
+}
 
 /// The base configuration. [`TestServerBuilder::config`] overlays onto it.
 const BASE_CONFIG: &str = r#"
@@ -186,6 +211,7 @@ impl TestServerBuilder {
         let mut config: Config = Value::Table(table)
             .try_into()
             .expect("invalid test server configuration");
+        config.database.acquire_timeout = TEST_DATABASE_ACQUIRE_TIMEOUT;
         let unknown = config.unknown_keys();
         assert!(
             unknown.is_empty(),

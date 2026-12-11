@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{Database, EntityTrait};
+use sea_orm::EntityTrait;
 
 use super::{Signing, TestServer, TokenSpec};
 use crate::config::{CompressionType, JWTSigningConfig};
@@ -90,9 +90,7 @@ async fn file_db_is_visible_to_new_connections() {
     let server = TestServer::builder().file_db().build().await;
     server.seed_cache("demo", |c| c.is_public = Set(true)).await;
 
-    let db = Database::connect(&server.config().database.url)
-        .await
-        .unwrap();
+    let db = super::connect_test_database(&server.config().database.url).await;
     let caches = Cache::find().all(&db).await.unwrap();
     assert_eq!(caches.len(), 1);
     assert!(caches[0].is_public);
