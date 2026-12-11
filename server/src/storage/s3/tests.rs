@@ -917,6 +917,15 @@ async fn debug_redacts_secret_access_key() {
 
 /// Answers every request with a modeled S3 `NoSuchKey` and records the request lines.
 fn start_no_such_key_s3() -> (String, Arc<Mutex<Vec<String>>>) {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>dir/abc.chunk</Key><RequestId>req</RequestId></Error>";
+    start_fake_s3(format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
+/// Answers every request with `response` and records the request lines.
+fn start_fake_s3(response: String) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -939,12 +948,7 @@ fn start_no_such_key_s3() -> (String, Arc<Mutex<Vec<String>>>) {
                 .unwrap()
                 .push(request.lines().next().unwrap_or_default().to_owned());
 
-            let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>dir/abc.chunk</Key><RequestId>req</RequestId></Error>";
-            let _ = write!(
-                stream,
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let _ = stream.write_all(response.as_bytes());
         }
     });
     (addr, requests)
@@ -979,6 +983,37 @@ async fn streaming_a_missing_object_is_incomplete_nar() {
         assert!(!body.contains(secret), "{secret} leaked: {body}");
     }
 
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["GET /configured-bucket/dir/abc.chunk?x-id=GetObject HTTP/1.1"]
+    );
+}
+
+/// With `prefer-stream`, a download that asks for a redirect is streamed through
+/// the I/O client from `endpoint` instead, even with `public-endpoint` set.
+#[tokio::test]
+async fn prefer_stream_streams_from_endpoint() {
+    let body = "nar bytes";
+    let (addr, requests) = start_fake_s3(format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    let mut config = public_backend_config();
+    config.endpoint = Some(format!("http://{addr}"));
+    config.prefer_stream = true;
+    let backend = S3Backend::new(config).await.unwrap();
+
+    let file = s3_file("eu-west-1", "configured-bucket", "dir/abc.chunk");
+    let Download::AsyncRead(mut stream) = backend.download_file_db(&file, false).await.unwrap()
+    else {
+        panic!("prefer-stream must stream");
+    };
+    let mut read = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut read)
+        .await
+        .unwrap();
+
+    assert_eq!(read, body);
     assert_eq!(
         *requests.lock().unwrap(),
         ["GET /configured-bucket/dir/abc.chunk?x-id=GetObject HTTP/1.1"]
