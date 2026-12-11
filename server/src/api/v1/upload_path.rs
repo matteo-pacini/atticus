@@ -49,7 +49,7 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object, InsertExt};
-use crate::database::{AtticDatabase, ChunkGuard, NarGuard};
+use crate::database::{AtticDatabase, ChunkGuard, ChunkGuards, NarGuard};
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +58,12 @@ mod tests;
 ///
 /// TODO: Make this configurable
 const CONCURRENT_CHUNK_UPLOADS: usize = 10;
+
+/// The maximum number of chunkrefs in one insert statement.
+///
+/// Each row binds 3 variables, and SQLite before 3.32 binds at most 999 in a
+/// statement.
+const CHUNKREF_BATCH_SIZE: usize = 300;
 
 /// Data of a chunk.
 enum ChunkData {
@@ -381,7 +387,6 @@ async fn upload_path_new_chunked(
     let upload_chunk_limit = Arc::new(Semaphore::new(CONCURRENT_CHUNK_UPLOADS));
     let mut futures = Vec::new();
 
-    let mut chunk_idx = 0;
     while let Some(bytes) = chunks.next().await {
         let bytes = bytes.map_err(ServerError::request_error)?;
         let data = ChunkData::Bytes(bytes);
@@ -401,29 +406,16 @@ async fn upload_path_new_chunked(
                     data,
                     compression_type,
                     compression_level,
-                    database.clone(),
+                    database,
                     state,
                     require_proof_of_possession,
                 )
-                .await?;
-
-                // Create mapping from the NAR to the chunk
-                ChunkRef::insert(chunkref::ActiveModel {
-                    nar_id: Set(nar_id),
-                    seq: Set(chunk_idx),
-                    chunk_id: Set(Some(chunk.guard.id)),
-                    ..Default::default()
-                })
-                .exec(&database)
-                .await
-                .map_err(ServerError::database_error)?;
+                .await;
 
                 drop(permit);
-                Ok(chunk)
+                chunk
             })
         });
-
-        chunk_idx += 1;
     }
 
     // Confirm that the NAR Hash and Size are correct
@@ -459,6 +451,7 @@ async fn upload_path_new_chunked(
                     },
                 )
             });
+    let chunks: ChunkGuards = chunks.into_iter().map(|c| c.guard).collect();
 
     // Finally...
     let txn = database
@@ -470,12 +463,28 @@ async fn upload_path_new_chunked(
     Nar::update(nar::ActiveModel {
         id: Set(nar_id),
         state: Set(NarState::Valid),
-        num_chunks: Set(chunks.len() as i32),
+        num_chunks: Set(chunks.ids().len() as i32),
         ..Default::default()
     })
     .exec(&txn)
     .await
     .map_err(ServerError::database_error)?;
+
+    // Create mappings from the NAR to its chunks
+    for (batch_idx, batch) in chunks.ids().chunks(CHUNKREF_BATCH_SIZE).enumerate() {
+        let first_seq = batch_idx * CHUNKREF_BATCH_SIZE;
+        ChunkRef::insert_many(batch.iter().enumerate().map(|(i, &chunk_id)| {
+            chunkref::ActiveModel {
+                nar_id: Set(nar_id),
+                seq: Set((first_seq + i) as i32),
+                chunk_id: Set(Some(chunk_id)),
+                ..Default::default()
+            }
+        }))
+        .exec_without_returning(&txn)
+        .await
+        .map_err(ServerError::database_error)?;
+    }
 
     // Create a mapping granting the local cache access to the NAR
     Object::insert({
@@ -494,6 +503,10 @@ async fn upload_path_new_chunked(
     txn.commit().await.map_err(ServerError::database_error)?;
 
     cleanup.cancel();
+
+    // Release the holds only after the commit: until then, nothing else keeps
+    // garbage collection from deleting the chunks
+    drop(chunks);
 
     Ok(Json(UploadPathResult {
         kind: UploadPathResultKind::Uploaded,
