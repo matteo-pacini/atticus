@@ -21,6 +21,7 @@ pub mod config;
 pub mod database;
 pub mod error;
 pub mod gc;
+pub mod log_format;
 mod middleware;
 mod narinfo;
 pub mod nix_manifest;

@@ -12,6 +12,7 @@ use tracing_error::ErrorLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use attic_server::log_format::LogFormat;
 use attic_server::telemetry::Telemetry;
 use attic_server::{StateInner, config};
 
@@ -157,12 +158,15 @@ fn begin_shutdown(mut out: impl Write, signal_name: &str, shutdown: &Cancellatio
     shutdown.cancel();
 }
 
-/// Sets up logging, and trace export if the `OTEL_*` environment asks for it.
+/// Sets up logging in the format `ATTICUS_LOG_FORMAT` selects, and trace
+/// export if the `OTEL_*` environment asks for it.
 ///
 /// Returns the trace export, which flushes when dropped.
 fn init_logging(tokio_console: bool) -> Result<Option<Telemetry>> {
     let env_filter = EnvFilter::from_default_env();
-    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(env_filter);
+    let fmt_layer = LogFormat::from_env()?
+        .fmt_layer(std::io::stdout)
+        .with_filter(env_filter);
 
     let error_layer = ErrorLayer::default();
 
