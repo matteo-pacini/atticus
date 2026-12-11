@@ -382,7 +382,11 @@ async fn upload_path_new_chunked(
     let chunks: Vec<UploadChunkResult> = join_all(futures)
         .await
         .into_iter()
-        .map(|join_result| join_result.unwrap())
+        .map(|join_result| {
+            join_result
+                .map_err(ServerError::storage_error)
+                .and_then(|result| result)
+        })
         .collect::<ServerResult<Vec<_>>>()?;
 
     let (file_size, deduplicated_size) =
