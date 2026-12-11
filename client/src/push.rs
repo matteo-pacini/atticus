@@ -65,7 +65,7 @@ pub struct PushSessionConfig {
     /// Push the outputs of included derivations.
     pub include_outputs: bool,
 
-    /// Push the derivers of selected paths.
+    /// Push the derivers of every path in the closure.
     pub include_derivers: bool,
 
     /// Ignore the upstream cache filter.

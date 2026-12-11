@@ -41,7 +41,7 @@ pub struct Push {
     #[clap(long)]
     include_outputs: bool,
 
-    /// For outputs, include their derivers.
+    /// Include the derivers of every path in the closure.
     #[clap(long)]
     include_derivers: bool,
 
