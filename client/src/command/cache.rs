@@ -166,19 +166,17 @@ struct Info {
     cache: CacheRef,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
+pub async fn run(opts: Opts, config: Config) -> Result<()> {
     let sub = opts.command.as_cache().unwrap();
     match &sub.command {
-        Command::Create(sub) => create_cache(sub.to_owned()).await,
-        Command::Configure(sub) => configure_cache(sub.to_owned()).await,
-        Command::Destroy(sub) => destroy_cache(sub.to_owned()).await,
-        Command::Info(sub) => show_cache_config(sub.to_owned()).await,
+        Command::Create(sub) => create_cache(sub.to_owned(), config).await,
+        Command::Configure(sub) => configure_cache(sub.to_owned(), config).await,
+        Command::Destroy(sub) => destroy_cache(sub.to_owned(), config).await,
+        Command::Info(sub) => show_cache_config(sub.to_owned(), config).await,
     }
 }
 
-async fn create_cache(sub: Create) -> Result<()> {
-    let config = Config::load()?;
-
+async fn create_cache(sub: Create, config: Config) -> Result<()> {
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
     let api = ApiClient::from_server_config(server.clone())?;
 
@@ -201,9 +199,7 @@ async fn create_cache(sub: Create) -> Result<()> {
     Ok(())
 }
 
-async fn configure_cache(sub: Configure) -> Result<()> {
-    let config = Config::load()?;
-
+async fn configure_cache(sub: Configure, config: Config) -> Result<()> {
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
     let patch = build_patch(&sub)?;
 
@@ -258,9 +254,7 @@ fn build_patch(sub: &Configure) -> Result<CacheConfig> {
     Ok(patch)
 }
 
-async fn destroy_cache(sub: Destroy) -> Result<()> {
-    let config = Config::load()?;
-
+async fn destroy_cache(sub: Destroy, config: Config) -> Result<()> {
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
 
     if !sub.no_confirm {
@@ -293,9 +287,7 @@ async fn destroy_cache(sub: Destroy) -> Result<()> {
     Ok(())
 }
 
-async fn show_cache_config(sub: Info) -> Result<()> {
-    let config = Config::load()?;
-
+async fn show_cache_config(sub: Info, config: Config) -> Result<()> {
     let (_, server, cache) = config.resolve_cache(&sub.cache)?;
     let api = ApiClient::from_server_config(server.clone())?;
     let cache_config = api.get_cache_config(cache).await?;

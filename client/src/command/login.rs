@@ -5,6 +5,9 @@ use crate::cache::ServerName;
 use crate::cli::Opts;
 use crate::config::{Config, ServerConfig, ServerTokenConfig};
 
+#[cfg(test)]
+mod tests;
+
 /// Log into an Atticus server.
 #[derive(Debug, Parser)]
 pub struct Login {
@@ -22,9 +25,8 @@ pub struct Login {
     set_default: bool,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
+pub async fn run(opts: Opts, mut config: Config) -> Result<()> {
     let sub = opts.command.as_login().unwrap();
-    let mut config = Config::load()?;
     let mut config_m = config.as_mut();
 
     if let Some(server) = config_m.servers.get_mut(&sub.name) {

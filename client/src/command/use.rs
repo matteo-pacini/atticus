@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use reqwest::Url;
@@ -9,6 +11,9 @@ use crate::config::Config;
 use crate::nix_config::NixConfig;
 use crate::nix_netrc::NixNetrc;
 
+#[cfg(test)]
+mod tests;
+
 /// Configure Nix to use a binary cache.
 #[derive(Debug, Parser)]
 pub struct Use {
@@ -19,9 +24,15 @@ pub struct Use {
     cache: CacheRef,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
+/// Runs `use` with the client configuration and the paths of the `nix.conf`
+/// and netrc to edit; their directories are created when they are saved.
+pub async fn run(
+    opts: Opts,
+    config: Config,
+    nix_conf: Option<PathBuf>,
+    netrc: Option<PathBuf>,
+) -> Result<()> {
     let sub = opts.command.as_use().unwrap();
-    let config = Config::load()?;
 
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
 
@@ -47,7 +58,7 @@ pub async fn run(opts: Opts) -> Result<()> {
     eprintln!("+ Substituter: {}", substituter);
     eprintln!("+ Trusted Public Key: {}", public_key);
 
-    let mut nix_config = NixConfig::load().await?;
+    let mut nix_config = NixConfig::load(nix_conf).await?;
     nix_config.add_substituter(&substituter);
     nix_config.add_trusted_public_key(&public_key);
 
@@ -55,7 +66,7 @@ pub async fn run(opts: Opts) -> Result<()> {
     if let Some(token) = server.token()? {
         eprintln!("+ Access Token");
 
-        let mut nix_netrc = NixNetrc::load().await?;
+        let mut nix_netrc = NixNetrc::load(netrc).await?;
         let host = Url::parse(&substituter)?
             .host()
             .map(|h| h.to_string())

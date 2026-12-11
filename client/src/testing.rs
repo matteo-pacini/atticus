@@ -8,6 +8,7 @@
 //! `attic_server::testing::TestServer::spawn_tcp` instead.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +20,26 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use serde::Serialize;
 use tokio::sync::watch;
+
+use crate::config::Config;
+
+pub mod child;
+
+/// Writes a client configuration with the single server `demo-server` at
+/// `endpoint` (with `token`, if any) as the default to `dir/config.toml`,
+/// and loads it from there.
+pub fn client_config(dir: &Path, endpoint: &str, token: Option<&str>) -> Config {
+    let mut toml = format!(
+        "default-server = \"demo-server\"\n\n[servers.demo-server]\nendpoint = \"{endpoint}\"\n"
+    );
+    if let Some(token) = token {
+        toml += &format!("token = \"{token}\"\n");
+    }
+
+    let path = dir.join("config.toml");
+    std::fs::write(&path, toml).unwrap();
+    Config::from_path(path).unwrap()
+}
 
 /// A request received by a [`FakeServer`].
 #[derive(Debug, Clone)]
@@ -234,5 +255,7 @@ impl Drop for InFlight<'_> {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+pub mod store;
 
 mod tests;

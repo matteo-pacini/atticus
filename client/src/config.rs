@@ -148,16 +148,27 @@ pub struct ConfigWriteGuard<'a>(&'a mut Config);
 impl Config {
     /// Loads the configuration from the system.
     pub fn load() -> Result<Self> {
-        let path = get_config_path()
-            .map_err(|e| {
+        match get_config_path() {
+            Ok(path) => Self::from_path(path),
+            Err(e) => {
                 tracing::warn!("Could not get config path: {}", e);
-                e
-            })
-            .ok();
+                Ok(Self {
+                    data: ConfigData::default(),
+                    path: None,
+                })
+            }
+        }
+    }
 
-        let data = ConfigData::load_from_path(path.as_ref())?;
+    /// Loads the configuration from `path`, which need not exist yet, and
+    /// writes modifications back to it.
+    pub fn from_path(path: PathBuf) -> Result<Self> {
+        let data = ConfigData::load_from_path(Some(&path))?;
 
-        Ok(Self { data, path })
+        Ok(Self {
+            data,
+            path: Some(path),
+        })
     }
 
     /// Returns a mutable reference to the configuration.
@@ -371,6 +382,8 @@ fn resolve_config_path(
 mod tests {
     use super::*;
 
+    use crate::testing::child::{is_child, run_child};
+
     #[test]
     fn test_resolve_config_path() {
         let new = Path::new("/c/atticus/config.toml");
@@ -519,6 +532,263 @@ mod tests {
         assert!(
             warnings[0].contains("`servers.demo.priority`"),
             "{warnings:?}"
+        );
+    }
+
+    const TWO_SERVERS: &str = "[servers.one]\nendpoint = \"https://one.example/\"\n\n[servers.two]\nendpoint = \"https://two.example/\"\n";
+
+    fn data(toml: &str) -> ConfigData {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn test_default_server() {
+        let config = data(&format!("default-server = \"two\"\n{TWO_SERVERS}"));
+        assert_eq!("two", config.default_server().unwrap().0.as_str());
+
+        let config = data(&format!("default-server = \"three\"\n{TWO_SERVERS}"));
+        assert_eq!(
+            "Configured default server \"three\" does not exist",
+            config.default_server().unwrap_err().to_string()
+        );
+
+        let config = data("[servers.one]\nendpoint = \"https://one.example/\"\n");
+        assert_eq!("one", config.default_server().unwrap().0.as_str());
+
+        assert_eq!(
+            "No servers are available.",
+            ConfigData::default()
+                .default_server()
+                .unwrap_err()
+                .to_string()
+        );
+    }
+
+    #[test]
+    #[ignore = "with several servers and no default-server, the server used depends on hash map order"]
+    fn test_default_server_is_deterministic() {
+        let config = data(TWO_SERVERS);
+        let first = config.default_server().unwrap().0.as_str().to_string();
+
+        for _ in 0..64 {
+            let config = data(TWO_SERVERS);
+            assert_eq!(first, config.default_server().unwrap().0.as_str());
+        }
+    }
+
+    #[test]
+    fn test_resolve_cache() {
+        let config = data(&format!("default-server = \"two\"\n{TWO_SERVERS}"));
+
+        let cache: CacheRef = "one:demo".parse().unwrap();
+        let (name, server, cache) = config.resolve_cache(&cache).unwrap();
+        assert_eq!(
+            ("one", "https://one.example/", "demo"),
+            (name.as_str(), server.endpoint.as_str(), cache.as_str())
+        );
+
+        let cache: CacheRef = "demo".parse().unwrap();
+        let (name, _, cache) = config.resolve_cache(&cache).unwrap();
+        assert_eq!(("two", "demo"), (name.as_str(), cache.as_str()));
+
+        let cache: CacheRef = "three:demo".parse().unwrap();
+        assert_eq!(
+            "Server \"three\" does not exist",
+            config.resolve_cache(&cache).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn test_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = dir.path().join("token");
+        fs::write(&path, "secret\n").unwrap();
+        let token = ServerTokenConfig::File {
+            token_file: path.to_str().unwrap().to_string(),
+        };
+        assert_eq!("secret", token.get().unwrap());
+
+        let missing = dir.path().join("missing");
+        let token = ServerTokenConfig::File {
+            token_file: missing.to_str().unwrap().to_string(),
+        };
+        let err = token.get().unwrap_err();
+        assert_eq!(
+            format!("Failed to read token from {}", missing.display()),
+            err.to_string()
+        );
+    }
+
+    #[test]
+    fn test_load_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let cases: [(&str, &[u8]); 5] = [
+            ("invalid TOML", b"[servers"),
+            ("missing endpoint", b"[servers.demo]\ntoken = \"x\"\n"),
+            (
+                "invalid server name",
+                b"[servers.\"bad name\"]\nendpoint = \"https://e.example/\"\n",
+            ),
+            ("invalid default server", b"default-server = \"bad name\"\n"),
+            ("not UTF-8", b"\xff\xfe"),
+        ];
+        for (what, contents) in cases {
+            fs::write(&path, contents).unwrap();
+            assert!(Config::from_path(path.clone()).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn test_load_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let config = Config::from_path(path.clone()).unwrap();
+
+        assert!(config.default_server.is_none());
+        assert!(config.servers.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut config = Config::from_path(path.clone()).unwrap();
+        config.as_mut().servers.insert(
+            "demo".parse().unwrap(),
+            ServerConfig {
+                endpoint: "https://cache.example/".to_string(),
+                token: Some(ServerTokenConfig::Raw {
+                    token: "secret".to_string(),
+                }),
+            },
+        );
+
+        // The token is a secret: the file is readable by its owner only.
+        assert_eq!(0o600, mode(&path));
+        let loaded = Config::from_path(path.clone()).unwrap();
+        assert_eq!(
+            format!("{:?}", config.servers),
+            format!("{:?}", loaded.servers)
+        );
+
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        config.save().unwrap();
+        assert_eq!(0o600, mode(&path));
+
+        let empty = dir.path().join("empty.toml");
+        Config::from_path(empty.clone()).unwrap().save().unwrap();
+        assert_eq!("", fs::read_to_string(&empty).unwrap());
+
+        let unsaved = Config {
+            data: ConfigData::default(),
+            path: None,
+        };
+        unsaved.save().unwrap();
+    }
+
+    /// Runs in a re-executed copy of the test binary with a controlled
+    /// environment; does nothing in a normal test run.
+    #[test]
+    fn child_load_and_save() {
+        if !is_child("config::tests::child_load_and_save") {
+            return;
+        }
+
+        let mut config = Config::load().unwrap();
+        println!("path: {}", config.path.as_ref().unwrap().display());
+        println!(
+            "default-server: {}",
+            config.default_server.as_deref().map_or("-", |s| s.as_str())
+        );
+        config.as_mut().default_server = Some("saved".parse().unwrap());
+    }
+
+    /// Loads and saves the configuration in a child process with `HOME` set
+    /// to `home` and `XDG_CONFIG_HOME` to `xdg_config_home`, if any. Returns
+    /// the path and default server it loaded, and its standard error.
+    fn load_in_child(home: &Path, xdg_config_home: Option<&Path>) -> (String, String, String) {
+        let output = run_child("config::tests::child_load_and_save", b"", |command| {
+            command
+                .env("HOME", home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CONFIG_DIRS");
+            if let Some(dir) = xdg_config_home {
+                command.env("XDG_CONFIG_HOME", dir);
+            }
+        });
+
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let field = |name: &str| {
+            stdout
+                .lines()
+                .find_map(|line| line.split_once(name).map(|(_, value)| value))
+                .unwrap_or_else(|| panic!("no {name} in:\n{stdout}"))
+                .to_string()
+        };
+
+        (
+            field("path: "),
+            field("default-server: "),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    /// The configuration is read from and written back to
+    /// `$XDG_CONFIG_HOME/atticus/config.toml`, falling back to
+    /// `~/.config/atticus/config.toml`, and to the deprecated
+    /// `attic/config.toml` if only that exists.
+    #[test]
+    fn test_load_xdg_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = home.path().join("xdg");
+        let new = xdg.join("atticus/config.toml");
+        let old = xdg.join("attic/config.toml");
+
+        // Nothing exists yet: the new path is used and created on save.
+        let (path, default, _) = load_in_child(home.path(), Some(&xdg));
+        assert_eq!((new.display().to_string(), "-"), (path, default.as_str()));
+        assert_eq!(
+            "default-server = \"saved\"\n",
+            fs::read_to_string(&new).unwrap()
+        );
+        fs::remove_file(&new).unwrap();
+
+        // Only the deprecated file exists: it is used, with a warning.
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "default-server = \"old\"\n").unwrap();
+        let (path, default, stderr) = load_in_child(home.path(), Some(&xdg));
+        assert_eq!((old.display().to_string(), "old"), (path, default.as_str()));
+        assert!(stderr.contains("is deprecated"), "{stderr}");
+        assert_eq!(
+            "default-server = \"saved\"\n",
+            fs::read_to_string(&old).unwrap()
+        );
+        assert!(!new.exists());
+
+        // Both exist: the new one wins.
+        fs::write(&new, "default-server = \"new\"\n").unwrap();
+        let (path, default, stderr) = load_in_child(home.path(), Some(&xdg));
+        assert_eq!((new.display().to_string(), "new"), (path, default.as_str()));
+        assert!(stderr.contains("ignoring"), "{stderr}");
+
+        // Without XDG_CONFIG_HOME, the configuration lives under ~/.config.
+        let (path, _, _) = load_in_child(home.path(), None);
+        assert_eq!(
+            home.path()
+                .join(".config/atticus/config.toml")
+                .display()
+                .to_string(),
+            path
         );
     }
 }
