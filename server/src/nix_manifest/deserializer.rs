@@ -9,6 +9,9 @@ use serde::{de, forward_to_deserialize_any};
 
 use super::{Error, Result};
 
+/// The most characters of a malformed line that are logged.
+const MAX_LOGGED_LINE_CHARS: usize = 128;
+
 /// The main deserializer.
 pub struct Deserializer<'de> {
     input: &'de str,
@@ -147,7 +150,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
         let line = self.peek_until_eol()?;
         let colon = line.find(':').ok_or_else(|| {
-            eprintln!("Current input: {:?}", self.input);
+            let end = line
+                .char_indices()
+                .nth(MAX_LOGGED_LINE_CHARS)
+                .map_or(line.len(), |(idx, _)| idx);
+            tracing::debug!(line = ?&line[..end], "Manifest line has no colon");
             Error::ExpectedColon
         })?;
 
