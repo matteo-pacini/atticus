@@ -179,10 +179,10 @@ impl NarInfo {
         self.signature.as_ref()
     }
 
-    /// Returns the store directory of this object.
+    /// Returns the store directory of this object: the parent of its store
+    /// path, or an empty path if the store path has no parent (`/` or empty).
     pub fn store_dir(&self) -> &Path {
-        // FIXME: Validate store_path
-        self.store_path.parent().unwrap()
+        self.store_path.parent().unwrap_or(Path::new(""))
     }
 
     /// Signs the narinfo and adds the signature to the narinfo.

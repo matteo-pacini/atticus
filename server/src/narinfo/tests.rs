@@ -262,7 +262,6 @@ async fn test_into_response() {
 }
 
 #[test]
-#[ignore = "NarInfo::store_dir panics when store_path has no parent (\"/\" or \"\")"]
 fn test_fingerprint_without_store_dir_does_not_panic() {
     for store_path in ["/", ""] {
         let narinfo = leaf_narinfo(store_path, vec!["a-b".to_string()]);
