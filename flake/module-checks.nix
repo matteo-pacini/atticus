@@ -44,6 +44,39 @@
       }
     ];
 
+    pathLiteralWarning = "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store.";
+
+    environmentFileWarnings = config:
+      lib.filter (lib.hasPrefix "services.atticusd.environmentFile ") config.warnings;
+
+    # Some messages throw unless their assertion fails, so test the assertion first.
+    passesEnvironmentFileAssertions = config: lib.all
+      (a: a.assertion || !lib.hasInfix "services.atticusd.environmentFile" a.message)
+      config.assertions;
+
+    hasUnitEnvironmentFile = config: path:
+      lib.hasInfix "\nEnvironmentFile=${path}\n" config.systemd.units."atticd.service".text;
+
+    pathLiteral = evalNixos [
+      self.nixosModules.atticusd
+      { services.atticusd = { enable = true; environmentFile = ./module-checks.nix; }; }
+    ];
+
+    pathLiteralCredentialsFile = evalNixos [
+      self.nixosModules.atticusd
+      { services.atticd = { enable = true; credentialsFile = ./module-checks.nix; }; }
+    ];
+
+    storePathString = evalNixos [
+      self.nixosModules.atticusd
+      {
+        services.atticusd = {
+          enable = true;
+          environmentFile = "/nix/store/00000000000000000000000000000000-atticusd.env";
+        };
+      }
+    ];
+
     results = {
       "services.atticd.enable warns" = hasRenameWarning oldOptions "enable";
       "services.atticd.mode warns" = hasRenameWarning oldOptions "mode";
@@ -66,9 +99,27 @@
       "atticusadm unit has StateDirectory atticd" =
         lib.elem "StateDirectory=atticd" bothModules.services.atticusd.adminUnitProperties;
       "atticusadm unit has Group" = lib.elem "Group=atticd" bothModules.services.atticusd.adminUnitProperties;
+
+      "environmentFile: absolute string passes the assertions" = passesEnvironmentFileAssertions bothModules;
+      "environmentFile: absolute string does not warn" =
+        environmentFileWarnings bothModules == [ ] && environmentFileWarnings oldOptions == [ ];
+      "environmentFile: absolute string is the unit's EnvironmentFile" =
+        hasUnitEnvironmentFile bothModules "/run/atticd.env";
+      "environmentFile: path literal warns" = environmentFileWarnings pathLiteral == [ pathLiteralWarning ];
+      "environmentFile: path literal passes the assertions" = passesEnvironmentFileAssertions pathLiteral;
+      "environmentFile: path literal is the unit's EnvironmentFile" =
+        hasUnitEnvironmentFile pathLiteral (toString ./module-checks.nix);
+      "services.atticd.credentialsFile: path literal warns" =
+        environmentFileWarnings pathLiteralCredentialsFile == [ pathLiteralWarning ];
+      "services.atticd.credentialsFile: path literal passes the assertions" =
+        passesEnvironmentFileAssertions pathLiteralCredentialsFile;
+      "environmentFile: store path string fails the assertion" = lib.any
+        (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
+        storePathString.assertions;
     };
 
-    failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
+    # A check that throws counts as failed, so the report lists it by name.
+    failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
   in {
     checks = lib.optionalAttrs pkgs.stdenv.isLinux {
       module-aliases = pkgs.runCommand "module-aliases" {
