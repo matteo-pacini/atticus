@@ -28,7 +28,7 @@ use crate::storage::StorageBackend;
 struct CacheIdAndRetentionPeriod {
     id: i64,
     name: String,
-    retention_period: i32,
+    retention_period: Option<i32>,
 }
 
 /// Runs garbage collection periodically until shutdown is requested.
@@ -82,20 +82,38 @@ async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
     let db = state.database().await?;
     let now = Utc::now();
 
-    let default_retention_period = state.config.garbage_collection.default_retention_period;
-    let retention_period =
-        cache::Column::RetentionPeriod.if_null(default_retention_period.as_secs() as i32);
+    // The default is applied here rather than in SQL: it does not fit the
+    // column's 32-bit integer type in general.
+    let default_retention_period =
+        ChronoDuration::from_std(state.config.garbage_collection.default_retention_period)
+            .unwrap_or(ChronoDuration::MAX);
 
-    // Find caches with retention periods set
     let caches = Cache::find()
         .select_only()
         .column(cache::Column::Id)
         .column(cache::Column::Name)
-        .column_as(retention_period.clone(), "retention_period")
-        .filter(retention_period.ne(0))
+        .column(cache::Column::RetentionPeriod)
         .into_model::<CacheIdAndRetentionPeriod>()
         .all(db)
         .await?;
+
+    // A zero (or negative) period disables collection for the cache. A cutoff
+    // before the earliest representable time means nothing is old enough.
+    let caches: Vec<_> = caches
+        .into_iter()
+        .filter_map(|cache| {
+            let period = cache
+                .retention_period
+                .map_or(default_retention_period, |secs| {
+                    ChronoDuration::seconds(secs.into())
+                });
+            if period <= ChronoDuration::zero() {
+                return None;
+            }
+            let cutoff = now.checked_sub_signed(period)?;
+            Some((cache, cutoff))
+        })
+        .collect();
 
     tracing::info!(
         "Found {} caches subject to time-based garbage collection",
@@ -104,15 +122,7 @@ async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
 
     let mut objects_deleted = 0;
 
-    for cache in caches {
-        let period = ChronoDuration::seconds(cache.retention_period.into());
-        let cutoff = now.checked_sub_signed(period).ok_or_else(|| {
-            anyhow!(
-                "Somehow subtracting retention period for cache {} underflowed",
-                cache.name
-            )
-        })?;
-
+    for (cache, cutoff) in caches {
         let deletion = Object::delete_many()
             .filter(object::Column::CacheId.eq(cache.id))
             .filter(object::Column::CreatedAt.lt(cutoff))
@@ -273,3 +283,6 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
