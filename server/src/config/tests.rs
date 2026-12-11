@@ -902,6 +902,57 @@ async fn test_load_config_from_path() {
 }
 
 #[test]
+fn test_permission_warning() {
+    let path = Path::new("/etc/atticus/server.toml");
+    let with_secret = config_with_storage(LOCAL_STORAGE);
+    let without_secret = config_without_jwt();
+
+    for mode in [0o100644, 0o100640, 0o100604] {
+        let warning = permission_warning(path, mode, &with_secret).unwrap();
+        assert_eq!(
+            warning,
+            format!(
+                "warning: /etc/atticus/server.toml holds secrets but has mode {:04o}, \
+                so other users can read it; run `chmod 600 /etc/atticus/server.toml`",
+                mode & 0o777
+            )
+        );
+        assert_eq!(permission_warning(path, mode, &without_secret), None);
+    }
+
+    for mode in [0o100600, 0o100400, 0o100700] {
+        assert_eq!(permission_warning(path, mode, &with_secret), None);
+    }
+}
+
+#[test]
+fn test_holds_secret() {
+    let rs256 = config_with_signing(r#"token-rs256-secret-base64 = "secret""#);
+    let pubkey = config_with_signing(r#"token-rs256-pubkey-base64 = "pubkey""#);
+    let s3 = config_with_storage(S3_STORAGE).replace(
+        r#"token-hs256-secret-base64 = "dmVyeSBzZWN1cmUgc2VjcmV0""#,
+        "",
+    );
+
+    assert!(holds_secret(&config_with_storage(LOCAL_STORAGE)));
+    assert!(holds_secret(&rs256));
+    assert!(holds_secret(&s3));
+    assert!(!holds_secret(&pubkey));
+    assert!(!holds_secret(&config_without_jwt()));
+    assert!(!holds_secret("[database\n"));
+
+    let without_jwt = config_without_jwt();
+    let with_url = |url: &str| without_jwt.replace("sqlite::memory:", url);
+    assert!(holds_secret(&with_url("postgres://user:pw@host/db")));
+    assert!(holds_secret(&with_url("postgres://user:p@ss@host")));
+    assert!(!holds_secret(&with_url("postgres://user@host/db")));
+    assert!(!holds_secret(&with_url("postgres://host/db?user=a:b@c")));
+    assert!(!holds_secret(&with_url(
+        "sqlite:///var/lib/atticus/server.db"
+    )));
+}
+
+#[test]
 fn test_load_config_from_env() {
     const TEST: &str = "config::tests::test_load_config_from_env";
     if !is_child(TEST) {
