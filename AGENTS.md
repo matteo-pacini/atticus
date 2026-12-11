@@ -99,8 +99,8 @@ It runs in one of two modes:
 
 - **Draft** (a draft PR): the light set. The aggregate check is named
   `ci-draft`, which is never required.
-- **Full** (a ready PR, or a push to `main`): everything. The aggregate check
-  is `ci-ok`. A full run takes about 40-60 min.
+- **Full** (a ready PR, or a push to `main` or a `v*` tag): everything. The
+  aggregate check is `ci-ok`. A full run takes about 40-60 min.
 
 Marking a PR ready starts a full run on the same head SHA. A draft run never
 produces a check named `ci-ok`, so it can't satisfy the requirement before
@@ -120,6 +120,7 @@ or an unexpected range runs everything.
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary | no | yes, unless docs-only |
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
+| `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 
 | System | Coverage |
 |---|---|
