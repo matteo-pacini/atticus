@@ -49,12 +49,14 @@ const MAX_PARTS_IN_FLIGHT: usize = 4;
 pub struct S3Backend {
     client: Client,
 
-    /// Clients for regions other than the configured one, created on first use.
+    /// Clients for regions other than the configured one, created on first use, keyed by
+    /// region and by whether they derive from `public_download_client`.
     ///
     /// Each `Client` owns its HTTP connection pool, so reusing it keeps connections alive
     /// across requests.
-    region_clients: Mutex<HashMap<String, Client>>,
+    region_clients: Mutex<HashMap<(String, bool), Client>>,
 
+    public_download_client: Option<Client>,
     config: S3StorageConfig,
 }
 
@@ -71,6 +73,13 @@ pub struct S3StorageConfig {
     ///
     /// Set this if you are using an S3-compatible object storage (e.g., Minio).
     endpoint: Option<String>,
+
+    /// Public S3 endpoint for client-facing presigned download URLs.
+    ///
+    /// If set, this is only used for generating presigned download URLs.
+    /// Internal reads/writes still use `endpoint`.
+    #[serde(rename = "public-endpoint")]
+    public_endpoint: Option<String>,
 
     /// S3 credentials.
     ///
@@ -141,19 +150,34 @@ pub struct S3RemoteFile {
 
 impl S3Backend {
     pub async fn new(config: S3StorageConfig) -> ServerResult<Self> {
-        let s3_config = Self::config_builder(&config)
+        let s3_config = Self::config_builder(&config, None)
             .await?
             .retry_config(RetryConfig::adaptive())
             .build();
 
+        let public_download_client = if let Some(public_endpoint) = &config.public_endpoint {
+            let public_s3_config = Self::config_builder(&config, Some(public_endpoint.as_str()))
+                .await?
+                .retry_config(RetryConfig::adaptive())
+                .build();
+
+            Some(Client::from_conf(public_s3_config))
+        } else {
+            None
+        };
+
         Ok(Self {
             client: Client::from_conf(s3_config),
             region_clients: Mutex::new(HashMap::new()),
+            public_download_client,
             config,
         })
     }
 
-    async fn config_builder(config: &S3StorageConfig) -> ServerResult<S3ConfigBuilder> {
+    async fn config_builder(
+        config: &S3StorageConfig,
+        endpoint_override: Option<&str>,
+    ) -> ServerResult<S3ConfigBuilder> {
         // An explicit region keeps the default chain from probing EC2 instance metadata.
         let shared_config = aws_config::defaults(BehaviorVersion::v2026_01_12())
             .region(Region::new(config.region.to_owned()))
@@ -171,7 +195,7 @@ impl S3Backend {
             ));
         }
 
-        if let Some(endpoint) = &config.endpoint {
+        if let Some(endpoint) = endpoint_override.or(config.endpoint.as_deref()) {
             builder = builder.endpoint_url(endpoint).force_path_style(true);
         }
 
@@ -181,6 +205,7 @@ impl S3Backend {
     async fn get_client_from_db_ref<'a>(
         &self,
         file: &'a RemoteFile,
+        for_presigned_url: bool,
     ) -> ServerResult<(Client, &'a S3RemoteFile)> {
         let file = if let RemoteFile::S3(file) = file {
             file
@@ -191,22 +216,28 @@ impl S3Backend {
             .into());
         };
 
-        // FIXME: Ugly
-        let client = if self.client.config().region().unwrap().as_ref() == file.region {
-            self.client.clone()
+        let base_client = if for_presigned_url {
+            self.public_download_client.as_ref().unwrap_or(&self.client)
         } else {
+            &self.client
+        };
+
+        // FIXME: Ugly
+        let client = if base_client.config().region().unwrap().as_ref() == file.region {
+            base_client.clone()
+        } else {
+            let from_public = for_presigned_url && self.public_download_client.is_some();
             // A panic while inserting leaves no half-built entry, so a poisoned map is still valid.
             let mut clients = self
                 .region_clients
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             clients
-                .entry(file.region.clone())
+                .entry((file.region.clone(), from_public))
                 .or_insert_with(|| {
                     // Derived from the existing config so the credentials provider and its
                     // cache are shared rather than resolved again for every region.
-                    let s3_conf = self
-                        .client
+                    let s3_conf = base_client
                         .config()
                         .to_builder()
                         .region(Region::new(file.region.to_owned()))
@@ -464,7 +495,7 @@ impl StorageBackend for S3Backend {
     }
 
     async fn delete_file_db(&self, file: &RemoteFile) -> ServerResult<()> {
-        let (client, file) = self.get_client_from_db_ref(file).await?;
+        let (client, file) = self.get_client_from_db_ref(file, false).await?;
 
         let deletion = client
             .delete_object()
@@ -484,7 +515,7 @@ impl StorageBackend for S3Backend {
         file: &RemoteFile,
         prefer_stream: bool,
     ) -> ServerResult<Download> {
-        let (client, file) = self.get_client_from_db_ref(file).await?;
+        let (client, file) = self.get_client_from_db_ref(file, !prefer_stream).await?;
 
         let req = client.get_object().bucket(&file.bucket).key(&file.key);
 
