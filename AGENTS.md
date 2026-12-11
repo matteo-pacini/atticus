@@ -82,8 +82,10 @@ Slower checks, for changes that warrant them:
   headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
   - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`,
-    `basic-sqlite-versitygw` (nixpkgs only), `https`, `otel` and
-    `module-aliases`, plus `stable-*` built from nixpkgs-stable.
+    `basic-sqlite-versitygw` (nixpkgs only),
+    `basic-{sqlite,postgres}-local-encrypted` (cache key encryption), `https`,
+    `otel`, and the evaluation-only `module-aliases` and `module-cache-kek`,
+    plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
