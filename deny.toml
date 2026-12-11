@@ -1,0 +1,18 @@
+# cargo-deny configuration. Only the advisories check is configured; CI runs
+# `cargo deny check -W unmaintained -W unsound advisories`.
+#
+# unmaintained and unsound are scopes in cargo-deny >= 0.19, not levels: every
+# advisory in scope is an error. "all" keeps every one in scope, so the -W
+# flags turn them into warnings that are still printed. Vulnerabilities stay
+# errors.
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+# Each entry names the affected crate and version, why it is not fixed yet, and
+# what would unblock it. Remove an entry when its fix lands.
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.7.2 (via jwt-simple 0.11.9): no fixed 0.7 release, the fix is 0.10.0; unblocked by upgrading or replacing jwt-simple." },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (via aws-sigv4 and elliptic-curve 0.13): the fix is 0.7.6+, a semver-major bump; unblocked when aws-sigv4 and the RustCrypto 0.13 stack move off crypto-bigint 0.5." },
+  { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 (dev-only: attic's criterion -> rayon): fixed in the compatible 0.9.20; unblocked by `cargo update -p crossbeam-epoch`, left out of the lock refresh as a follow-up." },
+]

@@ -123,7 +123,7 @@ A macOS failure on `main` gets a prompt fix PR.
 
 | Job | Runs | Draft | Full |
 |---|---|---|---|
-| `changes` | docs-only and macOS-path detection | yes | yes |
+| `changes` | docs-only, macOS-path and dependency-change detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes | yes |
 | `build (x86_64-linux)` | the packages | yes | yes |
@@ -134,6 +134,7 @@ A macOS failure on `main` gets a prompt fix PR.
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
+| `deny` | `cargo deny check advisories` | yes, if deps changed | yes, if deps changed |
 
 | System | Coverage |
 |---|---|
@@ -147,7 +148,8 @@ x86_64-darwin is not supported.
 The aggregator is fail-closed. `ci-ok` passes only if `changes`, `lint`,
 `rust` and `build (x86_64-linux)` succeeded, `build` succeeded on every system,
 `unit-tests` and `vm-tests` succeeded (or were skipped because the change is
-docs-only), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
+docs-only), `deny` succeeded (or was skipped because no dependency file
+changed), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
 set. Any other result fails it, including a matrix cell that was cancelled or
 never got a runner. The macOS jobs are not in either aggregate.
 
@@ -195,6 +197,17 @@ Lockstep changes:
   covered: bump it by hand.
 - **Workflow edits.** Run
   `nix shell --inputs-from . nixpkgs#actionlint nixpkgs#shellcheck -c actionlint`.
+- **Advisory ignores.** Every entry in `deny.toml`'s `ignore` list names the
+  crate and version, why it can't be fixed yet, and what would unblock it.
+  Remove an ignore when its fix lands.
+
+### cargo-deny
+
+`deny` runs when a change touches a `Cargo.lock`, a `Cargo.toml` (any depth)
+or `deny.toml`; detection fails safe to running it. It fails on any
+vulnerability that `deny.toml` doesn't ignore; unmaintained and unsound
+advisories are warnings. Run it locally with
+`nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c cargo deny check -W unmaintained -W unsound advisories`.
 
 ## Pull requests
 

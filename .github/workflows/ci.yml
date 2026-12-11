@@ -33,6 +33,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       darwin: ${{ steps.classify.outputs.darwin }}
+      deps: ${{ steps.classify.outputs.deps }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -41,9 +42,11 @@ jobs:
       # docs_only=true only if every changed file in a pull request is *.md
       # (any depth). darwin=false only if a pull request changes none of the
       # paths that can break macOS alone: the C++ bindings, attic/build.rs,
-      # the Nix packaging and .github. A push, any error or an empty list
-      # gives docs_only=false and darwin=true, and the step still succeeds:
-      # either answer only runs more jobs.
+      # the Nix packaging and .github. deps=false only if no changed file in
+      # a pull request is a Cargo.lock, a Cargo.toml (any depth) or
+      # deny.toml. A push, any error or an empty list gives docs_only=false,
+      # darwin=true and deps=true, and the step still succeeds: each of
+      # these answers only runs more jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -94,14 +97,28 @@ jobs:
             done <"$list"
             [ "$n" -gt 0 ] || { echo "empty file list"; return 1; }
           }
+          # Succeeds if a dependency file changed, or if the list is empty.
+          touches_deps() {
+            [ -s "$list" ] || return 0
+            while IFS= read -r -d '' f; do
+              case "$f" in
+                Cargo.lock | */Cargo.lock | Cargo.toml | */Cargo.toml | deny.toml)
+                  printf 'deps  %q\n' "$f"; return 0 ;;
+              esac
+            done <"$list"
+            return 1
+          }
           docs_only=false
           darwin=true
+          deps=true
           if list_changes; then
             if classify_docs; then docs_only=true; fi
             if classify_darwin; then darwin=false; fi
+            if ! touches_deps; then deps=false; fi
           fi
           echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
           echo "darwin=$darwin" | tee -a "$GITHUB_OUTPUT"
+          echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: lint
@@ -409,13 +426,52 @@ jobs:
       - name: nix build checks
         run: nix build -L --no-link .#checks.x86_64-linux.basic-sqlite-local
 
+  # Runs in both modes, only when changes saw a dependency file change.
+  deny:
+    name: deny
+    needs: changes
+    # != 'false', not == 'true': a missing output must run the check.
+    if: needs.changes.outputs.deps != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
+      - name: Date bucket
+        id: date
+        run: echo "day=$(date -u +%Y-%m-%d)" >>"$GITHUB_OUTPUT"
+      # cargo-deny still fetches the advisory DB; the cache only saves the
+      # clone. Keys are unique per run, so a restore takes the newest entry,
+      # today's if there is one.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: advisory-db
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: cargo-deny-advisory-db-${{ steps.date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-deny-advisory-db-${{ steps.date.outputs.day }}-
+            cargo-deny-advisory-db-
+      - name: cargo deny check advisories
+        run: nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c cargo deny check -W unmaintained -W unsound advisories
+      # Only main writes the cache, at most about once a day. A PR's cache
+      # would be visible to that PR alone.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(steps.advisory-db.outputs.cache-matched-key, format('cargo-deny-advisory-db-{0}-', steps.date.outputs.day)) }}
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: ${{ steps.advisory-db.outputs.cache-primary-key }}
+
   # The only required status check is "ci-ok". A DRAFT run names this job
   # "ci-draft" so that it never leaves a green "ci-ok" on a head SHA that a
   # later ready_for_review run (same SHA) has yet to validate in full.
   aggregate:
     name: ${{ (github.event_name == 'push' || !github.event.pull_request.draft) && 'ci-ok' || 'ci-draft' }}
     if: always()
-    needs: [changes, lint, rust, build-x86_64-linux, build, unit-tests, vm-tests, vm-draft]
+    needs: [changes, lint, rust, build-x86_64-linux, build, unit-tests, vm-tests, vm-draft, deny]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -424,6 +480,7 @@ jobs:
         env:
           FULL: ${{ github.event_name == 'push' || !github.event.pull_request.draft }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          DEPS: ${{ needs.changes.outputs.deps }}
           R_CHANGES: ${{ needs.changes.result }}
           R_LINT: ${{ needs.lint.result }}
           R_RUST: ${{ needs.rust.result }}
@@ -432,12 +489,16 @@ jobs:
           R_UNIT_TESTS: ${{ needs.unit-tests.result }}
           R_VM_TESTS: ${{ needs.vm-tests.result }}
           R_VM_DRAFT: ${{ needs.vm-draft.result }}
+          R_DENY: ${{ needs.deny.result }}
         run: |
           set -u
           fail=0
           # A gated job may be skipped only when changes said docs_only=true.
           gated=success
           if [ "${DOCS_ONLY:-}" = true ]; then gated='success|skipped'; fi
+          # deny may be skipped only when changes said deps=false.
+          deny=success
+          if [ "${DEPS:-}" = false ]; then deny=skipped; fi
           row() { printf '%-20s %-18s %-10s %s\n' "$@"; }
           expect() {
             local job=$1 allowed=$2 actual=$3 verdict=FAIL alt
@@ -453,12 +514,13 @@ jobs:
             false) mode=DRAFT ;;
             *) mode="unknown (${FULL:-<empty>})"; fail=1 ;;
           esac
-          echo "mode=$mode docs_only=${DOCS_ONLY:-<empty>}"
+          echo "mode=$mode docs_only=${DOCS_ONLY:-<empty>} deps=${DEPS:-<empty>}"
           row job expected actual verdict
           expect changes success "${R_CHANGES:-}"
           expect lint success "${R_LINT:-}"
           expect rust success "${R_RUST:-}"
           expect build-x86_64-linux success "${R_BUILD_X86_64_LINUX:-}"
+          expect deny "$deny" "${R_DENY:-}"
           case "$mode" in
             FULL)
               expect build success "${R_BUILD:-}"
