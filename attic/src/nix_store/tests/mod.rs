@@ -160,7 +160,6 @@ fn test_base_name() {
 }
 
 #[test]
-#[ignore = "the name character class treats `+-.` as a range, so ',' is accepted although Nix rejects it"]
 fn test_base_name_rejects_comma() {
     let bn = PathBuf::from("ia70ss13m22znbl8khrf2hq72qmh5drr-a,b");
     StorePath::from_base_name(bn).unwrap_err();
