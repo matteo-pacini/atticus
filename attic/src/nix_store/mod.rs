@@ -90,8 +90,9 @@ lazy_static! {
     /// - `+-._?=`
     ///
     /// See the Nix implementation in `src/libstore/path.cc`.
+    // `-` stays last in the class: anywhere else it would form a range.
     static ref STORE_BASE_NAME_REGEX: Regex = {
-        Regex::new(r"^[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+-._?=]+$").unwrap()
+        Regex::new(r"^[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]+$").unwrap()
     };
 }
 
