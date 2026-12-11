@@ -130,3 +130,6 @@ fn strip_lock_file(p: &Path) -> Option<PathBuf> {
         .filter(|t| !t.ends_with(".drv") && !t.ends_with("-source"))
         .map(PathBuf::from)
 }
+
+#[cfg(test)]
+mod tests;

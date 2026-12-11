@@ -304,4 +304,134 @@ mod tests {
             assert_eq!(expected, machines["a.example"].password);
         }
     }
+
+    fn serialize(machines: &HashMap<String, Machine>) -> String {
+        let mut out = String::new();
+        serialize_machines(&mut out, machines).unwrap();
+        out
+    }
+
+    #[test]
+    fn test_netrc_add_token() {
+        let mut netrc = NixNetrc {
+            path: None,
+            machines: parse_machines("machine a.example login alice password old\n").unwrap(),
+        };
+
+        netrc.add_token("a.example".to_string(), "new".to_string());
+        assert_eq!(
+            "machine a.example\npassword new\nlogin alice\n",
+            serialize(&netrc.machines),
+        );
+
+        netrc.add_token("b.example".to_string(), "tok".to_string());
+        assert_eq!(2, netrc.machines.len());
+        assert_eq!(Some("tok"), netrc.machines["b.example"].password.as_deref());
+        assert!(netrc.machines["b.example"].other.is_empty());
+    }
+
+    #[test]
+    fn test_netrc_parse_outside_machine() {
+        let err = parse_machines("password x\nmachine a.example\n").unwrap_err();
+        assert_eq!("Password field outside a machine block", err.to_string());
+
+        let err = parse_machines("login x\nmachine a.example\n").unwrap_err();
+        assert_eq!(
+            "Unknown token login outside a machine block",
+            err.to_string()
+        );
+    }
+
+    #[test]
+    #[ignore = "a comment line before the first machine is rejected as an unknown token"]
+    fn test_netrc_parse_leading_comment() {
+        let machines = parse_machines("# my credentials\nmachine a.example password p\n").unwrap();
+        assert_eq!(Some("p"), machines["a.example"].password.as_deref());
+    }
+
+    #[test]
+    #[ignore = "comment words inside a machine block are kept as tokens and written back as non-comment lines"]
+    fn test_netrc_comment_in_block() {
+        let machines =
+            parse_machines("machine a.example password p\n# alpha beta gamma\n").unwrap();
+        let out = serialize(&machines);
+
+        for line in out.lines() {
+            if ["alpha", "beta", "gamma"].iter().any(|w| line.contains(w)) {
+                assert!(
+                    line.starts_with('#'),
+                    "comment text outside a comment: {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a trailing `machine` keyword without a name is written back as `default`, which matches every host"]
+    fn test_netrc_trailing_bare_machine() {
+        let machines = parse_machines("machine a.example password p\nmachine\n").unwrap();
+        let out = serialize(&machines);
+        assert!(!out.contains("default"), "{out:?}");
+    }
+
+    #[test]
+    #[ignore = "`default` can be written before `machine` entries, where it shadows them"]
+    fn test_netrc_default_last() {
+        // Machines live in a HashMap whose iteration order is randomised per
+        // instance; repeat so an order-dependent writer is caught reliably.
+        for _ in 0..20 {
+            let machines = parse_machines(
+                "machine a.example password a\nmachine b.example password b\ndefault password d\n",
+            )
+            .unwrap();
+            let out = serialize(&machines);
+            assert!(out.ends_with("default\npassword d\n"), "{out:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "`macdef` bodies are tokenized like credentials and lose their terminating blank line"]
+    fn test_netrc_macdef() {
+        let machines = parse_machines(
+            "machine a.example password p macdef init\ncd /pub\npassword leak\n\nmachine b.example password q\n",
+        )
+        .unwrap();
+        assert_eq!(Some("p"), machines["a.example"].password.as_deref());
+
+        let out = serialize(&machines);
+        assert!(
+            out.contains("macdef init\ncd /pub\npassword leak\n\n"),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_netrc_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+
+        let mut netrc = NixNetrc {
+            path: Some(path.clone()),
+            machines: HashMap::new(),
+        };
+        netrc.add_token("a.example".to_string(), "tok".to_string());
+        netrc.save().await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(FILE_MODE, mode);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(netrc.machines, parse_machines(&written).unwrap());
+
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        netrc.add_token("b.example".to_string(), "tok2".to_string());
+        netrc.save().await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(FILE_MODE, mode);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(netrc.machines, parse_machines(&written).unwrap());
+
+        netrc.path = None;
+        assert!(netrc.save().await.is_err());
+    }
 }
