@@ -59,7 +59,10 @@ use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
 use storage::{GcsBackend, LocalBackend, S3Backend, StorageBackendImpl};
 
-type State = Arc<StateInner>;
+/// Shared handle to the global server state.
+///
+/// Clones share one database pool and one storage backend.
+pub type State = Arc<StateInner>;
 type RequestState = Arc<RequestStateInner>;
 
 /// Global server state.
@@ -101,7 +104,10 @@ struct RequestStateInner {
 }
 
 impl StateInner {
-    async fn new(config: Config) -> State {
+    /// Creates the server state for `config`.
+    ///
+    /// The database and the storage backend are opened on first use.
+    pub async fn new(config: Config) -> State {
         Arc::new(Self {
             config,
             database: OnceCell::new(),
@@ -216,15 +222,13 @@ fn build_router(state: State) -> Router {
         .layer(CatchPanicLayer::new())
 }
 
-/// Runs the API server until shutdown is requested.
+/// Runs the API server on `state` until shutdown is requested.
 pub async fn run_api_server(
     cli_listen: Option<SocketAddr>,
-    config: Config,
+    state: State,
     shutdown: CancellationToken,
 ) -> Result<()> {
     eprintln!("Starting API server...");
-
-    let state = StateInner::new(config).await;
 
     let listen = if let Some(cli_listen) = cli_listen {
         cli_listen
@@ -283,14 +287,15 @@ pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseC
         .map_err(ServerError::database_error)
 }
 
-/// Runs database migrations.
-pub async fn run_migrations(config: Config) -> Result<()> {
+/// Runs database migrations on the database of `state`.
+///
+/// The connection stays open, so `state` can be shared with the API server
+/// and the garbage collector.
+pub async fn run_migrations(state: &State) -> Result<()> {
     eprintln!("Running migrations...");
 
-    let state = StateInner::new(config).await;
     let db = state.database().await?;
     Migrator::up(db, None).await?;
-    db.close_by_ref().await?;
 
     Ok(())
 }

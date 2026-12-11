@@ -12,10 +12,10 @@
 //!   [`Signing`], but RSA operations are slow in debug builds, so use it only
 //!   in tests that are about RS256.
 //! - The default database is a private in-memory SQLite database that lives
-//!   as long as the [`TestServer`]. Entry points that open their own
-//!   connection from a [`Config`] (`run_migrations`,
-//!   `gc::run_garbage_collection_once`) would see a different, empty
-//!   database: use [`TestServerBuilder::file_db`] for those.
+//!   as long as the [`TestServer`]. Pass [`TestServer::state`] to entry points
+//!   such as `gc::run_garbage_collection_once`. Code that opens its own
+//!   connection from a [`Config`] would see a different, empty database: use
+//!   [`TestServerBuilder::file_db`] for that.
 //! - Some cleanup (NAR and chunk `holders_count` decrements, aborted-upload
 //!   cleanup) runs in detached tasks after a response is sent. Use
 //!   [`TestServer::wait_holders_zero`] or [`eventually`] before asserting on

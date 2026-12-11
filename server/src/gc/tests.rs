@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::future::join_all;
 use sea_orm::ActiveValue::Set;
-use sea_orm::{EntityTrait, PaginatorTrait, QueryOrder, QuerySelect};
+use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -531,7 +532,7 @@ async fn run_garbage_collection_returns_when_disabled_or_cancelled() {
     // Interval 0 disables GC even though nothing ever cancels the token.
     tokio::time::timeout(
         Duration::from_secs(5),
-        run_garbage_collection(server.config().clone(), CancellationToken::new()),
+        run_garbage_collection(server.state().clone(), CancellationToken::new()),
     )
     .await
     .expect("disabled GC must return immediately");
@@ -550,7 +551,7 @@ async fn run_garbage_collection_returns_when_disabled_or_cancelled() {
     cancelled.cancel();
     tokio::time::timeout(
         Duration::from_secs(5),
-        run_garbage_collection(server.config().clone(), cancelled),
+        run_garbage_collection(server.state().clone(), cancelled),
     )
     .await
     .expect("GC with a cancelled token must return immediately");
@@ -559,7 +560,7 @@ async fn run_garbage_collection_returns_when_disabled_or_cancelled() {
     let nar = server.seed_nar(|_| {}).await;
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(run_garbage_collection(
-        server.config().clone(),
+        server.state().clone(),
         shutdown.clone(),
     ));
     eventually("the first GC run to reap the orphan NAR", || async {
@@ -596,9 +597,7 @@ async fn run_garbage_collection_once_runs_all_passes() {
     let two_days = ChronoDuration::days(2);
     seed_aged_object(&server, &cache, &nar, "expired", two_days, None).await;
 
-    run_garbage_collection_once(server.config().clone())
-        .await
-        .unwrap();
+    run_garbage_collection_once(server.state()).await.unwrap();
 
     assert_eq!(object_hashes(&server).await, Vec::<String>::new());
     assert_eq!(nar_ids(&server).await, Vec::<i64>::new());
@@ -669,4 +668,45 @@ async fn retention_collects_objects_of_soft_deleted_caches() {
         .unwrap();
 
     assert_eq!(object_hashes(&server).await, ["young"]);
+}
+
+#[tokio::test]
+async fn gc_runs_alongside_api_writes_without_lock_conflicts() {
+    let server = TestServer::builder()
+        .config(
+            r#"
+            [garbage-collection]
+            default-retention-period = "1day"
+            "#,
+        )
+        .file_db()
+        .build()
+        .await;
+    // Without a busy handler, any SQLite lock conflict surfaces as an error
+    // instead of a wait.
+    server
+        .db()
+        .execute_unprepared("PRAGMA busy_timeout = 0")
+        .await
+        .unwrap();
+
+    let nar = server.seed_nar(|_| {}).await;
+    for c in 0..20 {
+        let cache = server.seed_cache(&format!("old{c}"), |_| {}).await;
+        for o in 0..5 {
+            let hash = format!("{c}x{o}");
+            seed_aged_object(&server, &cache, &nar, &hash, ChronoDuration::days(2), None).await;
+        }
+    }
+
+    // The same state as the API, as atticusd shares it in monolithic mode.
+    let gc = run_garbage_collection_once(server.state());
+    // create_cache panics unless the server answers 200.
+    let creates = join_all((0..50).map(|i| {
+        let server = &server;
+        async move { server.create_cache(&format!("new{i}"), false).await }
+    }));
+    let (gc, _) = tokio::join!(gc, creates);
+    gc.unwrap();
+    assert_eq!(object_hashes(&server).await, Vec::<String>::new());
 }
