@@ -112,14 +112,25 @@ safe: an error or an unexpected range runs everything. A push is never
 docs-only: on pushes to `main`, every job runs, because a push cancels the
 superseded run on `main` and must test the commits that run would have.
 
+The macOS jobs, `build (aarch64-darwin)` and
+`unit-tests (macos-latest, nix 2.34)`, are informational: they are not in
+`ci-ok`'s `needs`, because hosted macOS runners can stay unassigned for hours.
+They run on every push to `main` or a `v*` tag. In a pull request they run only
+in full mode, and only if it changes a path that can break macOS alone:
+`attic/src/nix_store/bindings/`, `attic/build.rs`, `flake.nix`, `flake.lock`,
+`crane.nix`, `flake/` or `.github/`. Detection fails safe: an error runs them.
+A macOS failure on `main` gets a prompt fix PR.
+
 | Job | Runs | Draft | Full |
 |---|---|---|---|
-| `changes` | docs-only detection | yes | yes |
+| `changes` | docs-only and macOS-path detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes | yes |
 | `build (x86_64-linux)` | the packages | yes | yes |
-| `build (<system>)` | the packages on the other systems | no | yes |
-| `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary | no | yes, unless docs-only |
+| `build (<system>)` | the packages on aarch64-linux and riscv64-linux | no | yes |
+| `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths; not in `ci-ok`'s `needs`, informational |
+| `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
+| `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
@@ -128,7 +139,7 @@ superseded run on `main` and must test the commits that run would have.
 |---|---|
 | x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.28, 2.30, 2.31 and 2.34, all VM tests |
 | aarch64-linux | build, unit tests for Nix 2.34. No VM tests: the arm runners have no KVM. |
-| aarch64-darwin | build, unit tests for Nix 2.34 |
+| aarch64-darwin | build, unit tests for Nix 2.34. Informational: on every push to `main` or a tag, and in a full PR only for macOS paths. |
 | riscv64-linux | cross build only, of `legacyPackages.x86_64-linux.cross.riscv64-linux.*` |
 
 x86_64-darwin is not supported.
@@ -138,7 +149,7 @@ The aggregator is fail-closed. `ci-ok` passes only if `changes`, `lint`,
 `unit-tests` and `vm-tests` succeeded (or were skipped because the change is
 docs-only), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
 set. Any other result fails it, including a matrix cell that was cancelled or
-never got a runner.
+never got a runner. The macOS jobs are not in either aggregate.
 
 Every Nix job sets up Nix with `.github/actions/setup-nix`: nothing-but-nix
 frees disk for `/nix`, then nix-quick-install-action installs single-user Nix,
@@ -163,11 +174,11 @@ Lockstep changes:
 
 - **VM tests.** A new check in `integration-tests/` runs in CI only once it is
   added to a `vm-tests` list in `ci.yml`.
-- **Nix versions.** The keys of `flake/nix-versions.nix`, the `unit-tests`
-  matrix in `ci.yml` and its `quick-install` versions move together. A
-  `quick-install` version must be a release that nix-quick-install-action
-  ships; setup-nix's default `nix-version` is one too. `default` stays out of
-  the matrix while it is the same derivation as `2.34`.
+- **Nix versions.** The keys of `flake/nix-versions.nix`, the `unit-tests` and
+  `unit-tests-darwin` matrices in `ci.yml` and their `quick-install` versions
+  move together. A `quick-install` version must be a release that
+  nix-quick-install-action ships; setup-nix's default `nix-version` is one too.
+  `default` stays out of the matrix while it is the same derivation as `2.34`.
 - **Nix 2.28.** nixpkgs has removed `nix_2_28`. The next nixpkgs bump must drop
   or move the `2.28` key, its unit cell and the Nix 2.28 `cargo test`
   one-liner above.

@@ -32,14 +32,18 @@ jobs:
     timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      darwin: ${{ steps.classify.outputs.darwin }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           persist-credentials: false
       # docs_only=true only if every changed file in a pull request is *.md
-      # (any depth). A push, any error or an empty list gives false, and the
-      # step still succeeds: a false answer only runs more jobs.
+      # (any depth). darwin=false only if a pull request changes none of the
+      # paths that can break macOS alone: the C++ bindings, attic/build.rs,
+      # the Nix packaging and .github. A push, any error or an empty list
+      # gives docs_only=false and darwin=true, and the step still succeeds:
+      # either answer only runs more jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -61,12 +65,14 @@ jobs:
               *) echo "unexpected event: ${EVENT_NAME:-}"; return 1 ;;
             esac
           }
-          classify() {
+          list_changes() {
             resolve_range || return 1
             echo "range: $from..$to"
             # --no-renames: a rename must list its old path too, or moving
             # foo.rs to foo.md would read as docs-only.
             git diff --no-renames --name-only -z "$from" "$to" -- >"$list" || return 1
+          }
+          classify_docs() {
             n=0
             while IFS= read -r -d '' f; do
               n=$((n + 1))
@@ -77,9 +83,25 @@ jobs:
             done <"$list"
             [ "$n" -gt 0 ] || { echo "empty file list"; return 1; }
           }
+          classify_darwin() {
+            n=0
+            while IFS= read -r -d '' f; do
+              n=$((n + 1))
+              case "$f" in
+                attic/src/nix_store/bindings/* | attic/build.rs | flake.nix | flake.lock | crane.nix | flake/* | .github/*)
+                  printf 'darwin  %q\n' "$f"; return 1 ;;
+              esac
+            done <"$list"
+            [ "$n" -gt 0 ] || { echo "empty file list"; return 1; }
+          }
           docs_only=false
-          if classify; then docs_only=true; fi
+          darwin=true
+          if list_changes; then
+            if classify_docs; then docs_only=true; fi
+            if classify_darwin; then darwin=false; fi
+          fi
           echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+          echo "darwin=$darwin" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: lint
@@ -165,10 +187,6 @@ jobs:
             runner: ubuntu-24.04
             attrs: .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus-client .#legacyPackages.x86_64-linux.cross.riscv64-linux.atticus-server
             timeout: 90
-          - system: aarch64-darwin
-            runner: macos-latest
-            attrs: .#atticus .#atticus-client .#atticus-server
-            timeout: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -243,7 +261,6 @@ jobs:
           - { runner: ubuntu-24.04, nix: "2.31", quick-install: "2.31.6" }
           - { runner: ubuntu-24.04, nix: "2.34", quick-install: "2.34.9" }
           - { runner: ubuntu-24.04-arm, nix: "2.34", quick-install: "2.34.9" }
-          - { runner: macos-latest, nix: "2.34", quick-install: "2.34.9" }
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -292,6 +309,56 @@ jobs:
               --args "$test"
           done
           sudo dmesg | tail -n 20
+
+  # macOS jobs. Hosted macOS runners can stay unassigned for hours, so these
+  # are not in the aggregate: they run on every push, and in a FULL pull
+  # request only when changes says darwin, as an informational check.
+  build-aarch64-darwin:
+    name: build (aarch64-darwin)
+    needs: changes
+    if: github.event_name == 'push' || (!github.event.pull_request.draft && needs.changes.outputs.darwin != 'false')
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - name: nix build
+        run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server
+
+  unit-tests-darwin:
+    name: unit-tests (${{ matrix.runner }}, nix ${{ matrix.nix }})
+    needs: changes
+    if: (github.event_name == 'push' || (!github.event.pull_request.draft && needs.changes.outputs.darwin != 'false')) && needs.changes.outputs.docs_only != 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        # Moves with the unit-tests matrix.
+        include:
+          - { runner: macos-latest, nix: "2.34", quick-install: "2.34.9" }
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          nix-version: ${{ matrix.quick-install }}
+      # Runs every test binary even after one fails, then fails if any did.
+      - name: Run unit tests
+        shell: bash
+        env:
+          NIX_KEY: ${{ matrix.nix }}
+        run: |
+          set -euxo pipefail
+          system=$(nix-instantiate --eval -E 'builtins.currentSystem')
+          tests=$(nix build .#internalMatrix."$system".\""$NIX_KEY"\".attic-tests --no-link --print-out-paths -L)
+          status=0
+          for test in "$tests"/bin/*; do
+            "$test" || status=1
+          done
+          exit "$status"
 
   vm-tests:
     name: vm-tests (${{ matrix.set }})
