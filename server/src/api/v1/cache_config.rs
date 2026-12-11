@@ -28,18 +28,22 @@ pub(crate) async fn list_caches(
     let caches = database.list_caches().await?;
     let mut visible_names = Vec::new();
 
-    for cache in caches {
-        let cache_name = CacheName::new(cache.name).map_err(|error| {
+    for (name, is_public) in caches {
+        let cache_name = CacheName::new(name).map_err(|error| {
             ErrorKind::DatabaseError(anyhow!("Database contains an invalid cache name: {error}"))
         })?;
         let permission = req_state
             .auth
-            .get_permission_for_cache(&cache_name, cache.is_public);
+            .get_permission_for_cache(&cache_name, is_public);
 
         if permission.can_discover() {
             visible_names.push(cache_name.to_string());
         }
     }
+
+    // Sorted here, not in SQL: PostgreSQL's locale collation would order
+    // names differently from SQLite.
+    visible_names.sort_unstable();
 
     Ok(Json(ListCachesResponse {
         caches: visible_names,
