@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fmt;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use async_compression::Level as CompressionLevel;
 use attic_token::SignatureType;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, de, de::IgnoredAny};
+use url::{Position, Url};
 use xdg::BaseDirectories;
 
 use crate::access::strength::{KeyStrength, check_key_strength};
@@ -85,6 +87,15 @@ const SECRET_KEYS: &[&[&str]] = &[
 ///
 /// The values are discarded, so a mistyped secret is never kept.
 pub(crate) type UnknownKeys = BTreeMap<String, IgnoredAny>;
+
+/// Stands in for a secret in `Debug` output, which it formats as `<redacted>`.
+pub(crate) struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// Configuration for the Atticus Server.
 #[derive(Clone, Deserialize, derive_more::Debug)]
@@ -295,6 +306,20 @@ pub(crate) fn keys(unknown: &UnknownKeys) -> Vec<String> {
     unknown.keys().cloned().collect()
 }
 
+impl JWTSigningConfig {
+    /// Returns a [`SignatureType`] that verifies the tokens this configuration accepts.
+    ///
+    /// For an RS256 key pair it holds only the public key, so verifying does not need a copy
+    /// of the private key.
+    pub fn verifier(&self) -> SignatureType {
+        match self {
+            Self::RS256VerifyOnly(key) => SignatureType::RS256PubkeyOnly(key.clone()),
+            Self::RS256SignAndVerify(key) => SignatureType::RS256PubkeyOnly(key.public_key()),
+            Self::HS256SignAndVerify(key) => SignatureType::HS256(key.clone()),
+        }
+    }
+}
+
 impl From<JWTSigningConfig> for SignatureType {
     fn from(value: JWTSigningConfig) -> Self {
         match value {
@@ -309,7 +334,9 @@ impl From<JWTSigningConfig> for SignatureType {
 ///
 /// If `url` is not set, it is read from the environment. Deserialization fails if it is set
 /// in neither.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Its `Debug` output masks the password in `url`.
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "DatabaseConfigToml")]
 pub struct DatabaseConfig {
     /// Connection URL.
@@ -322,6 +349,59 @@ pub struct DatabaseConfig {
 
     /// Unrecognized keys in `[database]`.
     unknown: UnknownKeys,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("DatabaseConfig");
+        match redact_database_url(&self.url) {
+            Some(url) => s.field("url", &url),
+            None => s.field("url", &Redacted),
+        };
+        s.field("heartbeat", &self.heartbeat)
+            .field("unknown", &self.unknown)
+            .finish()
+    }
+}
+
+/// Returns `url` with its password, and the value of every query parameter whose name
+/// contains `password`, replaced by `***`.
+///
+/// Returns `None` if `url` may hold a password in a place this cannot recognize: if it does not
+/// parse as a URL, if its scheme is not `postgres`, `postgresql` or `sqlite`, or if an `@`
+/// follows the host.
+fn redact_database_url(url: &str) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
+    // Any `word:rest` parses, with `word` as the scheme and `rest` as an opaque path.
+    if !matches!(url.scheme(), "postgres" | "postgresql" | "sqlite") {
+        return None;
+    }
+    // An unescaped `/`, `?` or `#` in the password ends the authority early, moving the rest
+    // of the password and the `@` after it into the path, query or fragment.
+    if url[Position::BeforePath..].contains('@') {
+        return None;
+    }
+    if url.password().is_some() {
+        url.set_password(Some("***")).ok()?;
+    }
+
+    let is_secret = |key: &str| key.to_ascii_lowercase().contains("password");
+    if url.query_pairs().any(|(key, _)| is_secret(&key)) {
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| {
+                let value = if is_secret(&key) {
+                    "***".to_owned()
+                } else {
+                    value.into_owned()
+                };
+                (key.into_owned(), value)
+            })
+            .collect();
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+
+    Some(url.into())
 }
 
 /// The `[database]` table as written in the configuration file.

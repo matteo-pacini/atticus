@@ -17,6 +17,8 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use xdg::BaseDirectories;
 
+use crate::config::Redacted;
+
 /// The permission the configuration file should have.
 const FILE_MODE: u32 = 0o600;
 
@@ -29,7 +31,8 @@ pub struct NixNetrc {
     machines: HashMap<String, Machine>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// A machine entry. Its `Debug` output redacts the password.
+#[derive(PartialEq, Eq)]
 struct Machine {
     /// A password.
     password: Option<String>,
@@ -40,6 +43,15 @@ struct Machine {
     /// and value to be on different lines, but who knows about other
     /// implementations?
     other: Vec<String>,
+}
+
+impl fmt::Debug for Machine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Machine")
+            .field("password", &self.password.as_ref().map(|_| Redacted))
+            .field("other", &self.other)
+            .finish()
+    }
 }
 
 impl NixNetrc {
@@ -227,6 +239,20 @@ fn strip_leading_whitespace(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_redacts_password() {
+        let machines = parse_machines(
+            "machine cache.example login atticus password NetrcT0kenRw5Lp\nmachine bare.example\n",
+        )
+        .unwrap();
+
+        let debug = format!("{machines:?}");
+        assert!(!debug.contains("NetrcT0kenRw5Lp"), "{debug}");
+        assert!(debug.contains("password: Some(<redacted>)"), "{debug}");
+        assert!(debug.contains("password: None"), "{debug}");
+        assert!(debug.contains(r#"["login", "atticus"]"#), "{debug}");
+    }
 
     #[test]
     fn test_netrc_strip() {

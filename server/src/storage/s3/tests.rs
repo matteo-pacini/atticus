@@ -759,3 +759,25 @@ async fn signing_panic_is_a_storage_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn debug_redacts_secret_access_key() {
+    let config: S3StorageConfig = toml::from_str(
+        r#"
+        region = "eu-west-1"
+        bucket = "configured-bucket"
+        endpoint = "http://127.0.0.1:9"
+        credentials = { access_key_id = "AKIDVISIBLE", secret_access_key = "Wq8sEcReTk3yZp" }
+        "#,
+    )
+    .unwrap();
+
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("Wq8sEcReTk3yZp"), "{debug}");
+    assert!(debug.contains(r#"access_key_id: "AKIDVISIBLE""#), "{debug}");
+    assert!(debug.contains("secret_access_key: <redacted>"), "{debug}");
+
+    let backend = S3Backend::new(config).await.unwrap();
+    let debug = format!("{backend:?}");
+    assert!(!debug.contains("Wq8sEcReTk3yZp"), "{debug}");
+}
