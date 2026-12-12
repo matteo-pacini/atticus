@@ -372,9 +372,17 @@ fn snapshot(rows: &[(RevocationScope, &str, Option<i64>)]) -> Snapshot {
     }
 }
 
-/// Whether `snapshot` revokes a token of `sub` with `iat = nbf = issued`.
+/// Whether `snapshot` revokes a token of `sub` with `iat = nbf = issued`,
+/// checking that its indexed form agrees.
 fn revokes(snapshot: &Snapshot, sub: &str, issued: i64) -> bool {
-    snapshot.is_revoked(Some(sub), Some("jti-1"), Some(issued), Some(issued))
+    let claims = (Some(sub), Some("jti-1"), Some(issued), Some(issued));
+    let revoked = snapshot.is_revoked(claims.0, claims.1, claims.2, claims.3);
+    let indexed = IndexedSnapshot::new(snapshot.clone(), T0);
+    assert_eq!(
+        indexed.is_revoked(claims.0, claims.1, claims.2, claims.3),
+        revoked
+    );
+    revoked
 }
 
 #[test]
@@ -489,4 +497,51 @@ fn revoked_by_prefers_jwt_id_then_subject() {
         snapshot.revoked_by(Some("alice"), Some("jti-2"), Some(T0), Some(T0)),
         None
     );
+}
+
+#[test]
+fn indexing_drops_jwt_id_revocations_expired_before_now() {
+    let mut snapshot = snapshot(&[
+        (RevocationScope::JwtId, "expired", None),
+        (RevocationScope::JwtId, "expires-now", None),
+        (RevocationScope::JwtId, "no-expiry", None),
+    ]);
+    snapshot.revocations[0].expires_at = Some(T0 - 1);
+    snapshot.revocations[1].expires_at = Some(T0);
+    let indexed = IndexedSnapshot::new(snapshot.clone(), T0);
+
+    let revoked = |jti| indexed.is_revoked(None, Some(jti), Some(T0), Some(T0));
+    assert!(!revoked("expired"));
+    assert!(revoked("expires-now"));
+    assert!(revoked("no-expiry"));
+    assert_eq!(indexed.version(), snapshot.version);
+    assert!(snapshot.is_revoked(None, Some("expired"), Some(T0), Some(T0)));
+}
+
+#[test]
+fn the_later_of_two_cutoffs_for_one_target_applies() {
+    for rows in [
+        [
+            (RevocationScope::Subject, "alice", Some(T0)),
+            (RevocationScope::Subject, "alice", Some(T0 + 60)),
+        ],
+        [
+            (RevocationScope::Subject, "alice", Some(T0 + 60)),
+            (RevocationScope::Subject, "alice", Some(T0)),
+        ],
+        [
+            (RevocationScope::All, "", Some(T0 + 60)),
+            (RevocationScope::All, "", Some(T0)),
+        ],
+    ] {
+        let snapshot = snapshot(&rows);
+        assert!(revokes(&snapshot, "alice", T0 + 59));
+        assert!(!revokes(&snapshot, "alice", T0 + 60));
+    }
+
+    let snapshot = snapshot(&[
+        (RevocationScope::Subject, "alice", Some(T0)),
+        (RevocationScope::Subject, "alice", None),
+    ]);
+    assert!(revokes(&snapshot, "alice", T0 + 1_000_000));
 }
