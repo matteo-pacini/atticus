@@ -19,6 +19,7 @@ use axum::{
     routing::get,
 };
 use futures::TryStreamExt as _;
+use futures::future::Either;
 use futures::stream::BoxStream;
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
@@ -258,12 +259,15 @@ async fn get_nar(
             IoError::other(e)
         }
 
-        let streamer = |chunk: ChunkModel, storage: Arc<StorageBackendImpl>| async move {
-            match storage
-                .download_file_db(&chunk.remote_file.0, true)
-                .await
-                .map_err(io_error)?
-            {
+        let streamer = |chunk: Either<Download, ChunkModel>, storage: Arc<StorageBackendImpl>| async move {
+            let download = match chunk {
+                Either::Left(download) => download,
+                Either::Right(chunk) => storage
+                    .download_file_db(&chunk.remote_file.0, true)
+                    .await
+                    .map_err(io_error)?,
+            };
+            match download {
                 Download::Url(_) => Err(IoError::other("URLs not supported for NAR reassembly")),
                 Download::AsyncRead(stream) => {
                     let stream: BoxStream<_> = Box::pin(ReaderStream::new(stream));
@@ -272,8 +276,17 @@ async fn get_nar(
             }
         };
 
-        let chunks: VecDeque<_> = chunks.into_iter().map(Option::unwrap).collect();
+        let mut chunks = chunks.into_iter().map(Option::unwrap);
         let storage = state.storage().await?.clone();
+
+        // Opened before the status is sent: once the 200 is out, a failure can
+        // only truncate the body. A missing later chunk still aborts mid-stream.
+        let first = storage
+            .download_file_db(&chunks.next().unwrap().remote_file.0, true)
+            .await?;
+        let chunks: VecDeque<_> = std::iter::once(Either::Left(first))
+            .chain(chunks.map(Either::Right))
+            .collect();
 
         // TODO: Make num_prefetch configurable
         // The ideal size depends on the average chunk size

@@ -30,6 +30,7 @@ let
 
   databaseModules = {
     sqlite = {
+      query = "${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db";
       testScriptPost = ''
         from pathlib import Path
         import os
@@ -42,6 +43,7 @@ let
       '';
     };
     postgres = {
+      query = "psql -tA attic -c";
       server = {
         services.postgresql = {
           enable = true;
@@ -84,12 +86,23 @@ let
     };
   };
 
+  # Each storage module's testScript defines `delete_storage_object(remote_file)`,
+  # which removes the object behind a chunk's `remote_file` JSON from storage.
+  # `missingChunkStatus` is the status of a NAR whose first chunk is gone.
   storageModules = {
-    local = {};
+    local = {
+      missingChunkStatus = 503;
+      testScript = ''
+        def delete_storage_object(remote_file):
+            name = remote_file["Local"]["name"]
+            server.succeed(f"rm /var/lib/atticd/storage/{name[0]}/{name[:2]}/{name}")
+      '';
+    };
     garage = let
       accessKey = "GKaaaaaaaaaaaaaaaaaaaaaaaa";
       secretKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     in {
+      missingChunkStatus = 503;
       server = {
         services.garage = {
           enable = true;
@@ -136,6 +149,10 @@ let
 
         server.wait_for_unit("atticd.service")
         server.wait_for_open_port(9000)
+
+        def delete_storage_object(remote_file):
+            key = remote_file["S3"]["key"]
+            server.succeed(f"curl -sf --aws-sigv4 aws:amz:garage:s3 --user ${accessKey}:${secretKey} -X DELETE http://127.0.0.1:9000/attic/{key}")
       '';
     };
     gcs = let
@@ -160,6 +177,8 @@ let
         }' >$out
       '';
     in {
+      # The GCS backend reports a missing object as a storage error, not IncompleteNar.
+      missingChunkStatus = 500;
       server = {
         systemd.services.gcs-testbench = {
           wantedBy = [ "multi-user.target" ];
@@ -196,6 +215,12 @@ let
         server.wait_for_open_port(8888)
 
         server.wait_for_unit("atticd.service")
+
+        import urllib.parse
+
+        def delete_storage_object(remote_file):
+            name = urllib.parse.quote(remote_file["GCS"]["name"], safe="")
+            server.succeed(f"curl -sf -X DELETE http://127.0.0.1/storage/v1/b/attic/o/{name}")
       '';
     };
   };
@@ -255,6 +280,7 @@ in {
     };
 
     testScript = ''
+      import json
       import time
 
       start_all()
@@ -338,6 +364,24 @@ in {
               client.fail(f"ls {path}")
               client.succeed(f"nix-store -r {path}")
               client.succeed(f"grep hello {path}")
+
+      with subtest("Check that a NAR whose first chunk is missing from storage is not served"):
+          client.succeed("head -c 3M /dev/urandom > big.bin")
+          big_path = client.succeed("nix-store --add big.bin").strip()
+          big_hash = big_path.removeprefix("/nix/store/")[:32]
+          client.succeed(f"atticus push test {big_path}")
+
+          remote_files = server.succeed(
+              f"${databaseModules.${config.database}.query} \"SELECT chunk.remote_file FROM object JOIN chunkref ON chunkref.nar_id = object.nar_id JOIN chunk ON chunk.id = chunkref.chunk_id WHERE object.store_path_hash = '{big_hash}' ORDER BY chunkref.seq\""
+          ).strip().splitlines()
+          assert len(remote_files) > 1, f"expected several chunks, got {remote_files}"
+          delete_storage_object(json.loads(remote_files[0]))
+
+          status = client.succeed(
+              f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {root_token}' http://server:8080/test/nar/{big_hash}.nar"
+          )
+          expected = "${toString storageModules.${config.storage}.missingChunkStatus}"
+          assert status == expected, f"expected {expected}, got {status}"
 
       with subtest("Check that we can make the cache public"):
           client.fail("curl -sL --fail-with-body http://server:8080/test/nix-cache-info")

@@ -231,9 +231,14 @@ impl StorageBackend for LocalBackend {
             .into());
         };
 
-        let file = File::open(self.get_path(&file.name)?)
-            .await
-            .map_err(ServerError::storage_error)?;
+        let file = File::open(self.get_path(&file.name)?).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                tracing::error!(name = %file.name, "File is missing from storage");
+                ErrorKind::IncompleteNar.into()
+            } else {
+                ServerError::storage_error(e)
+            }
+        })?;
 
         Ok(Download::AsyncRead(Box::new(file)))
     }

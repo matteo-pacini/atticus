@@ -10,6 +10,7 @@ use aws_sdk_s3::{
     Client,
     config::Builder as S3ConfigBuilder,
     config::{Credentials, Region},
+    operation::get_object::GetObjectError,
     operation::get_object::builders::GetObjectFluentBuilder,
     operation::upload_part::UploadPartOutput,
     presigning::PresigningConfig,
@@ -206,11 +207,18 @@ impl S3Backend {
         prefer_stream: bool,
     ) -> ServerResult<Download> {
         if prefer_stream {
-            let output = req
-                .clone()
-                .send()
-                .await
-                .map_err(ServerError::storage_error)?;
+            let bucket = req.get_bucket().clone().unwrap_or_default();
+            let key = req.get_key().clone().unwrap_or_default();
+            let output = req.clone().send().await.map_err(|e| {
+                if e.as_service_error()
+                    .is_some_and(GetObjectError::is_no_such_key)
+                {
+                    tracing::error!(%bucket, %key, "Object is missing from storage");
+                    ErrorKind::IncompleteNar.into()
+                } else {
+                    ServerError::storage_error(e)
+                }
+            })?;
             let body = resume::resumable_body(req, output);
 
             Ok(Download::AsyncRead(Box::new(StreamReader::new(Box::pin(
