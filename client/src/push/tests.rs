@@ -187,6 +187,20 @@ async fn test_nar_stream_progress() {
 }
 
 #[test]
+fn test_forget_known_paths() {
+    let hash = |c: char| StorePathHash::new(c.to_string().repeat(32)).unwrap();
+    let all = HashSet::from([hash('a'), hash('b'), hash('c')]);
+    let in_flight = HashSet::from([hash('b'), hash('d')]);
+
+    let mut known_paths = all.clone();
+    forget_known_paths(&mut known_paths, &in_flight, 3);
+    assert_eq!(all, known_paths);
+
+    forget_known_paths(&mut known_paths, &in_flight, 2);
+    assert_eq!(HashSet::from([hash('b')]), known_paths);
+}
+
+#[test]
 fn test_is_signed_by_upstream() {
     let upstream = vec!["cache.nixos.org-1".to_string()];
     let sigs = |sigs: &[&str]| sigs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -488,6 +502,59 @@ async fn test_push_success_clears_earlier_failure() {
             assert_eq!(2, uploaded_hashes(&fake).len());
             assert_eq!(1, results.uploaded);
             assert!(results.failed.is_empty(), "{:?}", results.failed);
+        },
+    )
+    .await;
+}
+
+/// A path is in flight from when it is queued until its upload ends.
+#[tokio::test]
+async fn test_push_in_flight() {
+    with_store("push::tests::test_push_in_flight", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_uploaded(&fake);
+        fake.hold();
+
+        let pusher = pusher(store.clone(), &fake, 1);
+        for info in path_infos(&store, &[&NO_DEPS]).await {
+            pusher.queue(info).await.unwrap();
+        }
+        fake.wait_in_flight(1).await;
+        assert_eq!(
+            HashSet::from([hash_of(&NO_DEPS)]),
+            pusher.state.lock().await.in_flight
+        );
+
+        fake.release();
+        eventually("the upload to end", || {
+            pusher
+                .state
+                .try_lock()
+                .is_ok_and(|s| s.in_flight.is_empty())
+        })
+        .await;
+        pusher.wait().await.into_result().unwrap();
+    })
+    .await;
+}
+
+/// A path that cannot be queued is not left in flight.
+#[tokio::test]
+async fn test_push_queue_failure_is_not_in_flight() {
+    with_store(
+        "push::tests::test_push_queue_failure_is_not_in_flight",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+
+            // Without workers, nothing receives the jobs.
+            let pusher = pusher(store.clone(), &fake, 0);
+            for info in path_infos(&store, &[&NO_DEPS]).await {
+                pusher.queue(info).await.unwrap_err();
+            }
+
+            assert!(pusher.state.lock().await.in_flight.is_empty());
         },
     )
     .await;

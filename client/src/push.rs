@@ -46,6 +46,11 @@ mod tests;
 type JobSender = channel::Sender<ValidPathInfo>;
 type JobReceiver = channel::Receiver<ValidPathInfo>;
 
+/// The number of known paths above which a push session forgets them.
+///
+/// About 8 MiB of path hashes.
+const MAX_KNOWN_PATHS: usize = 100_000;
+
 /// Configuration for pushing store paths.
 #[derive(Clone, Copy, Debug)]
 pub struct PushConfig {
@@ -110,7 +115,17 @@ pub struct Pusher {
 
     /// Shared by all workers, so that a later success clears an earlier
     /// failure of the same path whichever worker handled each.
-    results: Arc<Mutex<PushResults>>,
+    state: Arc<Mutex<PusherState>>,
+}
+
+/// The state that the workers of a `Pusher` share.
+#[derive(Default)]
+struct PusherState {
+    /// The results so far.
+    results: PushResults,
+
+    /// Paths queued and not yet done uploading.
+    in_flight: HashSet<StorePathHash>,
 }
 
 /// A wrapper over a `Pusher` that accepts a stream of `StorePath`s.
@@ -191,7 +206,7 @@ impl Pusher {
         config: PushConfig,
     ) -> Self {
         let (sender, receiver) = channel::unbounded();
-        let results = Arc::new(Mutex::new(PushResults::default()));
+        let state = Arc::new(Mutex::new(PusherState::default()));
         let mut workers = Vec::new();
 
         for _ in 0..config.num_workers {
@@ -202,7 +217,7 @@ impl Pusher {
                 cache.clone(),
                 mp.clone(),
                 config,
-                results.clone(),
+                state.clone(),
             )));
         }
 
@@ -213,13 +228,19 @@ impl Pusher {
             cache_config,
             workers,
             sender,
-            results,
+            state,
         }
     }
 
     /// Queues a store path to be pushed.
     pub async fn queue(&self, path_info: ValidPathInfo) -> Result<()> {
-        self.sender.send(path_info).await.map_err(|e| anyhow!(e))
+        let path_hash = path_info.path.to_hash();
+        self.state.lock().await.in_flight.insert(path_hash.clone());
+        if let Err(e) = self.sender.send(path_info).await {
+            self.state.lock().await.in_flight.remove(&path_hash);
+            return Err(anyhow!(e));
+        }
+        Ok(())
     }
 
     /// Waits for all workers to terminate, returning the number of uploads
@@ -231,7 +252,7 @@ impl Pusher {
             joinresult.unwrap();
         }
 
-        std::mem::take(&mut *self.results.lock().await)
+        std::mem::take(&mut self.state.lock().await.results)
     }
 
     /// Creates a push plan.
@@ -273,7 +294,7 @@ impl Pusher {
         cache: CacheName,
         mp: MultiProgress,
         config: PushConfig,
-        results: Arc<Mutex<PushResults>>,
+        state: Arc<Mutex<PusherState>>,
     ) {
         loop {
             let path_info = match receiver.recv().await {
@@ -296,14 +317,15 @@ impl Pusher {
             )
             .await;
 
-            let mut results = results.lock().await;
+            let mut state = state.lock().await;
+            state.in_flight.remove(&store_path.to_hash());
             match r {
                 Ok(()) => {
-                    results.uploaded += 1;
-                    results.failed.remove(&store_path);
+                    state.results.uploaded += 1;
+                    state.results.failed.remove(&store_path);
                 }
                 Err(e) => {
-                    results.failed.insert(store_path, e);
+                    state.results.failed.insert(store_path, e);
                 }
             }
         }
@@ -424,6 +446,13 @@ impl PushSession {
                 known_paths.insert(store_path_hash);
             }
 
+            // Forgetting a path costs only a larger missing-paths query
+            // later, since the server filters what it already has.
+            forget_known_paths(
+                &mut known_paths,
+                &pusher.state.lock().await.in_flight,
+                MAX_KNOWN_PATHS,
+            );
             drop(known_paths);
 
             if done {
@@ -758,6 +787,19 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
             }
             other => other,
         }
+    }
+}
+
+/// Clears `known_paths` once it holds more than `max` paths, except those in
+/// `in_flight`: a path still queued or uploading must stay known, or a later
+/// batch could queue it again and upload it twice.
+fn forget_known_paths(
+    known_paths: &mut HashSet<StorePathHash>,
+    in_flight: &HashSet<StorePathHash>,
+    max: usize,
+) {
+    if known_paths.len() > max {
+        known_paths.retain(|sph| in_flight.contains(sph));
     }
 }
 
