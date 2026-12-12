@@ -189,6 +189,7 @@ let
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
 
     meta = {
+      license = lib.licenses.asl20;
       mainProgram = "atticusd";
     };
   } // staticPackageArgs // extraArgs);
