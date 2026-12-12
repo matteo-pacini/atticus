@@ -592,11 +592,21 @@ async fn test_push_force_preamble() {
 }
 
 fn session(store: Arc<NixStore>, fake: &FakeServer, no_closure: bool) -> PushSession {
+    session_with(store, fake, no_closure, false)
+}
+
+fn session_with(
+    store: Arc<NixStore>,
+    fake: &FakeServer,
+    no_closure: bool,
+    keep_going: bool,
+) -> PushSession {
     pusher(store.clone(), fake, 2).into_push_session(PushSessionConfig {
         no_closure,
         include_outputs: false,
         include_derivers: false,
         ignore_upstream_cache_filter: false,
+        keep_going,
     })
 }
 
@@ -723,6 +733,89 @@ async fn test_session_reports_server_error() {
         let err = session.wait().await.unwrap_err();
         assert!(format!("{err:#}").contains("boom"), "{err:#}");
     })
+    .await;
+}
+
+/// With `keep_going`, a queued root that is not valid is skipped and the
+/// rest of its batch is still pushed.
+#[tokio::test]
+async fn test_session_keep_going_skips_invalid_root() {
+    with_store(
+        "push::tests::test_session_keep_going_skips_invalid_root",
+        async {
+            let store = store();
+            let absent = store.parse_store_path(ABSENT_PATH).unwrap();
+
+            for no_closure in [false, true] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&NO_DEPS]);
+                respond_uploaded(&fake);
+
+                let session = session_with(store.clone(), &fake, no_closure, true);
+                session
+                    .queue_many(vec![absent.clone(), path_of(&store, &NO_DEPS)])
+                    .unwrap();
+                let results = session.wait().await.unwrap();
+
+                assert_eq!(1, results.len(), "no_closure {no_closure}");
+                assert!(results[&path_of(&store, &NO_DEPS)].is_ok());
+                assert_eq!(vec![hash_of(&NO_DEPS)], uploaded_hashes(&fake));
+            }
+        },
+    )
+    .await;
+}
+
+/// Without `keep_going`, a queued root that is not valid ends the session.
+#[tokio::test]
+async fn test_session_invalid_root_is_fatal() {
+    with_store("push::tests::test_session_invalid_root_is_fatal", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+
+        let session = session(store.clone(), &fake, false);
+        session
+            .queue_many(vec![store.parse_store_path(ABSENT_PATH).unwrap()])
+            .unwrap();
+        let err = session.wait().await.unwrap_err();
+
+        assert!(
+            matches!(
+                err.root_cause().downcast_ref::<AtticError>(),
+                Some(AtticError::CxxError { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(fake.requests().is_empty());
+    })
+    .await;
+}
+
+/// `keep_going` only skips invalid roots: a server error still ends the
+/// session.
+#[tokio::test]
+async fn test_session_keep_going_server_error_is_fatal() {
+    with_store(
+        "push::tests::test_session_keep_going_server_error_is_fatal",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond_json(
+                Method::POST,
+                MISSING_PATHS,
+                500,
+                &json!({"code": 500, "error": "InternalServerError", "message": "boom"}),
+            );
+
+            let session = session_with(store.clone(), &fake, true, true);
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            eventually("the session failure", || failure.borrow().is_some()).await;
+
+            let err = session.wait().await.unwrap_err();
+            assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        },
+    )
     .await;
 }
 

@@ -82,6 +82,8 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
         include_outputs: sub.include_outputs,
         include_derivers: sub.include_derivers,
         ignore_upstream_cache_filter: sub.ignore_upstream_cache_filter,
+        // A removed lock file does not always mean a path became valid
+        keep_going: true,
     };
 
     let mp = MultiProgress::new();

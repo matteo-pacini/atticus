@@ -136,6 +136,7 @@ impl PushContext {
             include_outputs: self.include_outputs,
             include_derivers: self.include_derivers,
             ignore_upstream_cache_filter: self.ignore_upstream_cache_filter,
+            keep_going: false,
         });
 
         let stdin = BufReader::new(io::stdin());

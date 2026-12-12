@@ -70,6 +70,15 @@ pub struct PushSessionConfig {
 
     /// Ignore the upstream cache filter.
     pub ignore_upstream_cache_filter: bool,
+
+    /// Skip queued roots that are not valid store paths instead of ending
+    /// the session.
+    ///
+    /// This suits long-lived sessions fed by a watcher, where a queued path
+    /// may never have become valid or may have been deleted since. Any other
+    /// error, such as a failure to plan or to reach the server, still ends
+    /// the session.
+    pub keep_going: bool,
 }
 
 /// A handle to push store paths to a cache.
@@ -362,6 +371,12 @@ impl PushSession {
                     .collect()
             };
 
+            let roots_vec = if config.keep_going {
+                Self::retain_valid_roots(&pusher.store, roots_vec).await?
+            } else {
+                roots_vec
+            };
+
             let mut plan = pusher
                 .plan(
                     roots_vec,
@@ -394,6 +409,24 @@ impl PushSession {
                 return Ok(());
             }
         }
+    }
+
+    /// Returns the roots that are valid store paths.
+    async fn retain_valid_roots(store: &NixStore, roots: Vec<StorePath>) -> Result<Vec<StorePath>> {
+        let mut valid = Vec::with_capacity(roots.len());
+
+        for root in roots {
+            if store.is_valid_path(root.clone()).await? {
+                valid.push(root);
+            } else {
+                tracing::debug!(
+                    "Skipping {}: not a valid store path",
+                    root.as_os_str().to_string_lossy()
+                );
+            }
+        }
+
+        Ok(valid)
     }
 
     /// Waits for all workers to terminate, returning all results.
