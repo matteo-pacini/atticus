@@ -323,6 +323,9 @@ jobs:
           sudo dmesg | tail -n 100
           system=$(nix-instantiate --eval -E 'builtins.currentSystem')
           tests=$(nix build .#internalMatrix."$system".\""$NIX_KEY"\".attic-tests --no-link --print-out-paths)
+          # A failed build leaves no binaries to diagnose, and an empty $tests
+          # would make the loop run gdb on everything in /bin, which can hang.
+          [ -n "$tests" ] || exit 0
           for test in "$tests"/bin/*; do
             # shellcheck disable=SC2016 # $_siginfo is a gdb variable
             nix shell --inputs-from . nixpkgs#gdb -c gdb -q -batch \
