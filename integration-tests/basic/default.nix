@@ -114,7 +114,10 @@ let
   s3Storage = region: {
     settings = {
       type = "s3";
-      endpoint = "http://server:9000";
+      # The client cannot reach 127.0.0.1:9000, so a NAR served by redirect
+      # only downloads if the URL was presigned for `public-endpoint`.
+      endpoint = "http://127.0.0.1:9000";
+      public-endpoint = "http://server:9000";
       inherit region;
       bucket = "attic";
       credentials = {
@@ -615,6 +618,13 @@ in {
           ).strip().splitlines()
 
       ${lib.optionalString isS3 ''
+      with subtest("Check that a single-chunk NAR redirects to the public S3 endpoint"):
+          assert len(chunk_remote_files(test_file_hash)) == 1, "expected one chunk"
+          redirect = client.succeed(
+              f"curl -sf -o /dev/null -w '%{{redirect_url}}' -H 'Authorization: Bearer {root_token}' http://server:8080/test/nar/{test_file_hash}.nar"
+          )
+          assert redirect.startswith("http://server:9000/"), f"unexpected redirect: {redirect!r}"
+
       with subtest("Check that a multi-chunk NAR round-trips through S3"):
           client.succeed("head -c 3M /dev/urandom >chunked.bin")
           chunked_path = client.succeed("nix-store --add chunked.bin").strip()
