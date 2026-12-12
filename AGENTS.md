@@ -81,8 +81,8 @@ Slower checks, for changes that warrant them:
   target dir avoids rebuilding the default one. C++ warnings from its older Nix
   headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
-  - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`, `https`
-    and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
+  - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`, `https`,
+    `otel` and `module-aliases`, plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
@@ -298,32 +298,22 @@ Rules:
 
 ### Coverage
 
-The repo has no coverage tooling. To measure coverage ad hoc, use the
-`llvmPackages_<N>` that matches `rustc -vV | grep LLVM` (currently 21). The
-regex leaves the test harness modules out of the report:
+The repo has no coverage tooling. To measure line coverage ad hoc, run this
+from the dev shell. It uses the `llvmPackages_<N>` that matches rustc's LLVM,
+so llvm-profdata can read the raw profiles. The regex leaves the test harness
+modules out of the report (`test.rs`, `tests.rs` and `testing.rs` files, and
+everything under `tests/` or `testing/`), so it measures product code only:
 
 ```sh
-nix shell --inputs-from . nixpkgs#cargo-llvm-cov nixpkgs#llvmPackages_21.llvm -c \
+LLVM_MAJOR=$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')
+nix shell --inputs-from . nixpkgs#cargo-llvm-cov "nixpkgs#llvmPackages_${LLVM_MAJOR}.llvm" -c \
   bash -c 'LLVM_COV=$(command -v llvm-cov) LLVM_PROFDATA=$(command -v llvm-profdata) \
            cargo llvm-cov --workspace --summary-only \
              --ignore-filename-regex "(/tests?\.rs$|/tests/|/testing/|/testing\.rs$)"'
 ```
 
-Line coverage of product code (test harness modules excluded), 2026-12-11:
-
-| Crate | Line coverage |
-|---|---|
-| `attic` | 99.1% |
-| `token` | 100% |
-| `server` | 78.8% |
-| `client` | 86.9% |
-| total | 84.8% |
-
-Files with no coverage at all are the binary entry points
-(`server/src/main.rs`, `server/src/adm/main.rs`, `client/src/main.rs`) and the
-first-run setup in `server/src/oobe.rs`, whose only test is `#[ignore]`d as
-slow. When you change behaviour, add or extend a unit test, and run the
-relevant VM test for what unit tests can't reach.
+When you change behaviour, add or extend a unit test, and run the relevant VM
+test for what unit tests can't reach.
 
 ## Conventions
 
