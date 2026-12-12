@@ -201,12 +201,15 @@ async fn test_use_with_real_server() {
     let dir = tempfile::tempdir().unwrap();
     let config = client_config(dir.path(), &url, Some(&token));
 
-    let api = ApiClient::from_server_config(ServerConfig {
-        endpoint: url.clone(),
-        token: Some(ServerTokenConfig::Raw {
-            token: token.clone(),
-        }),
-    })
+    let api = ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        ServerConfig {
+            endpoint: url.clone(),
+            token: Some(ServerTokenConfig::Raw {
+                token: token.clone(),
+            }),
+        },
+    )
     .unwrap();
     let cache = CacheName::new("demo".to_string()).unwrap();
     api.create_cache(

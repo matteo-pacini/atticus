@@ -20,6 +20,8 @@ use xdg::BaseDirectories;
 
 use crate::cache::{CacheName, CacheRef, ServerName};
 
+mod env;
+
 /// Application prefix in XDG base directories.
 ///
 /// This will be concatenated into `$XDG_CONFIG_HOME/atticus`.
@@ -43,6 +45,9 @@ pub struct Config {
 
     /// Path to write modified configurations back to.
     path: Option<PathBuf>,
+
+    /// The server defined by the environment, which is never saved.
+    env_server: Option<(ServerName, ServerConfig)>,
 }
 
 /// Client configurations.
@@ -155,10 +160,11 @@ impl fmt::Debug for ServerTokenConfig {
 }
 
 impl ServerTokenConfig {
-    /// Get the token either directly from the config or through the token file
+    /// Get the token either directly from the config or through the token file,
+    /// without leading or trailing whitespace.
     pub fn get(&self) -> Result<String> {
         match self {
-            ServerTokenConfig::Raw { token } => Ok(token.clone()),
+            ServerTokenConfig::Raw { token } => Ok(token.trim().to_string()),
             ServerTokenConfig::File { token_file } => Ok(read_to_string(token_file)
                 .map(|t| t.trim().to_string())
                 .with_context(|| format!("Failed to read token from {token_file}"))?),
@@ -166,22 +172,36 @@ impl ServerTokenConfig {
     }
 }
 
+/// A resolved cache reference: the server's name and configuration, and the
+/// cache's name.
+type ResolvedCache<'a> = (&'a ServerName, &'a ServerConfig, &'a CacheName);
+
+/// A resolved server: its name and configuration.
+type ResolvedServer<'a> = (&'a ServerName, &'a ServerConfig);
+
 /// Wrapper that automatically saves the config once dropped.
 pub struct ConfigWriteGuard<'a>(&'a mut Config);
 
 impl Config {
     /// Loads the configuration from the system.
+    ///
+    /// This includes the server defined by the `ATTICUS_*` environment
+    /// variables, if any; see [`Config::resolve_cache`].
     pub fn load() -> Result<Self> {
-        match get_config_path() {
-            Ok(path) => Self::from_path(path),
+        let mut config = match get_config_path() {
+            Ok(path) => Self::from_path(path)?,
             Err(e) => {
                 tracing::warn!("Could not get config path: {}", e);
-                Ok(Self {
+                Self {
                     data: ConfigData::default(),
                     path: None,
-                })
+                    env_server: None,
+                }
             }
-        }
+        };
+        config.env_server = env::env_server(|name| std::env::var_os(name))?;
+
+        Ok(config)
     }
 
     /// Loads the configuration from `path`, which need not exist yet, and
@@ -192,7 +212,82 @@ impl Config {
         Ok(Self {
             data,
             path: Some(path),
+            env_server: None,
         })
+    }
+
+    /// Resolves a cache reference to the server's name and configuration and
+    /// the cache's name, choosing the server as [`Config::resolve_server`]
+    /// does.
+    pub fn resolve_cache<'a>(
+        &'a self,
+        r: &'a CacheRef,
+    ) -> Result<(&'a ServerName, &'a ServerConfig, &'a CacheName)> {
+        let (resolved, warning) = self.resolve_cache_and_warning(r)?;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        Ok(resolved)
+    }
+
+    /// Implements [`Config::resolve_cache`], returning the warning to print
+    /// instead of printing it.
+    fn resolve_cache_and_warning<'a>(
+        &'a self,
+        r: &'a CacheRef,
+    ) -> Result<(ResolvedCache<'a>, Option<String>)> {
+        let (server, cache) = match r {
+            CacheRef::DefaultServer(cache) => (None, cache),
+            CacheRef::ServerQualified(server, cache) => (Some(server), cache),
+        };
+        let ((name, server), warning) = self.resolve_server_and_warning(server)?;
+        Ok(((name, server, cache), warning))
+    }
+
+    /// Resolves a server, named or the default one, to its name and
+    /// configuration.
+    ///
+    /// When the environment defines a server (`ATTICUS_ENDPOINT`), it is the
+    /// default server, whatever the configuration file's default-server is.
+    /// Naming it (`ATTICUS_SERVER`, or `env`) selects it too, even if the
+    /// file has a server of that name. Any other name, and every lookup when
+    /// the environment defines no server, resolves from the file.
+    ///
+    /// When the default server falls back to the first of the file's several
+    /// servers because it has no default-server, a warning is printed on
+    /// stderr.
+    pub fn resolve_server<'a>(
+        &'a self,
+        name: Option<&'a ServerName>,
+    ) -> Result<(&'a ServerName, &'a ServerConfig)> {
+        let (resolved, warning) = self.resolve_server_and_warning(name)?;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        Ok(resolved)
+    }
+
+    /// Implements [`Config::resolve_server`], returning the warning to print
+    /// instead of printing it.
+    fn resolve_server_and_warning<'a>(
+        &'a self,
+        name: Option<&'a ServerName>,
+    ) -> Result<(ResolvedServer<'a>, Option<String>)> {
+        match (&self.env_server, name) {
+            (Some((env_name, server)), None) => Ok(((env_name, server), None)),
+            (Some((env_name, server)), Some(name)) if name == env_name => {
+                Ok(((env_name, server), None))
+            }
+            (_, None) => {
+                let resolved = self.data.default_server()?;
+                let warning = self
+                    .path
+                    .as_deref()
+                    .and_then(|path| self.data.default_server_warning(path));
+                Ok((resolved, warning))
+            }
+            (_, Some(name)) => Ok((self.data.server(name)?, None)),
+        }
     }
 
     /// Returns a mutable reference to the configuration.
@@ -210,6 +305,10 @@ impl Config {
             if path.exists() {
                 let permissions = Permissions::from_mode(FILE_MODE);
                 fs::set_permissions(path, permissions)?;
+            }
+
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
             }
 
             let mut file = OpenOptions::new()
@@ -258,8 +357,7 @@ impl ConfigData {
     /// Returns the configuration and the warnings to print. Unknown keys, at
     /// the top level or in a server entry, are ignored with a warning, until
     /// they are rejected in a future version; keys with a wrong type or value
-    /// are errors. Several servers without a default-server also get a
-    /// warning, as that will be an error in a future version.
+    /// are errors.
     fn parse(s: &str, path: &Path) -> Result<(Self, Vec<String>)> {
         let data: Self = toml::from_str(s)?;
 
@@ -270,7 +368,7 @@ impl ConfigData {
                 .into_keys()
                 .map(move |key| format!("servers.{name}.{key}"))
         });
-        let mut warnings: Vec<String> = keys
+        let warnings: Vec<String> = keys
             .unknown
             .into_keys()
             .chain(server_keys)
@@ -282,21 +380,28 @@ impl ConfigData {
             })
             .collect();
 
-        if data.default_server.is_none() && data.servers.len() > 1 {
-            let mut names: Vec<_> = data.servers.keys().map(|name| name.as_str()).collect();
-            names.sort_unstable();
-            warnings.push(format!(
-                "warning: {path} has several servers ({names}) and no default-server, so \"{first}\" is used for caches named without a server; set default-server, as this will be an error in a future version",
-                path = path.display(),
-                names = names.join(", "),
-                first = names[0],
-            ));
-        }
-
         Ok((data, warnings))
     }
 
-    pub fn default_server(&self) -> Result<(&ServerName, &ServerConfig)> {
+    /// Returns the warning for a configuration, read from `path`, that has
+    /// several servers and no default-server, so that [`Self::default_server`]
+    /// picks the first by name. That will be an error in a future version.
+    fn default_server_warning(&self, path: &Path) -> Option<String> {
+        if self.default_server.is_some() || self.servers.len() < 2 {
+            return None;
+        }
+
+        let mut names: Vec<_> = self.servers.keys().map(|name| name.as_str()).collect();
+        names.sort_unstable();
+        Some(format!(
+            "warning: {path} has several servers ({names}) and no default-server, so \"{first}\" is used for caches named without a server; set default-server, as this will be an error in a future version",
+            path = path.display(),
+            names = names.join(", "),
+            first = names[0],
+        ))
+    }
+
+    fn default_server(&self) -> Result<(&ServerName, &ServerConfig)> {
         if let Some(name) = &self.default_server {
             let config = self.servers.get(name).ok_or_else(|| {
                 anyhow!(
@@ -315,23 +420,13 @@ impl ConfigData {
         }
     }
 
-    pub fn resolve_cache<'a>(
-        &'a self,
-        r: &'a CacheRef,
-    ) -> Result<(&'a ServerName, &'a ServerConfig, &'a CacheName)> {
-        match r {
-            CacheRef::DefaultServer(cache) => {
-                let (name, config) = self.default_server()?;
-                Ok((name, config, cache))
-            }
-            CacheRef::ServerQualified(server, cache) => {
-                let config = self
-                    .servers
-                    .get(server)
-                    .ok_or_else(|| anyhow!("Server \"{}\" does not exist", server.as_str()))?;
-                Ok((server, config, cache))
-            }
-        }
+    /// Looks up the server `name` in the configuration file alone.
+    fn server<'a>(&'a self, name: &'a ServerName) -> Result<ResolvedServer<'a>> {
+        let config = self
+            .servers
+            .get(name)
+            .ok_or_else(|| anyhow!("Server \"{}\" does not exist", name.as_str()))?;
+        Ok((name, config))
     }
 }
 
@@ -362,7 +457,8 @@ impl<'a> Drop for ConfigWriteGuard<'a> {
 /// `$XDG_CONFIG_HOME/atticus/config.toml` is used if it exists, otherwise
 /// `$XDG_CONFIG_HOME/attic/config.toml` if that exists, with a deprecation
 /// warning on stderr either way when the latter exists. If neither exists,
-/// the directory for the former is created and its path returned.
+/// the former's path is returned; its directory is created only when the
+/// configuration is saved.
 fn get_config_path() -> Result<PathBuf> {
     let xdg_dirs = BaseDirectories::with_prefix(XDG_PREFIX);
 
@@ -376,9 +472,7 @@ fn get_config_path() -> Result<PathBuf> {
         if let Some(warning) = warning {
             eprintln!("{warning}");
         }
-        if let Some(path) = path {
-            return Ok(path);
-        }
+        return Ok(path.unwrap_or(new));
     }
 
     let config_path = xdg_dirs.place_config_file(CONFIG_FILE)?;
@@ -501,6 +595,9 @@ mod tests {
         assert_eq!(Some("secret".to_string()), server.token().unwrap());
         assert!(warnings.is_empty());
 
+        let (server, _) = parse_server("token = \" secret\\r\\n\"").unwrap();
+        assert_eq!(Some("secret".to_string()), server.token().unwrap());
+
         let (server, warnings) = parse_server("token-file = \"/run/token\"").unwrap();
         assert!(matches!(
             &server.token,
@@ -560,11 +657,7 @@ mod tests {
 
             let serialized = toml::to_string(&data).unwrap();
             let parsed: ConfigData = toml::from_str(&serialized).unwrap();
-            assert_eq!(
-                format!("{:?}", data.servers),
-                format!("{:?}", parsed.servers),
-                "{serialized}"
-            );
+            assert_eq!(serialized, toml::to_string(&parsed).unwrap());
         }
     }
 
@@ -642,23 +735,41 @@ mod tests {
     /// is used, with a warning that this will be an error.
     #[test]
     fn test_default_server_without_default() {
-        for _ in 0..64 {
-            let (config, warnings) =
-                ConfigData::parse(TWO_SERVERS, Path::new("/c/atticus/config.toml")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, TWO_SERVERS).unwrap();
+        let expected = format!(
+            "warning: {} has several servers (one, two) and no default-server, so \"one\" is used for caches named without a server; set default-server, as this will be an error in a future version",
+            path.display()
+        );
 
-            assert_eq!("one", config.default_server().unwrap().0.as_str());
-            assert_eq!(
-                vec![
-                    "warning: /c/atticus/config.toml has several servers (one, two) and no default-server, so \"one\" is used for caches named without a server; set default-server, as this will be an error in a future version"
-                ],
-                warnings
-            );
+        for _ in 0..64 {
+            let (data, warnings) = ConfigData::parse(TWO_SERVERS, &path).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!("one", data.default_server().unwrap().0.as_str());
+
+            let config = Config::from_path(path.clone()).unwrap();
+            let cache: CacheRef = "demo".parse().unwrap();
+            let ((name, _, _), warning) = config.resolve_cache_and_warning(&cache).unwrap();
+            assert_eq!("one", name.as_str());
+            assert_eq!(Some(&expected), warning.as_ref());
+
+            // Naming the server picks no default.
+            let cache: CacheRef = "two:demo".parse().unwrap();
+            let (_, warning) = config.resolve_cache_and_warning(&cache).unwrap();
+            assert_eq!(None, warning);
         }
+
+        let config = data(&format!("default-server = \"two\"\n{TWO_SERVERS}"));
+        assert_eq!(None, config.default_server_warning(&path));
     }
 
     #[test]
     fn test_resolve_cache() {
-        let config = data(&format!("default-server = \"two\"\n{TWO_SERVERS}"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, format!("default-server = \"two\"\n{TWO_SERVERS}")).unwrap();
+        let config = Config::from_path(path).unwrap();
 
         let cache: CacheRef = "one:demo".parse().unwrap();
         let (name, server, cache) = config.resolve_cache(&cache).unwrap();
@@ -753,8 +864,8 @@ mod tests {
         assert_eq!(0o600, mode(&path));
         let loaded = Config::from_path(path.clone()).unwrap();
         assert_eq!(
-            format!("{:?}", config.servers),
-            format!("{:?}", loaded.servers)
+            toml::to_string(&config.data).unwrap(),
+            toml::to_string(&loaded.data).unwrap()
         );
 
         fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
@@ -768,6 +879,7 @@ mod tests {
         let unsaved = Config {
             data: ConfigData::default(),
             path: None,
+            env_server: None,
         };
         unsaved.save().unwrap();
     }

@@ -14,10 +14,13 @@ use attic::nix_store::StorePathHash;
 use attic_server::testing::{TestServer, fake_nar_info};
 
 fn client(endpoint: &str) -> ApiClient {
-    ApiClient::from_server_config(ServerConfig {
-        endpoint: endpoint.to_string(),
-        token: None,
-    })
+    ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        ServerConfig {
+            endpoint: endpoint.to_string(),
+            token: None,
+        },
+    )
     .unwrap()
 }
 
@@ -61,12 +64,15 @@ fn test_endpoint_path_is_kept() {
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 
 fn client_with_token(endpoint: &str, token: Option<&str>) -> ApiClient {
-    ApiClient::from_server_config(ServerConfig {
-        endpoint: endpoint.to_string(),
-        token: token.map(|token| ServerTokenConfig::Raw {
-            token: token.to_string(),
-        }),
-    })
+    ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        ServerConfig {
+            endpoint: endpoint.to_string(),
+            token: token.map(|token| ServerTokenConfig::Raw {
+                token: token.to_string(),
+            }),
+        },
+    )
     .unwrap()
 }
 
@@ -554,28 +560,34 @@ async fn from_server_config_errors_and_token_file() {
         endpoint: endpoint.to_string(),
         token,
     };
-    ApiClient::from_server_config(config("not a url", None)).unwrap_err();
+    ApiClient::from_server_config(&"demo".parse().unwrap(), config("not a url", None)).unwrap_err();
 
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing").to_str().unwrap().to_string();
-    let err = ApiClient::from_server_config(config(
-        "http://localhost/",
-        Some(ServerTokenConfig::File {
-            token_file: missing.clone(),
-        }),
-    ))
+    let err = ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        config(
+            "http://localhost/",
+            Some(ServerTokenConfig::File {
+                token_file: missing.clone(),
+            }),
+        ),
+    )
     .unwrap_err();
     assert!(format!("{err:#}").contains(&missing), "{err:#}");
 
     let fake = FakeServer::start().await;
     let token_file = dir.path().join("token");
     std::fs::write(&token_file, "from-file\n").unwrap();
-    let api = ApiClient::from_server_config(config(
-        fake.url(),
-        Some(ServerTokenConfig::File {
-            token_file: token_file.to_str().unwrap().to_string(),
-        }),
-    ))
+    let api = ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        config(
+            fake.url(),
+            Some(ServerTokenConfig::File {
+                token_file: token_file.to_str().unwrap().to_string(),
+            }),
+        ),
+    )
     .unwrap();
     let _ = api.get_cache_config(&demo()).await;
     assert_eq!(
@@ -586,12 +598,15 @@ async fn from_server_config_errors_and_token_file() {
 
 #[test]
 fn test_debug_redacts_token() {
-    let client = ApiClient::from_server_config(ServerConfig {
-        endpoint: "https://cache.example".to_string(),
-        token: Some(ServerTokenConfig::Raw {
-            token: "ApiT0kenHd6Qy".to_string(),
-        }),
-    })
+    let client = ApiClient::from_server_config(
+        &"demo".parse().unwrap(),
+        ServerConfig {
+            endpoint: "https://cache.example".to_string(),
+            token: Some(ServerTokenConfig::Raw {
+                token: "ApiT0kenHd6Qy".to_string(),
+            }),
+        },
+    )
     .unwrap();
 
     let debug = format!("{client:?}");
@@ -651,4 +666,44 @@ async fn list_caches_on_old_server() {
 
     let err = api.list_caches().await.unwrap_err();
     assert_eq!(err.to_string(), "HTTP 404 Not Found: proxy: no route");
+}
+
+/// Whitespace around a token, such as the newline at the end of a pasted
+/// one, is not sent.
+#[tokio::test]
+async fn token_is_trimmed() {
+    let fake = FakeServer::start().await;
+    let path = "/_api/v1/cache-config/demo";
+    fake.respond(Method::GET, path, 502, "bad gateway");
+
+    let api = client_with_token(fake.url(), Some(" secret\r\n"));
+    let cache = CacheName::new("demo".to_string()).unwrap();
+    api.get_cache_config(&cache).await.unwrap_err();
+
+    assert_eq!(fake.requests()[0].headers["authorization"], "bearer secret");
+}
+
+/// A token that cannot be sent in a header is an error that names the
+/// server and does not include the token.
+#[test]
+fn invalid_token_is_an_error() {
+    for token in ["sec\r\nret", "sec\nret", "sec\0ret"] {
+        let err = ApiClient::from_server_config(
+            &"demo".parse().unwrap(),
+            ServerConfig {
+                endpoint: "https://cache.example/".to_string(),
+                token: Some(ServerTokenConfig::Raw {
+                    token: token.to_string(),
+                }),
+            },
+        )
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert_eq!(
+            "Invalid configuration for server \"demo\": The token contains a character that is not allowed in an HTTP header, such as a line break",
+            message,
+            "{token:?}"
+        );
+    }
 }
