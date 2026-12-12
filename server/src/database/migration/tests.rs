@@ -19,6 +19,7 @@ use crate::database::entity::Json as DbJson;
 use crate::database::entity::cache::{self, Entity as Cache};
 use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
+use crate::database::entity::issued_token::{self, Entity as IssuedToken};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
 use crate::database::entity::token_revocation::{self, Entity as TokenRevocation, RevocationScope};
@@ -198,6 +199,8 @@ async fn lookup_indexes_exist() {
         ("object", "idx-object-nar-id"),
         ("token_revocation", "idx-token-revocation-scope-target"),
         ("token_revocation", "idx-token-revocation-expires-at"),
+        ("issued_token", "idx-issued-token-sub"),
+        ("issued_token", "idx-issued-token-expires-at"),
     ];
     let mut missing = Vec::new();
     for (table, name) in expected {
@@ -484,10 +487,30 @@ async fn migrations_on_empty_database_match_the_entities() {
     assert_eq!(Chunk::find().all(&db).await.unwrap(), vec![chunk]);
     assert_eq!(ChunkRef::find().all(&db).await.unwrap(), vec![chunkref]);
     assert_eq!(Object::find().all(&db).await.unwrap(), vec![object]);
+    let issued = issued_token::ActiveModel {
+        jti: Set("0b6f4c1e-1111-4222-8333-944455556666".to_string()),
+        sub: Set("tester".to_string()),
+        permissions: Set(DbJson(
+            serde_json::json!({ "dev-*": { "r": 1, "w": 1 }, "prod": { "r": 1 } }),
+        )),
+        issuer: Set(Some("issuer".to_string())),
+        audiences: Set(DbJson(vec!["a".to_string(), "b".to_string()])),
+        issued_at: Set(1_796_904_000),
+        not_before: Set(1_796_904_000),
+        expires_at: Set(1_796_990_400),
+        created_at: Set(Utc::now()),
+        note: Set(Some("note".to_string())),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+
     assert_eq!(
         TokenRevocation::find().all(&db).await.unwrap(),
         vec![revocation]
     );
+    assert_eq!(IssuedToken::find().all(&db).await.unwrap(), vec![issued]);
 }
 
 #[tokio::test]
@@ -540,6 +563,69 @@ async fn token_revocation_scope_and_target_are_unique() {
             .is_err()
     );
     assert_eq!(TokenRevocation::find().count(&db).await.unwrap(), 3);
+}
+
+/// An `issued_token` row with JWT ID `jti`.
+fn issued_token_row(jti: &str) -> issued_token::ActiveModel {
+    issued_token::ActiveModel {
+        jti: Set(jti.to_string()),
+        sub: Set("alice".to_string()),
+        permissions: Set(DbJson(serde_json::json!({}))),
+        issuer: Set(None),
+        audiences: Set(DbJson(Vec::new())),
+        issued_at: Set(1_796_904_000),
+        not_before: Set(1_796_904_000),
+        expires_at: Set(1_796_990_400),
+        created_at: Set(Utc::now()),
+        note: Set(None),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn issued_token_jti_is_unique() {
+    let db = migrated_db().await;
+
+    issued_token_row("jti-1").insert(&db).await.unwrap();
+    issued_token_row("jti-2").insert(&db).await.unwrap();
+    assert!(issued_token_row("jti-1").insert(&db).await.is_err());
+    assert_eq!(IssuedToken::find().count(&db).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn issued_token_lookups_use_their_indexes() {
+    let db = migrated_db().await;
+    let backend = db.get_database_backend();
+    let cases = [
+        (
+            IssuedToken::find()
+                .filter(issued_token::Column::Sub.eq("alice"))
+                .build(backend),
+            "USING INDEX idx-issued-token-sub (sub=?)",
+        ),
+        (
+            IssuedToken::find()
+                .filter(issued_token::Column::ExpiresAt.gt(1_796_904_000))
+                .build(backend),
+            "USING INDEX idx-issued-token-expires-at (expires_at>?)",
+        ),
+        // Mirrors `registry::find_by_jti_prefix` on SQLite.
+        (
+            IssuedToken::find()
+                .filter(issued_token::Column::Jti.gte("0b6f4c1e"))
+                .filter(issued_token::Column::Jti.lt("0b6f4c1e~"))
+                .build(backend),
+            "USING INDEX sqlite_autoindex_issued_token_1 (jti>? AND jti<?)",
+        ),
+    ];
+
+    for (stmt, expected) in cases {
+        let plan = query_plan(&db, stmt).await;
+        assert!(
+            plan.iter().any(|line| line.contains(expected)),
+            "expected {expected:?} in plan: {plan:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -707,10 +793,11 @@ async fn down_rolls_back_until_the_first_irreversible_migration() {
     .await;
 
     // The migrations after the last irreversible one are reversible.
-    <Migrator as MigratorTrait>::down(&db, Some(4))
+    <Migrator as MigratorTrait>::down(&db, Some(5))
         .await
         .unwrap();
-    assert_eq!(applied_names(&db).await, all[..all.len() - 4]);
+    assert_eq!(applied_names(&db).await, all[..all.len() - 5]);
+    assert!(index_names(&db, "issued_token").await.is_empty());
     assert!(
         !index_names(&db, "token_revocation")
             .await

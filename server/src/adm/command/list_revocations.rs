@@ -66,15 +66,20 @@ pub fn format_table(rows: &[Model]) -> String {
         }))
         .collect();
 
-    let mut widths = [0; 6];
-    for line in &lines {
+    align_columns(&lines)
+}
+
+/// Formats lines of cells as a table with aligned columns.
+pub fn align_columns<const N: usize>(lines: &[[String; N]]) -> String {
+    let mut widths = [0; N];
+    for line in lines {
         for (width, cell) in widths.iter_mut().zip(line) {
             *width = (*width).max(cell.chars().count());
         }
     }
 
     let mut table = String::new();
-    for line in &lines {
+    for line in lines {
         let cells: Vec<String> = line
             .iter()
             .zip(widths)
@@ -95,7 +100,7 @@ pub fn format_time(secs: i64) -> String {
     )
 }
 
-fn scope_name(scope: RevocationScope) -> &'static str {
+pub fn scope_name(scope: RevocationScope) -> &'static str {
     match scope {
         RevocationScope::All => "all",
         RevocationScope::Subject => "sub",

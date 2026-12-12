@@ -1,6 +1,7 @@
 pub mod entity;
 pub mod migration;
 pub mod postgres_tls;
+pub mod registry;
 pub mod revocation;
 
 #[cfg(test)]

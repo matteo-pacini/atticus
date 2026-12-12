@@ -2,9 +2,12 @@
 
 use chrono::Duration as ChronoDuration;
 use clap::Parser;
+use sea_orm::ActiveValue::Set;
 
 use super::*;
 use crate::command::tests::{T0, at, migrated_db};
+use attic_server::database::entity::Json;
+use attic_server::database::entity::issued_token;
 use attic_server::database::revocation::RevocationTarget;
 use attic_token::HS256Key;
 
@@ -374,5 +377,203 @@ fn describes_all_tokens() {
     assert_eq!(
         describe_revoked(&Revocation::All { revoked_before: T0 }, Some(T0)),
         "Revoked all tokens: tokens issued before 2026-12-10T12:00:00Z are rejected."
+    );
+}
+
+/// Records a token of `sub` issued at `issued` and expiring at `expires_at`.
+async fn record(db: &DatabaseConnection, jti: &str, sub: &str, issued: i64, expires_at: i64) {
+    registry::record(
+        db,
+        issued_token::ActiveModel {
+            jti: Set(jti.to_string()),
+            sub: Set(sub.to_string()),
+            permissions: Set(Json(serde_json::json!({}))),
+            issuer: Set(None),
+            audiences: Set(Json(Vec::new())),
+            issued_at: Set(issued),
+            not_before: Set(issued),
+            expires_at: Set(expires_at),
+            created_at: Set(at(issued, 0)),
+            note: Set(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn jti_is_a_target_and_not_with_before() {
+    assert!(parse(&["--jti", "0b6f4c1e"]).is_ok());
+    assert!(parse(&["--jti", "0b6f4c1e", "--sub", "alice"]).is_err());
+    assert!(parse(&["--jti", "0b6f4c1e", "--token", "-"]).is_err());
+    assert!(parse(&["--jti", "0b6f4c1e", "--before", "2026-12-10T12:00:00Z"]).is_err());
+}
+
+#[tokio::test]
+async fn jti_prefixes_resolve_to_one_recorded_token() {
+    let db = migrated_db().await;
+    let ids = [
+        "0b6f4c1e-1111-4222-8333-944455556666",
+        "0b6f4c1e-1111-4222-8333-944455557777",
+        "7a2d0c55-0000-4000-8000-000000000000",
+    ];
+    for (offset, jti) in (0..).zip(ids) {
+        record(&db, jti, "alice", T0 + offset, T0 + 3600 + offset).await;
+    }
+    let resolve = |prefix| {
+        let db = db.clone();
+        // None of these tokens has expired at T0.
+        async move {
+            registered_revocation(&db, prefix, T0)
+                .await
+                .map(Option::unwrap)
+        }
+    };
+
+    assert_eq!(
+        resolve("7a2d0c55").await.unwrap(),
+        Revocation::JwtId {
+            jti: ids[2].to_string(),
+            expires_at: Some(T0 + 3602),
+        }
+    );
+    assert_eq!(
+        resolve("0b6f4c1e-1111-4222-8333-94445555777")
+            .await
+            .unwrap(),
+        Revocation::JwtId {
+            jti: ids[1].to_string(),
+            expires_at: Some(T0 + 3601),
+        }
+    );
+    assert_eq!(
+        resolve(ids[0]).await.unwrap(),
+        Revocation::JwtId {
+            jti: ids[0].to_string(),
+            expires_at: Some(T0 + 3600),
+        }
+    );
+
+    let ambiguous = resolve("0b6f4c1e").await.unwrap_err().to_string();
+    assert_eq!(
+        ambiguous,
+        format!(
+            "2 recorded tokens have a JWT ID starting with \"0b6f4c1e\": {}, {}. Give more \
+            characters.",
+            ids[0], ids[1]
+        )
+    );
+
+    let unknown = resolve("ffffffff").await.unwrap_err().to_string();
+    assert_eq!(
+        unknown,
+        "no recorded token has a JWT ID starting with \"ffffffff\". If you hold the token, \
+        revoke it with `atticusadm revoke-token --token -`."
+    );
+
+    let short = resolve("7a2d0c5").await.unwrap_err().to_string();
+    assert_eq!(
+        short,
+        "--jti needs the JWT ID or at least its first 8 characters"
+    );
+}
+
+#[tokio::test]
+async fn an_exact_jti_wins_over_longer_ones() {
+    let db = migrated_db().await;
+    record(&db, "0b6f4c1e", "alice", T0, T0 + 60).await;
+    record(&db, "0b6f4c1e-1111", "alice", T0, T0 + 60).await;
+
+    assert_eq!(
+        registered_revocation(&db, "0b6f4c1e", T0).await.unwrap(),
+        Some(Revocation::JwtId {
+            jti: "0b6f4c1e".to_string(),
+            expires_at: Some(T0 + 60),
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_expired_recorded_token_needs_no_revocation() {
+    let db = migrated_db().await;
+    record(&db, "0b6f4c1e-1111", "alice", T0 - 3600, T0).await;
+
+    assert_eq!(
+        registered_revocation(&db, "0b6f4c1e", T0 - 1)
+            .await
+            .unwrap(),
+        Some(Revocation::JwtId {
+            jti: "0b6f4c1e-1111".to_string(),
+            expires_at: Some(T0),
+        })
+    );
+    assert_eq!(
+        registered_revocation(&db, "0b6f4c1e", T0).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn counts_the_active_recorded_tokens_a_cutoff_revokes() {
+    let db = migrated_db().await;
+    let now = T0 + 10;
+    record(&db, "a-old", "alice", T0 - 60, T0 + 3600).await;
+    record(&db, "a-older", "alice", T0 - 120, T0 + 3600).await;
+    record(&db, "a-new", "alice", T0 + 1, T0 + 3600).await;
+    record(&db, "a-expired", "alice", T0 - 60, now).await;
+    record(&db, "a-by-jti", "alice", T0 - 60, T0 + 3600).await;
+    record(&db, "b-old", "bob", T0 - 60, T0 + 3600).await;
+    revocation::revoke(
+        &db,
+        &Revocation::JwtId {
+            jti: "a-by-jti".to_string(),
+            expires_at: Some(T0 + 3600),
+        },
+        None,
+        at(T0, 0),
+    )
+    .await
+    .unwrap();
+    let before = revocation::load_snapshot(&db).await.unwrap();
+
+    let alice = Revocation::Subject {
+        sub: "alice".to_string(),
+        revoked_before: T0 + 1,
+    };
+    let count = |revocation, cutoff| {
+        let (db, before) = (db.clone(), before.clone());
+        async move {
+            count_newly_revoked(&db, &before, &revocation, cutoff, now)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count(alice.clone(), Some(T0 + 1)).await, 2);
+    assert_eq!(count(alice.clone(), Some(T0 - 60)).await, 1);
+    assert_eq!(count(alice, None).await, 3);
+    assert_eq!(
+        count(
+            Revocation::All {
+                revoked_before: T0 + 1
+            },
+            Some(T0 + 1)
+        )
+        .await,
+        3
+    );
+
+    assert_eq!(
+        describe_count(2, false),
+        "2 recorded active tokens are revoked; tokens that are not recorded may be revoked too."
+    );
+    assert_eq!(
+        describe_count(1, false),
+        "1 recorded active token is revoked; tokens that are not recorded may be revoked too."
+    );
+    assert_eq!(
+        describe_count(0, true),
+        "0 recorded active tokens would be revoked; tokens that are not recorded may be \
+        revoked too."
     );
 }

@@ -18,7 +18,10 @@ use crate::Opts;
 use attic_server::access::Token;
 use attic_server::config::Config;
 use attic_server::database::entity::token_revocation::{Model, RevocationScope};
-use attic_server::database::revocation::{self, Revocation, cutoff_before, default_cutoff};
+use attic_server::database::registry;
+use attic_server::database::revocation::{
+    self, Revocation, Snapshot, cutoff_before, default_cutoff,
+};
 use attic_token::{Error as TokenError, JWTError, SignatureType};
 
 /// Printed on stderr before revoking every token.
@@ -26,6 +29,9 @@ const ALL_WARNING: &str = "\
 WARNING: --all revokes EVERY token issued so far, including the root token
 printed when the server first started. Mint new tokens afterwards. To undo,
 run `atticusadm unrevoke-token --all`.";
+
+/// The shortest JWT ID prefix that `--jti` accepts.
+const MIN_JTI_PREFIX: usize = 8;
 
 /// The longest wait for a stored cutoff.
 ///
@@ -60,11 +66,16 @@ enum CutoffWait {
 ///
 /// $ atticusadm make-token --sub "alice" --validity "1y" --pull "prod"
 ///
-/// To revoke a single token, pass it on stdin:
+/// To revoke a single token, give its JWT ID as list-tokens shows it, or at
+/// least its first 8 characters:
+///
+/// $ atticusadm revoke-token --jti 0b6f4c1e
+///
+/// To revoke a single token that list-tokens does not show, pass it on stdin:
 ///
 /// $ atticusadm revoke-token --token - < token.jwt
 #[derive(Debug, Parser)]
-#[clap(group(ArgGroup::new("target").required(true).args(["sub", "all", "token"])))]
+#[clap(group(ArgGroup::new("target").required(true).args(["sub", "all", "jti", "token"])))]
 pub struct RevokeToken {
     /// Revoke the tokens of this subject.
     #[clap(long)]
@@ -73,6 +84,13 @@ pub struct RevokeToken {
     /// Revoke every token, including the root token.
     #[clap(long)]
     all: bool,
+
+    /// Revoke the recorded token with this JWT ID, or whose JWT ID starts
+    /// with this prefix of at least 8 characters.
+    ///
+    /// The revocation lasts until the token expires.
+    #[clap(long, value_name = "ID|PREFIX")]
+    jti: Option<String>,
 
     /// Revoke this token, or the token read from stdin if "-".
     ///
@@ -83,7 +101,7 @@ pub struct RevokeToken {
     /// Revoke only the tokens issued before this time, in RFC 3339 format.
     ///
     /// Defaults to now. The time may be at most one second in the future.
-    #[clap(long, value_name = "RFC3339", value_parser = parse_rfc3339, conflicts_with = "token")]
+    #[clap(long, value_name = "RFC3339", value_parser = parse_rfc3339, conflicts_with_all = ["jti", "token"])]
     before: Option<DateTime<Utc>>,
 
     /// Why the tokens are revoked, shown by list-revocations.
@@ -99,7 +117,7 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let args = opts.command.as_revoke_token().unwrap();
     let now = Utc::now();
 
-    let revocation = match &args.token {
+    let given_token = match &args.token {
         Some(token) => {
             let jwt = read_jwt(token, std::io::stdin())?;
             let signature_type = config.jwt.signing_config.into();
@@ -109,14 +127,14 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
                 &config.jwt.token_bound_issuer,
                 &config.jwt.token_bound_audiences,
             )? {
-                Some(revocation) => revocation,
+                Some(revocation) => Some(revocation),
                 None => {
                     println!("Nothing to revoke: the token has expired.");
                     return Ok(());
                 }
             }
         }
-        None => cutoff_revocation(args, now)?,
+        None => None,
     };
 
     if args.all {
@@ -125,11 +143,39 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
 
     let db = open_database(&config.database).await?;
 
+    let revocation = match (given_token, &args.jti) {
+        (Some(revocation), _) => revocation,
+        (None, Some(prefix)) => match registered_revocation(&db, prefix, now.timestamp()).await? {
+            Some(revocation) => revocation,
+            None => {
+                println!("Nothing to revoke: the token has expired.");
+                return Ok(());
+            }
+        },
+        (None, None) => cutoff_revocation(args, now)?,
+    };
+    let before = revocation::load_snapshot(&db)
+        .await
+        .map_err(database_error)?;
+
     if args.dry_run {
         print!(
             "{}",
             dry_run(&db, &revocation, args.reason.clone(), now).await?
         );
+        if let Some(cutoff) = requested_cutoff(&revocation) {
+            // Mirrors `revocation::revoke`: the cutoff only rises.
+            let stored = before
+                .revocations
+                .iter()
+                .find(|row| (row.scope, row.target.as_str()) == scope_and_target(&revocation))
+                .map_or(Some(cutoff), |row| {
+                    row.revoked_before.map(|old| old.max(cutoff))
+                });
+            let count =
+                count_newly_revoked(&db, &before, &revocation, stored, now.timestamp()).await?;
+            println!("{}", describe_count(count, true));
+        }
         return Ok(());
     }
 
@@ -144,6 +190,14 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
         _ => stored_cutoff,
     };
     println!("{}", describe_revoked(&revocation, stored));
+    // The count is informational: the revocation is committed, so a failure
+    // here must neither fail the command nor skip the wait for the cutoff.
+    if requested_cutoff(&revocation).is_some() {
+        match count_newly_revoked(&db, &before, &revocation, stored_cutoff, now.timestamp()).await {
+            Ok(count) => println!("{}", describe_count(count, false)),
+            Err(e) => eprintln!("Could not count the recorded tokens this revokes: {e:#}"),
+        }
+    }
     eprintln!("{PROPAGATION_NOTE}");
 
     // Once the cutoff second has begun, a token minted after this command
@@ -221,6 +275,51 @@ fn token_revocation(
         jti: jti.to_string(),
         // `expires_at` is capped at `u32::MAX`, so it fits in an `i64`.
         expires_at: token.expires_at().map(|exp| exp as i64),
+    }))
+}
+
+/// Returns the revocation of the recorded token whose JWT ID is `prefix` or
+/// starts with it, or `None` if that token has expired at `now`, in unix
+/// seconds.
+///
+/// Fails if `prefix` is shorter than [`MIN_JTI_PREFIX`], or if no token or
+/// more than one token matches, unless one of them has exactly that JWT ID.
+async fn registered_revocation(
+    db: &DatabaseConnection,
+    prefix: &str,
+    now: i64,
+) -> Result<Option<Revocation>> {
+    if prefix.chars().count() < MIN_JTI_PREFIX {
+        bail!("--jti needs the JWT ID or at least its first {MIN_JTI_PREFIX} characters");
+    }
+
+    let mut tokens = registry::find_by_jti_prefix(db, prefix)
+        .await
+        .map_err(database_error)?;
+    let token = match tokens.iter().position(|token| token.jti == prefix) {
+        Some(exact) => tokens.swap_remove(exact),
+        None if tokens.len() == 1 => tokens.remove(0),
+        None if tokens.is_empty() => bail!(
+            "no recorded token has a JWT ID starting with {prefix:?}. If you hold the \
+            token, revoke it with `atticusadm revoke-token --token -`."
+        ),
+        None => {
+            let jtis: Vec<&str> = tokens.iter().map(|token| token.jti.as_str()).collect();
+            bail!(
+                "{} recorded tokens have a JWT ID starting with {prefix:?}: {}. Give more \
+                characters.",
+                tokens.len(),
+                jtis.join(", ")
+            )
+        }
+    };
+
+    if token.expires_at <= now {
+        return Ok(None);
+    }
+    Ok(Some(Revocation::JwtId {
+        jti: token.jti,
+        expires_at: Some(token.expires_at),
     }))
 }
 
@@ -328,6 +427,78 @@ fn describe_revoked(revocation: &Revocation, stored: Option<i64>) -> String {
         ),
         None => format!("Revoked {target}: the stored revocation has no cutoff."),
     }
+}
+
+/// Returns the requested cutoff of a subject or all-token revocation.
+fn requested_cutoff(revocation: &Revocation) -> Option<i64> {
+    match revocation {
+        Revocation::All { revoked_before } | Revocation::Subject { revoked_before, .. } => {
+            Some(*revoked_before)
+        }
+        Revocation::JwtId { .. } => None,
+    }
+}
+
+fn scope_and_target(revocation: &Revocation) -> (RevocationScope, &str) {
+    match revocation {
+        Revocation::All { .. } => (RevocationScope::All, ""),
+        Revocation::Subject { sub, .. } => (RevocationScope::Subject, sub),
+        Revocation::JwtId { jti, .. } => (RevocationScope::JwtId, jti),
+    }
+}
+
+/// Returns how many recorded tokens that `before` leaves active at `now`, in
+/// unix seconds, `revocation` revokes once its stored cutoff is `cutoff`.
+async fn count_newly_revoked(
+    db: &DatabaseConnection,
+    before: &Snapshot,
+    revocation: &Revocation,
+    cutoff: Option<i64>,
+    now: i64,
+) -> Result<usize> {
+    let (scope, target) = scope_and_target(revocation);
+    let mut after = before.clone();
+    after.revocations.push(Model {
+        id: 0,
+        scope,
+        target: target.to_string(),
+        revoked_before: cutoff,
+        expires_at: None,
+        revoked_at: DateTime::UNIX_EPOCH,
+        reason: None,
+    });
+
+    let sub = (scope == RevocationScope::Subject).then_some(target);
+    let tokens = registry::find(db, sub, Some(now))
+        .await
+        .map_err(database_error)?;
+    Ok(tokens
+        .iter()
+        .filter(|token| {
+            let claims = (
+                Some(token.sub.as_str()),
+                Some(token.jti.as_str()),
+                Some(token.issued_at),
+                Some(token.not_before),
+            );
+            !before.is_revoked(claims.0, claims.1, claims.2, claims.3)
+                && after.is_revoked(claims.0, claims.1, claims.2, claims.3)
+        })
+        .count())
+}
+
+/// Describes how many recorded active tokens a revocation revokes.
+fn describe_count(count: usize, dry_run: bool) -> String {
+    let tokens = match count {
+        1 => "1 recorded active token".to_string(),
+        n => format!("{n} recorded active tokens"),
+    };
+    let verb = match (count, dry_run) {
+        (_, true) => "would be",
+        (1, false) => "is",
+        (_, false) => "are",
+    };
+    format!("{tokens} {verb} revoked; tokens that are not recorded may be revoked too.")
 }
 
 /// Returns whether to wait at `now` until the second `cutoff` has begun.

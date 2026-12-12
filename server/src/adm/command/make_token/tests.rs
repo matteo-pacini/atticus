@@ -4,14 +4,21 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use clap::Parser;
 use clap::error::ErrorKind;
+use sea_orm::DatabaseConnection;
+use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::{Uuid, Version};
 
-use super::{MakeToken, build_token, output};
+use super::{MakeToken, build_token, make, output};
 use crate::Opts;
+use crate::command::SchemaError;
+use crate::command::tests::{TempDb, sqlite_connection};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic_server::access::Token;
+use attic_server::config::Config;
+use attic_server::database::migration::Migrator;
+use attic_server::database::registry;
 use attic_server::testing::{TestServer, fake_nar_info};
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
@@ -208,4 +215,171 @@ fn dumped_claims_show_the_jti() {
     let claims = serde_json::to_value(token.opaque_claims()).unwrap();
     assert_eq!(claims["jti"].as_str(), token.jwt_id());
     assert_eq!(claims["sub"], "alice");
+}
+
+/// Loads a config whose database is at `url`.
+async fn config(url: &str) -> Config {
+    let file = std::env::temp_dir().join(format!(
+        "atticusadm-make-token-{}-{}.toml",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+            [database]
+            url = "{url}"
+
+            [storage]
+            type = "local"
+            path = "/var/lib/atticus/storage"
+
+            [chunking]
+            nar-size-threshold = 65536
+            min-size = 16384
+            avg-size = 65536
+            max-size = 262144
+
+            [jwt]
+            token-bound-issuer = "issuer"
+            token-bound-audiences = ["b", "a"]
+
+            [jwt.signing]
+            token-hs256-secret-base64 = "dmVyeSBzZWN1cmUgc2VjcmV0"
+            "#
+        ),
+    )
+    .unwrap();
+    let config = attic_server::config::load_config(Some(&file), false).await;
+    std::fs::remove_file(&file).unwrap();
+    config.unwrap()
+}
+
+/// A SQLite database migrated up to all but the last `pending` migrations.
+async fn database(pending: u32) -> (TempDb, DatabaseConnection) {
+    let file = TempDb::new();
+    let db = sqlite_connection(&file, std::time::Duration::from_secs(5)).await;
+    let steps = Migrator::migrations().len() as u32 - pending;
+    Migrator::up(&db, Some(steps)).await.unwrap();
+    (file, db)
+}
+
+const MISSING_DB: &str = "sqlite:///nonexistent/atticusadm-test.db";
+
+const ARGS: &[&str] = &[
+    "--sub",
+    "alice",
+    "--validity",
+    "1h",
+    "--pull",
+    "prod",
+    "--push",
+    "dev-*",
+    "--pull",
+    "dev-*",
+];
+
+fn args_with(extra: &[&str]) -> MakeToken {
+    let args: Vec<&str> = ARGS.iter().chain(extra).copied().collect();
+    parse(&args).unwrap()
+}
+
+#[tokio::test]
+async fn records_exactly_one_entry_with_nothing_derived_from_the_token() {
+    let (file, db) = database(0).await;
+    let config = config(&file.url()).await;
+    let signature_type = config.jwt.signing_config.clone().into();
+
+    let jwt = make(&args_with(&["--note", "ci runner"]), &config)
+        .await
+        .unwrap();
+
+    let token = Token::from_jwt(&jwt, &signature_type, &None, &None).unwrap();
+    let entries = registry::find(&db, None, None).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(Some(entry.jti.as_str()), token.jwt_id());
+    assert_eq!(entry.sub, "alice");
+    assert_eq!(
+        entry.permissions.0,
+        serde_json::json!({ "prod": { "r": 1 }, "dev-*": { "r": 1, "w": 1 } })
+    );
+    assert_eq!(entry.issuer.as_deref(), Some("issuer"));
+    assert_eq!(entry.audiences.0, ["a", "b"]);
+    assert_eq!(Some(entry.issued_at as u64), token.issued_at());
+    assert_eq!(Some(entry.not_before as u64), token.not_before());
+    assert_eq!(Some(entry.expires_at as u64), token.expires_at());
+    assert_eq!(entry.note.as_deref(), Some("ci runner"));
+
+    // No column holds the token, its signature, or its encoded claims.
+    let stored = format!("{entry:?}");
+    for part in std::iter::once(jwt.as_str()).chain(jwt.split('.')) {
+        assert!(!stored.contains(part), "{part:?} is stored: {stored}");
+    }
+}
+
+#[tokio::test]
+async fn no_record_writes_nothing_and_needs_no_database() {
+    let (file, db) = database(0).await;
+    let jwt = make(&args_with(&["--no-record"]), &config(&file.url()).await)
+        .await
+        .unwrap();
+    assert_eq!(jwt.split('.').count(), 3);
+    assert!(registry::find(&db, None, None).await.unwrap().is_empty());
+
+    let jwt = make(&args_with(&["--no-record"]), &config(MISSING_DB).await)
+        .await
+        .unwrap();
+    assert_eq!(jwt.split('.').count(), 3);
+}
+
+#[tokio::test]
+async fn dumped_claims_need_no_database() {
+    let claims = make(&args_with(&["--dump-claims"]), &config(MISSING_DB).await)
+        .await
+        .unwrap();
+    assert!(claims.contains(r#""sub":"alice""#), "{claims}");
+}
+
+#[tokio::test]
+async fn without_a_database_no_token_is_returned() {
+    let error = make(&args_with(&[]), &config(MISSING_DB).await)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot record the token (use --no-record to mint it without recording)"
+    );
+}
+
+#[tokio::test]
+async fn with_pending_migrations_no_token_is_returned() {
+    let (file, db) = database(1).await;
+
+    let error = make(&args_with(&[]), &config(&file.url()).await)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.root_cause().downcast_ref(),
+            Some(SchemaError::PendingMigrations)
+        ),
+        "{error:?}"
+    );
+    // The registry table itself is the pending migration.
+    assert!(registry::find(&db, None, None).await.is_err());
+}
+
+#[test]
+fn note_conflicts_with_no_record_and_dump_claims() {
+    let parse = |extra: &[&str]| {
+        let argv = ["atticusadm", "make-token"].iter().chain(ARGS).chain(extra);
+        Opts::try_parse_from(argv).map(|_| ())
+    };
+
+    assert!(parse(&["--note", "x"]).is_ok());
+    assert!(parse(&["--no-record", "--dump-claims"]).is_ok());
+    assert!(parse(&["--note", "x", "--no-record"]).is_err());
+    assert!(parse(&["--note", "x", "--dump-claims"]).is_err());
 }

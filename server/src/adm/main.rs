@@ -8,6 +8,7 @@ use enum_as_inner::EnumAsInner;
 
 use attic_server::config;
 use command::list_revocations::{self, ListRevocations};
+use command::list_tokens::{self, ListTokens};
 use command::make_token::{self, MakeToken};
 use command::revoke_token::{self, RevokeToken};
 use command::unrevoke_token::{self, UnrevokeToken};
@@ -33,6 +34,7 @@ pub enum Command {
     RevokeToken(RevokeToken),
     UnrevokeToken(UnrevokeToken),
     ListRevocations(ListRevocations),
+    ListTokens(ListTokens),
 }
 
 #[tokio::main]
@@ -45,6 +47,7 @@ async fn main() -> Result<()> {
         Command::RevokeToken(_) => revoke_token::run(config, opts).await?,
         Command::UnrevokeToken(_) => unrevoke_token::run(config, opts).await?,
         Command::ListRevocations(_) => list_revocations::run(config, opts).await?,
+        Command::ListTokens(_) => list_tokens::run(config, opts).await?,
     }
 
     Ok(())

@@ -108,17 +108,17 @@ async fn schema_check_rejects_migrations_it_does_not_know() {
 }
 
 /// A SQLite database file, deleted on drop.
-struct TempDb(PathBuf);
+pub(super) struct TempDb(PathBuf);
 
 impl TempDb {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let nanos = Utc::now().timestamp_nanos_opt().unwrap();
         Self(
             std::env::temp_dir().join(format!("atticusadm-test-{}-{nanos}.db", std::process::id())),
         )
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("sqlite://{}?mode=rwc", self.0.display())
     }
 }
@@ -130,7 +130,7 @@ impl Drop for TempDb {
 }
 
 /// Opens a one-connection pool on `file` that does not fsync.
-async fn sqlite_connection(file: &TempDb, busy_timeout: Duration) -> DatabaseConnection {
+pub(super) async fn sqlite_connection(file: &TempDb, busy_timeout: Duration) -> DatabaseConnection {
     let options = SqliteConnectOptions::from_str(&file.url())
         .unwrap()
         .synchronous(SqliteSynchronous::Off)
