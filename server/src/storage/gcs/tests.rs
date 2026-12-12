@@ -547,3 +547,23 @@ async fn failing_upload_is_not_finalized() {
         );
     }
 }
+
+#[tokio::test]
+async fn debug_redacts_private_key() {
+    let key = KeyFile::new();
+    let backend = GcsBackend::new(backend_config(&key.0)).await.unwrap();
+    let pem = rsa::PrivateKey::from_pkcs1_pem(RS256_PRIVATE_KEY_PEM)
+        .unwrap()
+        .to_pkcs8_pem(LineEnding::LF)
+        .unwrap();
+    let key_line = pem.lines().nth(1).unwrap();
+
+    for debug in [format!("{backend:?}"), format!("{backend:#?}")] {
+        assert!(!debug.contains(key_line), "{debug}");
+        assert!(debug.contains(r#"bucket: "configured-bucket""#), "{debug}");
+    }
+    assert_eq!(
+        format!("{backend:?}"),
+        format!("GcsBackend {{ config: {:?}, .. }}", backend.config)
+    );
+}

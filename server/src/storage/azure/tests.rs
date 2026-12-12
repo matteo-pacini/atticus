@@ -1,5 +1,6 @@
 use super::*;
 
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use futures::stream;
 use object_store::memory::InMemory;
@@ -546,4 +547,28 @@ async fn streaming_with_another_error_is_a_storage_error() {
     };
     let message = e.to_string();
     assert!(message.starts_with("Storage error:"), "{message}");
+}
+
+#[tokio::test]
+async fn debug_redacts_account_key() {
+    let key = key_file();
+    let backend = key_backend(&key, None).await;
+    let decoded = BASE64_STANDARD.decode(DEV_ACCOUNT_KEY).unwrap();
+    // The client holds the decoded key, which a derived Debug prints as a byte list.
+    let decoded_prefix = decoded[..16]
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    for debug in [format!("{backend:?}"), format!("{backend:#?}")] {
+        let compact: String = debug.split_whitespace().collect();
+        assert!(!debug.contains(DEV_ACCOUNT_KEY), "{debug}");
+        assert!(!compact.contains(&decoded_prefix), "{debug}");
+        assert!(debug.contains(r#"container: "attic""#), "{debug}");
+    }
+    assert_eq!(
+        format!("{backend:?}"),
+        format!("AzureBackend {{ config: {:?}, .. }}", backend.config)
+    );
 }

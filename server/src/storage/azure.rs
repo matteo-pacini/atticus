@@ -1,5 +1,6 @@
 //! Azure Blob Storage remote files.
 
+use std::fmt;
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -36,10 +37,21 @@ const SIGNED_URL_EXPIRATION: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The Azure Blob Storage remote file storage backend.
-#[derive(Debug)]
+///
+/// Its `Debug` output shows only the configuration, which names any files that
+/// hold secrets but not their contents. It leaves out the store, which holds the
+/// credentials read from them.
 pub struct AzureBackend {
     store: MicrosoftAzure,
     config: AzureStorageConfig,
+}
+
+impl fmt::Debug for AzureBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureBackend")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Azure Blob Storage remote file storage configuration.

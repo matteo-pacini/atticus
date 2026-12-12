@@ -1,5 +1,6 @@
 //! Google Cloud Storage remote files.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,12 +35,23 @@ const SIGNED_URL_EXPIRATION: Duration = Duration::from_secs(600);
 const UNIVERSE_DOMAIN: &str = "googleapis.com";
 
 /// The Google Cloud Storage remote file storage backend.
-#[derive(Debug)]
+///
+/// Its `Debug` output shows only the configuration, which names the credentials
+/// file but not its contents. It leaves out the clients and the URL signer,
+/// which hold the credentials.
 pub struct GcsBackend {
     client: Storage,
     control: StorageControl,
     signer: Option<Signer>,
     config: GcsStorageConfig,
+}
+
+impl fmt::Debug for GcsBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcsBackend")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Google Cloud Storage remote file storage configuration.
