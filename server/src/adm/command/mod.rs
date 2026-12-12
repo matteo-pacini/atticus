@@ -1,5 +1,6 @@
 //! The subcommands, and the database access they share.
 
+pub mod cache_keys;
 pub mod list_revocations;
 pub mod list_tokens;
 pub mod make_token;

@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 use attic::signing::NixKeypair;
 
+pub mod admin;
 mod load;
 #[cfg(test)]
 mod tests;
@@ -216,6 +217,11 @@ impl CacheKeyring {
         }
 
         Ok(Self { current, previous })
+    }
+
+    /// Returns whether the keyring has a current KEK, so that it seals.
+    pub fn has_current(&self) -> bool {
+        self.current.is_some()
     }
 
     /// Seals a keypair for the cache `cache_name` under the current KEK.
