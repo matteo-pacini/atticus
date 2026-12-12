@@ -19,7 +19,7 @@ use attic_server::access::{Algorithm, HS256Key, MLDSA44KeyPair, decode_secret_ba
 /// reads them, for example from a systemd EnvironmentFile.
 ///
 /// For ML-DSA-44, the public key is printed as configuration for a server
-/// that only verifies tokens.
+/// that only verifies tokens, and as a `[[jwt.also-verify]]` entry.
 ///
 /// This command reads no configuration.
 ///

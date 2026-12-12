@@ -1319,3 +1319,314 @@ fn test_grants_push_anywhere() {
     token.get_or_insert_permission_mut(pattern("prod")).push = true;
     assert!(token.grants_push_anywhere());
 }
+
+/// A second RS256 key pair, besides [`RS256_KEYPAIR`], parsed once.
+static OTHER_RS256_KEYPAIR: LazyLock<RS256KeyPair> = LazyLock::new(|| {
+    RS256KeyPair::from_pem(include_str!("strength/test-keys/rsa-3072.pem")).unwrap()
+});
+
+/// A second ML-DSA-44 key, besides [`ml_dsa_44`]: the RFC 9964 all-zero seed.
+fn other_ml_dsa_44() -> SigningKey {
+    decode_secret_base64(Algorithm::MlDsa44, &BASE64_STANDARD.encode([0u8; 32])).unwrap()
+}
+
+fn other_rs256() -> SigningKey {
+    SigningKey::Rs256(Box::new(OTHER_RS256_KEYPAIR.clone()))
+}
+
+/// A token for `sub` that expired an hour ago.
+fn expired_token(sub: &str) -> Token {
+    Token::new(sub.to_string(), &(Utc::now() - TimeDelta::hours(1)))
+}
+
+fn verifier_set(keys: &[&SigningKey]) -> VerifierSet {
+    VerifierSet::new(keys.iter().map(|k| k.verifying_key()).collect()).unwrap()
+}
+
+/// Flips a bit in the signature of a token.
+fn with_bad_signature(token: &str) -> String {
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    signature[0] ^= 1;
+    format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
+/// The errors that move [`VerifierSet::verify`] on to the next key are exactly the
+/// signature failures, as jwt-simple reports them for each algorithm.
+#[test]
+fn test_bad_signature_errors() {
+    let cases = [
+        (hs256(b"test secret key"), "InvalidAuthenticationTag"),
+        (rs256(), "InvalidSignature"),
+        (ml_dsa_44(), "InvalidSignature"),
+    ];
+    for (key, variant) in cases {
+        let encoded = team_token("alice").encode(&key, &None, &None).unwrap();
+        let Err(Error::TokenError(e)) = verify(&with_bad_signature(&encoded), &key) else {
+            panic!("a bad signature verified");
+        };
+        assert_eq!(
+            format!("{:?}", e.downcast_ref::<JWTError>().unwrap()),
+            variant
+        );
+        assert!(is_bad_signature(&e), "{e:?}");
+
+        let expired = expired_token("alice").encode(&key, &None, &None).unwrap();
+        let Err(Error::TokenError(e)) = verify(&expired, &key) else {
+            panic!("an expired token verified");
+        };
+        assert!(!is_bad_signature(&e), "{e:?}");
+    }
+}
+
+/// A token verifies under any key of the set with its algorithm, and under no
+/// key of another algorithm.
+#[test]
+fn test_verifier_set_selects_by_algorithm() {
+    let (hs_a, hs_b) = (hs256(b"first secret key"), hs256(b"second secret key"));
+    let (rs_a, rs_b) = (rs256(), other_rs256());
+    let (ml_a, ml_b) = (ml_dsa_44(), other_ml_dsa_44());
+    let set = verifier_set(&[&ml_a, &rs_a, &hs_a, &rs_b, &hs_b]);
+    assert_eq!(set.keys().len(), 5);
+
+    for key in [&hs_a, &hs_b, &rs_a, &rs_b, &ml_a] {
+        let encoded = team_token("alice").encode(key, &None, &None).unwrap();
+        let token = set.verify(&encoded, &None, &None).unwrap();
+        assert_eq!(token.sub(), Some("alice"));
+    }
+
+    // Keys outside the set: their algorithm's keys are tried and fail.
+    for (key, variant) in [
+        (hs256(b"another secret key"), "InvalidAuthenticationTag"),
+        (ml_b, "NoMatchingKey"),
+    ] {
+        let encoded = team_token("alice").encode(&key, &None, &None).unwrap();
+        let error = set.verify(&encoded, &None, &None).unwrap_err();
+        let name = match &error {
+            Error::TokenError(e) => format!("{:?}", e.downcast_ref::<JWTError>().unwrap()),
+            Error::NoMatchingKey { .. } => "NoMatchingKey".to_string(),
+            e => panic!("unexpected error {e:?}"),
+        };
+        assert_eq!(name, variant);
+    }
+
+    // An algorithm with no key in the set is refused without a signature check.
+    let only_hs256 = verifier_set(&[&hs_a]);
+    for key in [&rs_a, &ml_a] {
+        let encoded = team_token("alice").encode(key, &None, &None).unwrap();
+        assert!(matches!(
+            only_hs256.verify(&encoded, &None, &None),
+            Err(Error::NoMatchingKey { .. })
+        ));
+    }
+
+    // So is every algorithm Atticus does not offer, and a token that is not a JWT.
+    let encoded = team_token("alice").encode(&hs_a, &None, &None).unwrap();
+    for alg in ["none", "HS512", "hs256", "ES256", "ML-DSA-65"] {
+        let forged = with_header(&encoded, &format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#));
+        let error = set.verify(&forged, &None, &None).unwrap_err();
+        assert!(
+            matches!(&error, Error::NoMatchingKey { alg: a } if a == alg),
+            "{alg}: {error:?}"
+        );
+    }
+    assert!(matches!(
+        set.verify("not a token", &None, &None),
+        Err(Error::TokenError(_))
+    ));
+}
+
+/// An ML-DSA-44 token is checked only against the key its `kid` names; one
+/// without `kid`, or with a `kid` of no key, is refused without a check.
+/// HS256 and RS256 tokens are checked whatever their `kid`.
+#[test]
+fn test_verifier_set_selects_ml_dsa_44_by_kid() {
+    let (ml_a, ml_b) = (ml_dsa_44(), other_ml_dsa_44());
+    let set = verifier_set(&[&ml_a, &ml_b]);
+
+    let encoded = team_token("alice").encode(&ml_b, &None, &None).unwrap();
+    assert!(set.verify(&encoded, &None, &None).is_ok());
+
+    // The kid of the other key: only that key is tried, and fails.
+    let kid_a = ml_a.verifying_key().key_id().unwrap().to_string();
+    let header = format!(r#"{{"alg":"ML-DSA-44","typ":"JWT","kid":"{kid_a}"}}"#);
+    let error = set
+        .verify(&with_header(&encoded, &header), &None, &None)
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::TokenError(e) if is_bad_signature(e)),
+        "{error:?}"
+    );
+
+    for header in [
+        r#"{"alg":"ML-DSA-44","typ":"JWT"}"#.to_string(),
+        r#"{"alg":"ML-DSA-44","typ":"JWT","kid":"unknown"}"#.to_string(),
+    ] {
+        assert!(matches!(
+            set.verify(&with_header(&encoded, &header), &None, &None),
+            Err(Error::NoMatchingKey { .. })
+        ));
+    }
+
+    // A kid-less token signed by a key of the set is still refused.
+    let without_kid = team_token("alice")
+        .encode(
+            &SigningKey::MlDsa44(Box::new(ml_dsa_44_without_kid())),
+            &None,
+            &None,
+        )
+        .unwrap();
+    assert_eq!(header_kid(&without_kid), None);
+    assert!(matches!(
+        set.verify(&without_kid, &None, &None),
+        Err(Error::NoMatchingKey { .. })
+    ));
+
+    // A kid on an HS256 or RS256 token is ignored.
+    let (hs, rs) = (hs256(b"test secret key"), rs256());
+    let set = verifier_set(&[&hs, &rs]);
+    let claims = team_token("alice").0;
+    let with_kid = [
+        HS256Key::from_bytes(b"test secret key")
+            .with_key_id("anything")
+            .authenticate(claims.clone())
+            .unwrap(),
+        RS256_KEYPAIR
+            .clone()
+            .with_key_id("anything")
+            .sign(claims)
+            .unwrap(),
+    ];
+    for token in with_kid {
+        assert_eq!(header_kid(&token).as_deref(), Some("anything"));
+        assert_eq!(
+            set.verify(&token, &None, &None).unwrap().sub(),
+            Some("alice")
+        );
+    }
+}
+
+/// The first key whose signature verifies decides, even if the claims then
+/// fail; keys whose signature fails are skipped.
+#[test]
+fn test_verifier_set_stops_at_first_signature_match() {
+    let (first, second) = (hs256(b"first secret key"), hs256(b"second secret key"));
+    let set = verifier_set(&[&first, &second]);
+    assert!(matches!(set.keys()[0], VerifyingKey::Hs256(_)));
+
+    for key in [&first, &second] {
+        let expired = expired_token("alice").encode(key, &None, &None).unwrap();
+        assert_jwt_error!(
+            set.verify(&expired, &None, &None),
+            JWTError::TokenHasExpired
+        );
+    }
+
+    // The claims are checked as from_jwt checks them, under every key.
+    let bound = team_token("alice")
+        .encode(&second, &Some("issuer".to_string()), &None)
+        .unwrap();
+    assert!(
+        set.verify(&bound, &Some("issuer".to_string()), &None)
+            .is_ok()
+    );
+    assert_jwt_error!(
+        set.verify(&bound, &Some("other".to_string()), &None),
+        JWTError::RequiredIssuerMismatch
+    );
+}
+
+#[test]
+fn test_verifier_set_limits() {
+    let keys: Vec<SigningKey> = (0..6)
+        .map(|i| hs256(format!("secret key number {i}").as_bytes()))
+        .collect();
+    let verifying: Vec<VerifyingKey> = keys.iter().map(SigningKey::verifying_key).collect();
+
+    assert!(matches!(
+        VerifierSet::new(Vec::new()),
+        Err(Error::VerifyingKeyCount { count: 0 })
+    ));
+    assert_eq!(
+        VerifierSet::new(verifying[..1 + MAX_ALSO_VERIFY].to_vec())
+            .unwrap()
+            .keys()
+            .len(),
+        5
+    );
+    assert!(matches!(
+        VerifierSet::new(verifying.clone()),
+        Err(Error::VerifyingKeyCount { count: 6 })
+    ));
+
+    // The same key twice, by value, for each algorithm.
+    let rs_public = rs256().verifying_key();
+    let rs_from_pem = decode_pubkey_base64(
+        Algorithm::Rs256,
+        &BASE64_STANDARD.encode(RS256_KEYPAIR.public_key().to_pem().unwrap()),
+    )
+    .unwrap();
+    for (a, b) in [
+        (
+            hs256(b"same secret key").verifying_key(),
+            hs256(b"same secret key").verifying_key(),
+        ),
+        (rs_public, rs_from_pem),
+        (ml_dsa_44().verifying_key(), ml_dsa_44_pubkey_only()),
+    ] {
+        let other = hs256(b"unrelated secret").verifying_key();
+        assert!(matches!(
+            VerifierSet::new(vec![a, other, b]),
+            Err(Error::DuplicateVerifyingKey {
+                first: 0,
+                second: 2
+            })
+        ));
+    }
+
+    // Different keys, and keys of different algorithms, are not duplicates.
+    let seed = BASE64_STANDARD
+        .decode(TEST_ONLY_ML_DSA_44_SEED_BASE64)
+        .unwrap();
+    assert!(
+        VerifierSet::new(vec![
+            hs256(&seed).verifying_key(),
+            ml_dsa_44().verifying_key(),
+            other_ml_dsa_44().verifying_key(),
+            rs256().verifying_key(),
+            other_rs256().verifying_key(),
+        ])
+        .is_ok()
+    );
+}
+
+/// An HS256 secret that is the bytes of an RS256 public key's PEM never
+/// verifies an RS256 token: the classic algorithm-confusion attack.
+#[test]
+fn test_verifier_set_algorithm_confusion() {
+    let pem = RS256_KEYPAIR.public_key().to_pem().unwrap();
+    let confused = hs256(pem.as_bytes());
+    let set = verifier_set(&[&other_rs256(), &confused]);
+
+    // An RS256 header with an HMAC of the PEM as the signature.
+    let encoded = team_token("mallory")
+        .encode(&confused, &None, &None)
+        .unwrap();
+    let forged = with_header(&encoded, r#"{"alg":"RS256","typ":"JWT"}"#);
+    let signed = forged.rsplit_once('.').unwrap().0;
+    let SigningKey::Hs256(key) = &confused else {
+        unreachable!()
+    };
+    let tag = key.authentication_tag(signed.as_bytes());
+    let forged = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(tag));
+    assert_jwt_error!(
+        set.verify(&forged, &None, &None),
+        JWTError::InvalidSignature
+    );
+
+    // The same against a set with only the HS256 secret: no candidate at all.
+    assert!(matches!(
+        verifier_set(&[&confused]).verify(&forged, &None, &None),
+        Err(Error::NoMatchingKey { .. })
+    ));
+}

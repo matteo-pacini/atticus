@@ -7,6 +7,7 @@ use clap::Parser;
 use super::{ShowJwtPublicKey, output};
 use crate::{Command, Opts};
 use attic_server::access::{Algorithm, SigningKey, Token, decode_pubkey_base64};
+use attic_server::config::Config;
 use attic_server::testing::{
     HS256_SECRET_BASE64, ML_DSA_44_SEED_BASE64, RS256_PRIVATE_KEY_PEM, Signing, TestServer,
     ml_dsa_44_signing_key, rs256_keypair,
@@ -37,6 +38,61 @@ fn public_values(config: &str) -> (&str, &str) {
     (value("token-algorithm"), value("token-pubkey-base64"))
 }
 
+/// Returns a token for `alice`, signed by `signer`.
+fn token_of(signer: &SigningKey) -> String {
+    Token::new("alice".to_string(), &(Utc::now() + Duration::hours(1)))
+        .encode(signer, &None, &None)
+        .unwrap()
+}
+
+/// Asserts that `config` is the key as [jwt.signing], then as an
+/// `[[jwt.also-verify]]` entry, and that the entry, next to an HS256 signing
+/// key, verifies `signer`'s tokens. Returns what precedes [jwt.signing].
+fn assert_also_verify_entry<'a>(config: &'a str, signer: &SigningKey) -> &'a str {
+    let (head, entry) = config.split_once("[jwt.signing]\n").unwrap();
+    let (entry, also_verify) = entry
+        .split_once(
+            "# or, to keep accepting this key's tokens after you move to another key:\n\
+             [[jwt.also-verify]]\n",
+        )
+        .unwrap_or_else(|| panic!("no [[jwt.also-verify]] form in {config}"));
+    assert_eq!(entry, also_verify, "the two forms differ");
+
+    let rotated: Config = toml::from_str(&format!(
+        r#"
+        [database]
+        url = "sqlite::memory:"
+
+        [storage]
+        type = "local"
+        path = "/nonexistent"
+
+        [chunking]
+        nar-size-threshold = 0
+        min-size = 1024
+        avg-size = 4096
+        max-size = 16384
+
+        [jwt.signing]
+        token-algorithm = "hs256"
+        token-secret-base64 = "{HS256_SECRET_BASE64}"
+
+        [[jwt.also-verify]]
+        {also_verify}
+        "#
+    ))
+    .unwrap();
+    assert_eq!(
+        rotated.jwt.verifier().unwrap().algorithm(),
+        Algorithm::Hs256
+    );
+    let verifiers = rotated.jwt.verifiers().unwrap();
+    assert_eq!(verifiers.keys().len(), 2);
+    let token = verifiers.verify(&token_of(signer), &None, &None).unwrap();
+    assert_eq!(token.sub(), Some("alice"));
+    head
+}
+
 /// Asserts that `config` holds the public key that verifies `signer`'s tokens.
 fn assert_verifies(config: &str, alg: Algorithm, signer: &SigningKey) {
     let (algorithm, pubkey) = public_values(config);
@@ -48,10 +104,7 @@ fn assert_verifies(config: &str, alg: Algorithm, signer: &SigningKey) {
     assert_eq!(algorithm, expected);
 
     let verifier = decode_pubkey_base64(alg, pubkey).unwrap();
-    let jwt = Token::new("alice".to_string(), &(Utc::now() + Duration::hours(1)))
-        .encode(signer, &None, &None)
-        .unwrap();
-    let token = Token::from_jwt(&jwt, &verifier, &None, &None).unwrap();
+    let token = Token::from_jwt(&token_of(signer), &verifier, &None, &None).unwrap();
     assert_eq!(token.sub(), Some("alice"));
 }
 
@@ -69,11 +122,9 @@ async fn shows_the_configured_ml_dsa_44_key() {
             .key_id()
             .unwrap()
             .to_owned();
-        assert!(
-            config.starts_with(&format!(
-                "# kid (RFC 7638 thumbprint): {kid}\n[jwt.signing]\n"
-            )),
-            "{config}"
+        assert_eq!(
+            assert_also_verify_entry(&config, &ml_dsa_44_signing_key()),
+            format!("# kid (RFC 7638 thumbprint): {kid}\n"),
         );
         assert_verifies(&config, Algorithm::MlDsa44, &ml_dsa_44_signing_key());
         assert!(!config.contains(ML_DSA_44_SEED_BASE64), "seed in output");
@@ -87,7 +138,7 @@ async fn shows_the_configured_rs256_key() {
         let server = TestServer::builder().signing(signing).build().await;
         let config = output(&parse(&[]).unwrap(), Some(server.config())).unwrap();
 
-        assert!(config.starts_with("[jwt.signing]\n"), "{config}");
+        assert_eq!(assert_also_verify_entry(&config, &rs256), "");
         assert_verifies(&config, Algorithm::Rs256, &rs256);
         let pem = BASE64_STANDARD.decode(public_values(&config).1).unwrap();
         assert!(
@@ -125,6 +176,7 @@ fn shows_a_key_from_a_file_without_configuration() {
         assert!(!sub.needs_config());
         let config = output(&sub, None).unwrap();
         assert_verifies(&config, alg, &signer);
+        assert_also_verify_entry(&config, &signer);
         assert!(!config.contains(secret.trim()), "secret in output");
     }
 

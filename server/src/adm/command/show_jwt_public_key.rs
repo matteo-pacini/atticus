@@ -10,9 +10,10 @@ use attic_server::config::Config;
 
 /// Show the public key of a JWT signing key.
 ///
-/// It prints the public key as configuration for a server that only
-/// verifies tokens. This works for ML-DSA-44 and RS256 keys; an HS256
-/// secret has no public key.
+/// It prints the public key as configuration: as [jwt.signing], for a server
+/// that only verifies tokens, and as a `[[jwt.also-verify]]` entry, which
+/// keeps the key's tokens valid after you move to another signing key. This
+/// works for ML-DSA-44 and RS256 keys; an HS256 secret has no public key.
 ///
 /// By default it shows the key in [jwt.signing] of the configuration. With
 /// `--key-file`, it shows that key instead and reads no configuration.
@@ -77,9 +78,10 @@ fn output(sub: &ShowJwtPublicKey, config: Option<&Config>) -> Result<String> {
     public_key_config(&key)
 }
 
-/// Returns the TOML for a server that verifies tokens with `key`, with the
-/// key ID as a comment for ML-DSA-44. Fails for HS256, which has no public
-/// key.
+/// Returns the TOML for a server that verifies tokens with `key`: as its
+/// [jwt.signing] key, or as a `[[jwt.also-verify]]` entry next to another
+/// signing key. For ML-DSA-44 the key ID comes first, as a comment. Fails for
+/// HS256, which has no public key.
 pub fn public_key_config(key: &VerifyingKey) -> Result<String> {
     let (algorithm, public_key) = match key {
         VerifyingKey::Hs256(_) => bail!(
@@ -95,9 +97,14 @@ pub fn public_key_config(key: &VerifyingKey) -> Result<String> {
     if let Some(kid) = key.key_id() {
         config.push_str(&format!("# kid (RFC 7638 thumbprint): {kid}\n"));
     }
-    config.push_str(&format!(
-        "[jwt.signing]\ntoken-algorithm = \"{algorithm}\"\ntoken-pubkey-base64 = \"{}\"\n",
+    let entry = format!(
+        "token-algorithm = \"{algorithm}\"\ntoken-pubkey-base64 = \"{}\"\n",
         BASE64_STANDARD.encode(public_key)
+    );
+    config.push_str(&format!(
+        "[jwt.signing]\n{entry}\
+         # or, to keep accepting this key's tokens after you move to another key:\n\
+         [[jwt.also-verify]]\n{entry}"
     ));
     Ok(config)
 }

@@ -4,10 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Duration, Utc};
 use sea_orm::EntityTrait;
 
-use super::{HS256Key, MAX_TOKEN_LENGTH, SigningKey, Token};
+use super::{HS256Key, MAX_TOKEN_LENGTH, MLDSA44KeyPair, SigningKey, Token};
 use crate::database::entity::object::Entity as Object;
 use crate::database::revocation::Revocation;
-use crate::testing::{Signing, TestServer, TokenSpec, ml_dsa_44_signing_key, rs256_keypair};
+use crate::testing::{
+    ML_DSA_44_SEED_BASE64, Signing, TestServer, TokenSpec, ml_dsa_44_signing_key, rs256_keypair,
+};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic::cache::CacheNamePattern;
 
@@ -371,6 +373,118 @@ async fn ml_dsa_44_token_with_revoked_jti_is_treated_as_anonymous() {
 
     let revocation = Revocation::JwtId {
         jti: "ml-dsa-revoked".to_string(),
+        expires_at: None,
+    };
+    server.revoke(revocation).await;
+    server.refresh_revocations().await.unwrap();
+
+    let res = server.get("/private/nix-cache-info", Some(&revoked)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = server.get("/private/nix-cache-info", Some(&kept)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// A server signing with ML-DSA-44 also accepts the tokens of its
+/// `[[jwt.also-verify]]` keys, and stops once they are removed.
+#[tokio::test]
+async fn also_verify_keys_are_accepted() {
+    let rs256_public = BASE64_STANDARD.encode(rs256_keypair().public_key().to_pem().unwrap());
+    let hs256_secret = b"an older HS256 secret, retired";
+    let also_verify = format!(
+        "[[jwt.also-verify]]\n\
+         token-algorithm = \"rs256\"\n\
+         token-pubkey-base64 = \"{rs256_public}\"\n\
+         [[jwt.also-verify]]\n\
+         token-algorithm = \"hs256\"\n\
+         token-secret-base64 = \"{}\"\n",
+        BASE64_STANDARD.encode(hs256_secret)
+    );
+    let with_also_verify = TestServer::builder()
+        .signing(Signing::MlDsa44)
+        .config(&also_verify)
+        .build()
+        .await;
+    let without = TestServer::builder()
+        .signing(Signing::MlDsa44)
+        .build()
+        .await;
+
+    let rs256 = pull_token_signed_with(
+        "private",
+        &SigningKey::Rs256(Box::new(rs256_keypair().clone())),
+    );
+    let hs256 = pull_token_signed_with(
+        "private",
+        &SigningKey::Hs256(HS256Key::from_bytes(hs256_secret)),
+    );
+    let ml_dsa_44 = with_also_verify.token("private", |p| p.pull = true);
+    // The server's own key, but built without its key ID, so the token has no `kid`.
+    let seed = BASE64_STANDARD.decode(ML_DSA_44_SEED_BASE64).unwrap();
+    let kidless = pull_token_signed_with(
+        "private",
+        &SigningKey::MlDsa44(Box::new(MLDSA44KeyPair::from_bytes(&seed).unwrap())),
+    );
+
+    for (server, accepted) in [
+        (&with_also_verify, [true, true, true, false]),
+        (&without, [true, false, false, false]),
+    ] {
+        server.create_cache("private", false).await;
+        for ((name, token), accepted) in [
+            ("ML-DSA-44", &ml_dsa_44),
+            ("RS256", &rs256),
+            ("HS256", &hs256),
+            ("ML-DSA-44 without kid", &kidless),
+        ]
+        .into_iter()
+        .zip(accepted)
+        {
+            let expected = if accepted {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let res = server.get("/private/nix-cache-info", Some(token)).await;
+            assert_eq!(res.status(), expected, "{name}");
+        }
+    }
+}
+
+/// A token accepted through a `[[jwt.also-verify]]` key is still checked against the
+/// revocation list.
+#[tokio::test]
+async fn also_verify_token_with_revoked_jti_is_treated_as_anonymous() {
+    let hs256_secret = b"an older HS256 secret, retired";
+    let server = TestServer::builder()
+        .signing(Signing::MlDsa44)
+        .config(&format!(
+            "[[jwt.also-verify]]\n\
+             token-algorithm = \"hs256\"\n\
+             token-secret-base64 = \"{}\"\n",
+            BASE64_STANDARD.encode(hs256_secret)
+        ))
+        .build()
+        .await;
+    server.create_cache("private", false).await;
+    let token_with_jti = |jti: &str| {
+        let mut token = Token::new("bob".to_string(), &(Utc::now() + Duration::hours(1)));
+        token
+            .get_or_insert_permission_mut(CacheNamePattern::new("private".to_string()).unwrap())
+            .pull = true;
+        token.set_jwt_id(jti.to_string());
+        let key = SigningKey::Hs256(HS256Key::from_bytes(hs256_secret));
+        token.encode(&key, &None, &None).unwrap()
+    };
+    let revoked = token_with_jti("also-verify-revoked");
+    let kept = token_with_jti("also-verify-kept");
+
+    for token in [&revoked, &kept] {
+        let res = server.get("/private/nix-cache-info", Some(token)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let revocation = Revocation::JwtId {
+        jti: "also-verify-revoked".to_string(),
         expires_at: None,
     };
     server.revoke(revocation).await;
