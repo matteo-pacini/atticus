@@ -750,7 +750,8 @@ async fn run_migrations_creates_the_schema() {
         dir.path().join("migrated.db").display()
     );
 
-    crate::run_migrations(config.clone()).await.unwrap();
+    let state = crate::StateInner::new(config.clone()).await;
+    crate::run_migrations(&state).await.unwrap();
 
     let db = Database::connect(&config.database.url).await.unwrap();
     assert!(
@@ -766,7 +767,8 @@ async fn run_migrations_creates_the_schema() {
     assert_eq!(Object::find().count(&db).await.unwrap(), 0);
 
     // Running them again is a no-op.
-    crate::run_migrations(config).await.unwrap();
+    let state = crate::StateInner::new(config).await;
+    crate::run_migrations(&state).await.unwrap();
 }
 
 /// Returns the store path hash of the object that [`database_with_object`]

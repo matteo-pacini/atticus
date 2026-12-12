@@ -12,7 +12,7 @@ use tracing_error::ErrorLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use attic_server::config;
+use attic_server::{StateInner, config};
 
 /// Nix binary cache server.
 #[derive(Debug, Parser)]
@@ -74,16 +74,19 @@ async fn main() -> Result<()> {
 
     match opts.mode {
         ServerMode::Monolithic => {
-            attic_server::run_migrations(config.clone()).await?;
+            // One state, and so one database pool: on SQLite, separate pools
+            // contend for the write lock on the same file.
+            let state = StateInner::new(config).await;
+            attic_server::run_migrations(&state).await?;
 
             let shutdown = run_shutdown_handler();
             let gc_handle = spawn(attic_server::gc::run_garbage_collection(
-                config.clone(),
+                state.clone(),
                 shutdown.clone(),
             ));
 
             let api_server =
-                attic_server::run_api_server(opts.listen, config.clone(), shutdown.clone()).await;
+                attic_server::run_api_server(opts.listen, state, shutdown.clone()).await;
 
             shutdown.cancel();
             let _ = gc_handle.await;
@@ -92,17 +95,21 @@ async fn main() -> Result<()> {
         }
         ServerMode::ApiServer => {
             let shutdown = run_shutdown_handler();
-            attic_server::run_api_server(opts.listen, config, shutdown).await?;
+            let state = StateInner::new(config).await;
+            attic_server::run_api_server(opts.listen, state, shutdown).await?;
         }
         ServerMode::GarbageCollector => {
             let shutdown = run_shutdown_handler();
-            attic_server::gc::run_garbage_collection(config.clone(), shutdown).await;
+            let state = StateInner::new(config).await;
+            attic_server::gc::run_garbage_collection(state, shutdown).await;
         }
         ServerMode::DbMigrations => {
-            attic_server::run_migrations(config).await?;
+            let state = StateInner::new(config).await;
+            attic_server::run_migrations(&state).await?;
         }
         ServerMode::GarbageCollectorOnce => {
-            attic_server::gc::run_garbage_collection_once(config).await?;
+            let state = StateInner::new(config).await;
+            attic_server::gc::run_garbage_collection_once(&state).await?;
         }
         ServerMode::CheckConfig => {
             // config is valid, let's just exit :)

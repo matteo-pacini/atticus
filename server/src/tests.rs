@@ -1,27 +1,20 @@
 //! Tests for the server entry points.
 
+use sea_orm::{EntityTrait, PaginatorTrait};
+
 use super::*;
+use crate::database::entity::cache::Entity as Cache;
 
 #[tokio::test]
-async fn run_migrations_closes_its_connection() {
-    let dir = std::env::temp_dir().join(format!(
-        "atticd-run-migrations-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let config: Config = toml::from_str(&format!(
+async fn run_migrations_keeps_the_shared_connection_open() {
+    let config: Config = toml::from_str(
         r#"
         [database]
-        url = "sqlite://{d}/server.db?mode=rwc"
+        url = "sqlite::memory:"
 
         [storage]
         type = "local"
-        path = "{d}/storage"
+        path = "/placeholder"
 
         [chunking]
         nar-size-threshold = 65536
@@ -32,19 +25,65 @@ async fn run_migrations_closes_its_connection() {
         [jwt.signing]
         token-hs256-secret-base64 = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"
         "#,
-        d = dir.display(),
+    )
+    .unwrap();
+    let state = StateInner::new(config).await;
+
+    run_migrations(&state).await.unwrap();
+
+    // The garbage collector and the API server go on to use this connection,
+    // and an in-memory database exists only as long as it is open.
+    let db = state.database().await.unwrap();
+    assert_eq!(Cache::find().count(db).await.unwrap(), 0);
+}
+
+/// The migrations need a single-connection SQLite pool.
+///
+/// sea-orm runs SQLite migrations without a transaction, so each statement
+/// may take a different pooled connection. With more than one,
+/// `m20230112_000005_drop_old_nar_columns` drops `nar` on one connection and
+/// renames `nar_new` to `nar` on another whose cached schema still lists
+/// `nar`, and the rename fails with "there is already another table or index
+/// with this name: nar". Its `PRAGMA foreign_keys = OFF` would also reach only
+/// one connection. The pool is shared with the garbage collector and the API
+/// server, so a larger pool needs migrations on a connection of their own.
+#[tokio::test]
+async fn run_migrations_on_a_file_database_uses_one_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = toml::from_str(&format!(
+        r#"
+        [database]
+        url = "sqlite://{}?mode=rwc"
+
+        [storage]
+        type = "local"
+        path = "/placeholder"
+
+        [chunking]
+        nar-size-threshold = 65536
+        min-size = 16384
+        avg-size = 65536
+        max-size = 262144
+
+        [jwt.signing]
+        token-hs256-secret-base64 = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"
+        "#,
+        dir.path().join("server.db").display()
     ))
     .unwrap();
+    let state = StateInner::new(config).await;
 
-    run_migrations(config).await.unwrap();
+    run_migrations(&state).await.unwrap();
 
-    // SQLite deletes the WAL file when the last connection to the database closes.
-    let wal_exists = dir.join("server.db-wal").exists();
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert!(
-        !wal_exists,
-        "run_migrations returned while its database connection was still open"
-    );
+    let db = state.database().await.unwrap();
+    let pool = db.get_sqlite_connection_pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    let journal_mode: String = sea_orm::sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(journal_mode, "wal");
+    assert_eq!(Cache::find().count(db).await.unwrap(), 0);
 }
 
 #[tokio::test]

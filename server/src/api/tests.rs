@@ -154,7 +154,7 @@ async fn api_server_serves_until_shutdown() {
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn(crate::run_api_server(
         Some(addr),
-        server.config().clone(),
+        server.state().clone(),
         shutdown.clone(),
     ));
 

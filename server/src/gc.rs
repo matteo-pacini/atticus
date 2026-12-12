@@ -15,8 +15,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
-use super::{State, StateInner};
-use crate::config::Config;
+use super::State;
 use crate::database::entity::cache::{self, Entity as Cache};
 use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
@@ -31,9 +30,9 @@ struct CacheIdAndRetentionPeriod {
     retention_period: Option<i32>,
 }
 
-/// Runs garbage collection periodically until shutdown is requested.
-pub async fn run_garbage_collection(config: Config, shutdown: CancellationToken) {
-    let interval = config.garbage_collection.interval;
+/// Runs garbage collection on `state` periodically until shutdown is requested.
+pub async fn run_garbage_collection(state: State, shutdown: CancellationToken) {
+    let interval = state.config.garbage_collection.interval;
 
     if interval == Duration::ZERO {
         // disabled
@@ -46,7 +45,7 @@ pub async fn run_garbage_collection(config: Config, shutdown: CancellationToken)
                 tracing::info!("Garbage collector received shutdown signal");
                 break;
             }
-            result = run_garbage_collection_once(config.clone()) => {
+            result = run_garbage_collection_once(&state) => {
                 // We don't stop even if it errors
                 if let Err(e) = result {
                     tracing::warn!("Garbage collection failed: {}", e);
@@ -64,15 +63,14 @@ pub async fn run_garbage_collection(config: Config, shutdown: CancellationToken)
     }
 }
 
-/// Runs garbage collection once.
+/// Runs garbage collection on `state` once.
 #[instrument(skip_all)]
-pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
+pub async fn run_garbage_collection_once(state: &State) -> Result<()> {
     tracing::info!("Running garbage collection...");
 
-    let state = StateInner::new(config).await;
-    run_time_based_garbage_collection(&state, Utc::now()).await?;
-    run_reap_orphan_nars(&state).await?;
-    run_reap_orphan_chunks(&state).await?;
+    run_time_based_garbage_collection(state, Utc::now()).await?;
+    run_reap_orphan_nars(state).await?;
+    run_reap_orphan_chunks(state).await?;
 
     Ok(())
 }
