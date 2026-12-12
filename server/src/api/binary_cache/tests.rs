@@ -1,16 +1,18 @@
 use std::io;
 
-use async_compression::tokio::bufread::{BrotliDecoder, XzDecoder, ZstdDecoder};
+use async_compression::tokio::bufread::{BrotliDecoder, BrotliEncoder, XzDecoder, ZstdDecoder};
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, StatusCode};
+use sea_orm::ActiveValue::Set;
 use sea_orm::EntityTrait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
+use crate::database::entity::Json as DbJson;
 use crate::database::entity::nar::Entity as Nar;
 use crate::database::entity::object::Entity as Object;
-use crate::narinfo::NarInfo;
+use crate::narinfo::{Compression, NarInfo};
 use crate::testing::{TestServer, body_bytes, body_json, body_string, fake_nar_info};
 use attic::api::binary_cache::ATTIC_CACHE_VISIBILITY;
 use attic::api::v1::cache_config::CacheConfig;
@@ -499,15 +501,93 @@ async fn test_multi_chunk_nar_round_trip() {
     }
 }
 
+/// Compresses `data` as one brotli stream, as the server compresses a chunk.
+async fn brotli(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    BrotliEncoder::new(data)
+        .read_to_end(&mut out)
+        .await
+        .unwrap();
+    out
+}
+
+/// A multi-chunk brotli NAR stored by an earlier version, with every chunk a
+/// separate brotli stream, is served uncompressed.
 #[tokio::test]
-#[ignore = "chunks are compressed as separate brotli streams, and concatenated brotli streams are not a valid brotli stream"]
-async fn test_multi_chunk_brotli_nar_is_one_stream() {
-    let nar = random_bytes(256 * 1024, 3);
-    let (compression, body) = serve_nar("brotli", &nar, true).await;
+async fn test_stored_multi_chunk_brotli_nar_is_served_decompressed() {
+    let server = TestServer::with_config("[compression]\ntype = \"brotli\"\n").await;
+    let nar = random_bytes(96 * 1024, 3);
+    let parts: Vec<&[u8]> = nar.chunks(32 * 1024).collect();
+
+    let cache = server.seed_cache("demo", |_| {}).await;
+    let nar_row = server
+        .seed_nar(|m| {
+            m.compression = Set("br".to_string());
+            m.nar_hash = Set(Hash::sha256_from_bytes(&nar).to_typed_base16());
+            m.nar_size = Set(nar.len() as i64);
+            m.num_chunks = Set(parts.len() as i32);
+        })
+        .await;
+    for (seq, part) in parts.iter().enumerate() {
+        let compressed = brotli(part).await;
+        let remote_file = server
+            .put_storage_file(&format!("part-{seq}.chunk"), &compressed)
+            .await;
+        let chunk = server
+            .seed_chunk(|m| {
+                m.compression = Set("br".to_string());
+                m.chunk_hash = Set(Hash::sha256_from_bytes(part).to_typed_base16());
+                m.chunk_size = Set(part.len() as i64);
+                m.file_size = Set(Some(compressed.len() as i64));
+                m.remote_file_id = Set(remote_file.remote_file_id());
+                m.remote_file = Set(DbJson(remote_file));
+            })
+            .await;
+        server
+            .seed_chunkref(nar_row.id, seq as i32, Some(chunk.id))
+            .await;
+    }
+    server
+        .seed_object(cache.id, nar_row.id, PRESENT, |_| {})
+        .await;
+    let token = server.token("demo", |p| p.pull = true);
+
+    let res = server
+        .get(&format!("/demo/{PRESENT}.narinfo"), Some(&token))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let narinfo = NarInfo::from_str(&body_string(res).await).unwrap();
+    assert_eq!(narinfo.compression, Compression::None);
+    assert_eq!(narinfo.nar_hash, Hash::sha256_from_bytes(&nar));
+    assert_eq!(narinfo.nar_size, nar.len());
+    cache
+        .keypair()
+        .unwrap()
+        .to_public_key()
+        .verify(&narinfo.fingerprint(), narinfo.signature().unwrap())
+        .expect("signature does not verify");
+
+    let res = server
+        .get(&format!("/demo/nar/{PRESENT}.nar"), Some(&token))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[CONTENT_TYPE], "application/x-nix-nar");
+    assert!(body_bytes(res).await.as_ref() == nar.as_slice());
+}
+
+/// New uploads are not chunked under brotli, so they stay one valid stream.
+#[tokio::test]
+async fn test_brotli_upload_is_one_stream() {
+    let nar = random_bytes(256 * 1024, 4);
+    let (compression, body) = serve_nar("brotli", &nar, false).await;
     assert_eq!(compression, "br");
     let decoded = decompress("br", &body, false).await.unwrap();
-    assert_eq!(decoded.len(), nar.len());
-    assert!(decoded == nar);
+    assert!(
+        decoded == nar,
+        "decoded {} of {} bytes",
+        decoded.len(),
+        nar.len()
+    );
 }
 
 #[tokio::test]

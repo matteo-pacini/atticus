@@ -369,6 +369,18 @@ in {
           client.succeed(f"nix-store -r {test_file}")
           client.succeed(f"grep hello {test_file}")
 
+      with subtest("Check that we can pull a path split into several chunks"):
+          # 1 MiB of random data is at least four chunks with max-size 256 KiB.
+          client.succeed("head -c 1048576 /dev/urandom > big")
+          big_file = client.succeed("nix-store --add big").strip()
+
+          client.succeed(f"atticus push test {big_file}")
+          client.succeed(f"nix-store --delete {big_file}")
+          client.fail(f"ls {big_file}")
+
+          client.succeed(f"nix-store -r {big_file}")
+          client.succeed(f"cmp {big_file} big")
+
       with subtest("Check that we cannot push without required permissions"):
           client.fail(f"atticus push readonly:test {test_file}")
           client.fail(f"atticus push anon:test {test_file} 2>&1")

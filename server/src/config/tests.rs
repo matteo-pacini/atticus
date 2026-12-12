@@ -1709,3 +1709,29 @@ fn test_template_cache_key_encryption_block_is_valid() {
     let config = load_config_from_str(&template).unwrap();
     assert!(config.cache_key_encryption.kek_file.is_some());
 }
+
+#[test]
+fn test_compression_deprecation_warning() {
+    let warning = |r#type| {
+        CompressionConfig {
+            r#type,
+            ..Default::default()
+        }
+        .deprecation_warning()
+    };
+
+    assert_eq!(
+        warning(CompressionType::Brotli),
+        Some(
+            "warning: compression type \"brotli\" is deprecated and will be refused in a \
+            future version; it disables chunking. Use \"zstd\" instead"
+        )
+    );
+    for r#type in [
+        CompressionType::None,
+        CompressionType::Zstd,
+        CompressionType::Xz,
+    ] {
+        assert_eq!(warning(r#type), None);
+    }
+}

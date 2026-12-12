@@ -9,6 +9,7 @@ use std::io::Error as IoError;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_compression::tokio::bufread::BrotliDecoder;
 use axum::http;
 use axum::{
     Router,
@@ -23,14 +24,16 @@ use futures::future::Either;
 use futures::stream::BoxStream;
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
+use tokio::io::BufReader;
 use tokio_util::io::ReaderStream;
 use tracing::instrument;
 
 use crate::database::AtticDatabase;
 use crate::database::entity::cache::CacheModel;
 use crate::database::entity::chunk::ChunkModel;
+use crate::database::entity::nar::NarModel;
 use crate::error::{ErrorKind, ServerResult};
-use crate::narinfo::NarInfo;
+use crate::narinfo::{Compression, NarInfo};
 use crate::nix_manifest;
 use crate::storage::{Download, StorageBackend, StorageBackendImpl};
 use crate::{RequestState, State};
@@ -130,6 +133,16 @@ async fn authorize_pull(
     Ok(cache)
 }
 
+/// Returns whether a NAR is served decompressed instead of as stored.
+///
+/// The chunks of a NAR are compressed independently and served concatenated.
+/// zstd and xz allow concatenated streams, but brotli does not, so a stored
+/// multi-chunk brotli NAR is decompressed chunk by chunk and served as
+/// `Compression: none`.
+fn serves_decompressed(nar: &NarModel) -> bool {
+    nar.num_chunks > 1 && nar.compression == Compression::Brotli.as_str()
+}
+
 /// Gets various information on a store path hash.
 ///
 /// `/:cache/:path`, which may be one of
@@ -172,6 +185,9 @@ async fn get_store_path_info(
     req_state.set_public_cache(cache.is_public);
 
     let mut narinfo = object.to_nar_info(&nar)?;
+    if serves_decompressed(&nar) {
+        narinfo.compression = Compression::None;
+    }
 
     if narinfo.signature().is_none() {
         let keypair = cache.keypair()?;
@@ -215,7 +231,7 @@ async fn get_nar(
     let database = state.database().await?;
     let cache = authorize_pull(&req_state, database, &cache_name).await?;
 
-    let (object, _, _nar, chunks) = database
+    let (object, _, nar, chunks) = database
         .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, true)
         .await?;
 
@@ -259,7 +275,9 @@ async fn get_nar(
             IoError::other(e)
         }
 
-        let streamer = |chunk: Either<Download, ChunkModel>, storage: Arc<StorageBackendImpl>| async move {
+        let decompress = serves_decompressed(&nar);
+        let streamer = move |chunk: Either<Download, ChunkModel>,
+                             storage: Arc<StorageBackendImpl>| async move {
             let download = match chunk {
                 Either::Left(download) => download,
                 Either::Right(chunk) => storage
@@ -270,7 +288,13 @@ async fn get_nar(
             match download {
                 Download::Url(_) => Err(IoError::other("URLs not supported for NAR reassembly")),
                 Download::AsyncRead(stream) => {
-                    let stream: BoxStream<_> = Box::pin(ReaderStream::new(stream));
+                    let stream: BoxStream<_> = if decompress {
+                        Box::pin(ReaderStream::new(BrotliDecoder::new(BufReader::new(
+                            stream,
+                        ))))
+                    } else {
+                        Box::pin(ReaderStream::new(stream))
+                    };
                     Ok(stream)
                 }
             }
