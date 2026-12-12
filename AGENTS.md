@@ -134,7 +134,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
 | `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
-| `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every NixOS VM test | no | yes, unless docs-only |
+| `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every check in `checks.x86_64-linux`, read from the flake: names starting with `stable-` in the stable leg, all others in the nixpkgs leg | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories` | yes, if deps changed | yes, if deps changed |
@@ -177,8 +177,6 @@ leave the other systems, Nix versions and VM variants to CI.
 
 Lockstep changes:
 
-- **VM tests.** A new check in `integration-tests/` runs in CI only once it is
-  added to a `vm-tests` list in `ci.yml`.
 - **Nix versions.** The keys of `flake/nix-versions.nix`, the `unit-tests` and
   `unit-tests-darwin` matrices in `ci.yml` and their `quick-install` versions
   move together. A `quick-install` version must be a release that

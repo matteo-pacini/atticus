@@ -392,11 +392,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - set: nixpkgs
-            checks: basic-sqlite-local basic-sqlite-garage basic-sqlite-gcs basic-postgres-local basic-postgres-garage basic-postgres-gcs https module-aliases
-          - set: nixpkgs-stable
-            checks: stable-basic-sqlite-local stable-basic-sqlite-garage stable-basic-sqlite-gcs stable-basic-postgres-local stable-basic-postgres-garage stable-basic-postgres-gcs stable-https
+        set: [nixpkgs, nixpkgs-stable]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -406,12 +402,28 @@ jobs:
           witness-carnage: "true"
       - name: Check KVM
         run: test -w /dev/kvm
+      # Every flake check runs in exactly one set, chosen by name: a name
+      # starting with stable- goes to nixpkgs-stable, any other name to
+      # nixpkgs. attrNames evaluates no derivation.
       - name: nix build checks
         env:
-          CHECKS: ${{ matrix.checks }}
+          SET: ${{ matrix.set }}
         run: |
+          names=$(nix eval --raw .#checks.x86_64-linux --apply 'cs: builtins.concatStringsSep "\n" (builtins.attrNames cs)')
           attrs=()
-          for c in $CHECKS; do attrs+=(".#checks.x86_64-linux.$c"); done
+          while IFS= read -r c; do
+            case "$c" in
+              '') continue ;;
+              stable-*) s=nixpkgs-stable ;;
+              *) s=nixpkgs ;;
+            esac
+            if [ "$s" = "$SET" ]; then attrs+=(".#checks.x86_64-linux.$c"); fi
+          done <<<"$names"
+          if [ "${#attrs[@]}" -eq 0 ]; then
+            echo "no checks selected for set $SET"
+            exit 1
+          fi
+          printf '%s\n' "${attrs[@]}"
           nix build -L --no-link "${attrs[@]}"
 
   vm-draft:
