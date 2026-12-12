@@ -646,6 +646,6 @@ fn is_signed_by_upstream(sigs: &[String], upstream_cache_key_names: &[String]) -
 // Just the average, no fancy sliding windows that cause wild fluctuations
 // <https://github.com/console-rs/indicatif/issues/394>
 fn average_speed(bytes: u64, duration: Duration) -> String {
-    let speed = bytes as f64 * 1000_f64 / duration.as_millis() as f64;
+    let speed = bytes as f64 / duration.as_secs_f64();
     format!("{}/s", HumanBytes(speed as u64))
 }
