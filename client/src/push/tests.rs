@@ -668,7 +668,6 @@ async fn test_session_retries_failed_path() {
 }
 
 #[tokio::test]
-#[ignore = "PushSession::wait returns a closed-channel error instead of the server's error after the session worker has died"]
 async fn test_session_reports_server_error() {
     with_store("push::tests::test_session_reports_server_error", async {
         let store = store();

@@ -375,9 +375,9 @@ impl PushSession {
 
     /// Waits for all workers to terminate, returning all results.
     pub async fn wait(mut self) -> Result<HashMap<StorePath, Result<()>>> {
-        self.flush()?;
-
-        // The worker might have died
+        // The worker might have died, in which case these sends fail and its
+        // error is waiting in the result channel.
+        let _ = self.flush();
         let _ = self.sender.send(SessionQueueCommand::Terminate).await;
 
         self.result_receiver
