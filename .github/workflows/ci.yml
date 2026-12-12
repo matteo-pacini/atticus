@@ -40,13 +40,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # docs_only=true only if every changed file in a pull request is *.md
-      # (any depth). darwin=false only if a pull request changes none of the
-      # paths that can break macOS alone: the C++ bindings, attic/build.rs,
-      # the Nix packaging and .github. deps=false only if no changed file in
-      # a pull request is a Cargo.lock, a Cargo.toml (any depth) or
-      # deny.toml. A push, any error or an empty list gives docs_only=false,
-      # darwin=true and deps=true, and the step still succeeds: each of
-      # these answers only runs more jobs.
+      # (any depth), LICENSE or under .github/ISSUE_TEMPLATE/. darwin=false
+      # only if a pull request changes none of the paths that can break
+      # macOS alone: the C++ bindings, attic/build.rs, the Nix packaging and
+      # .github. deps=false only if no changed file in a pull request is a
+      # Cargo.lock, a Cargo.toml (any depth) or deny.toml. A push, any error
+      # or an empty list gives docs_only=false, darwin=true and deps=true,
+      # and the step still succeeds: each of these answers only runs more
+      # jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -80,7 +81,7 @@ jobs:
             while IFS= read -r -d '' f; do
               n=$((n + 1))
               case "$f" in
-                *.md) printf 'docs  %q\n' "$f" ;;
+                *.md | LICENSE | .github/ISSUE_TEMPLATE/*) printf 'docs  %q\n' "$f" ;;
                 *) printf 'code  %q\n' "$f"; return 1 ;;
               esac
             done <"$list"
@@ -138,6 +139,8 @@ jobs:
 
   rust:
     name: rust
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -175,6 +178,8 @@ jobs:
 
   build-x86_64-linux:
     name: build (x86_64-linux)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -187,7 +192,8 @@ jobs:
 
   build:
     name: build (${{ matrix.system }})
-    if: github.event_name == 'push' || !github.event.pull_request.draft
+    needs: changes
+    if: (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -333,7 +339,7 @@ jobs:
   build-aarch64-darwin:
     name: build (aarch64-darwin)
     needs: changes
-    if: github.event_name == 'push' || (!github.event.pull_request.draft && needs.changes.outputs.darwin != 'false')
+    if: (github.event_name == 'push' || (!github.event.pull_request.draft && needs.changes.outputs.darwin != 'false')) && needs.changes.outputs.docs_only != 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -518,12 +524,12 @@ jobs:
           row job expected actual verdict
           expect changes success "${R_CHANGES:-}"
           expect lint success "${R_LINT:-}"
-          expect rust success "${R_RUST:-}"
-          expect build-x86_64-linux success "${R_BUILD_X86_64_LINUX:-}"
+          expect rust "$gated" "${R_RUST:-}"
+          expect build-x86_64-linux "$gated" "${R_BUILD_X86_64_LINUX:-}"
           expect deny "$deny" "${R_DENY:-}"
           case "$mode" in
             FULL)
-              expect build success "${R_BUILD:-}"
+              expect build "$gated" "${R_BUILD:-}"
               expect unit-tests "$gated" "${R_UNIT_TESTS:-}"
               expect vm-tests "$gated" "${R_VM_TESTS:-}"
               expect vm-draft skipped "${R_VM_DRAFT:-}"
