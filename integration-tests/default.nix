@@ -44,5 +44,6 @@ let
     };
   }) (lib.cartesianProduct matrix));
 in {
+  otel = runTest ./otel;
   https = runTest ./https;
 } // basicTests

@@ -12,6 +12,7 @@ use tracing_error::ErrorLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use attic_server::telemetry::Telemetry;
 use attic_server::{StateInner, config};
 
 /// Nix binary cache server.
@@ -66,7 +67,7 @@ enum ServerMode {
 async fn main() -> Result<()> {
     let opts = Opts::parse();
 
-    init_logging(opts.tokio_console);
+    let _telemetry = init_logging(opts.tokio_console)?;
     dump_version();
 
     let config =
@@ -156,7 +157,10 @@ fn begin_shutdown(mut out: impl Write, signal_name: &str, shutdown: &Cancellatio
     shutdown.cancel();
 }
 
-fn init_logging(tokio_console: bool) {
+/// Sets up logging, and trace export if the `OTEL_*` environment asks for it.
+///
+/// Returns the trace export, which flushes when dropped.
+fn init_logging(tokio_console: bool) -> Result<Option<Telemetry>> {
     let env_filter = EnvFilter::from_default_env();
     let fmt_layer = tracing_subscriber::fmt::layer().with_filter(env_filter);
 
@@ -170,15 +174,21 @@ fn init_logging(tokio_console: bool) {
         None
     };
 
+    let telemetry = Telemetry::from_env()?;
+    let otel_layer = telemetry.as_ref().map(Telemetry::layer);
+
     tracing_subscriber::registry()
         .with(fmt_layer)
         .with(error_layer)
         .with(console_layer)
+        .with(otel_layer)
         .init();
 
     if tokio_console {
         eprintln!("Note: tokio-console is enabled");
     }
+
+    Ok(telemetry)
 }
 
 fn dump_version() {
