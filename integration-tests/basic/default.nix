@@ -154,6 +154,7 @@ let
             key = remote_file["S3"]["key"]
             server.succeed(f"curl -sf --aws-sigv4 aws:amz:garage:s3 --user ${accessKey}:${secretKey} -X DELETE http://127.0.0.1:9000/attic/{key}")
       '';
+      listBucket = "${pkgs.curl}/bin/curl -sf --aws-sigv4 aws:amz:garage:s3 --user ${accessKey}:${secretKey} 'http://127.0.0.1:9000/attic?list-type=2'";
     };
     gcs = let
       testbench = pkgs.callPackage ../gcs-testbench.nix { };
@@ -224,6 +225,11 @@ let
       '';
     };
   };
+
+  # The server config with chunking disabled: a NAR is stored as one object, so
+  # one larger than the S3 part size (8 MiB) is uploaded in parts.
+  unchunkedConfigFile = (pkgs.formats.toml { }).generate "server-unchunked.toml"
+    (lib.recursiveUpdate config.nodes.server.services.atticusd.settings { chunking.nar-size-threshold = 0; });
 in {
   options = {
     database = lib.mkOption {
@@ -403,6 +409,41 @@ in {
           )
           expected = "${toString storageModules.${config.storage}.missingChunkStatus}"
           assert status == expected, f"expected {expected}, got {status}"
+
+      ${lib.optionalString (lib.elem config.storage [ "garage" ]) ''
+      import re
+
+      with subtest("Check that a NAR above the S3 part size round-trips as a multipart upload"):
+          server.succeed(
+              "mkdir -p /run/systemd/system/atticd.service.d",
+              "printf '[Service]\\nExecStart=\\nExecStart=${lib.getExe config.nodes.server.services.atticusd.package} -f ${unchunkedConfigFile} --mode ${config.nodes.server.services.atticusd.mode}\\n' >/run/systemd/system/atticd.service.d/unchunked.conf",
+              "systemctl daemon-reload",
+              "systemctl restart atticd.service",
+          )
+          server.wait_for_open_port(8080)
+
+          client.succeed("head -c 12M /dev/urandom >multipart.bin")
+          multipart_path = client.succeed("nix-store --add multipart.bin").strip()
+          client.succeed(f"atticus push test {multipart_path}")
+
+          # A multipart object's ETag ends in -<number of parts>. Every other
+          # object in the bucket is a chunk far below the part size.
+          listing = server.succeed("${storageModules.${config.storage}.listBucket}")
+          etags = re.findall(r"<ETag>(.*?)</ETag>", listing)
+          assert any(re.search(r"-2(&quot;|\")$", e) for e in etags), f"no 2-part object in the bucket: {etags}"
+
+          client.succeed(f"nix-store --delete {multipart_path}")
+          client.fail(f"ls {multipart_path}")
+          client.succeed(f"nix-store -r {multipart_path}")
+          client.succeed(f"cmp multipart.bin {multipart_path}")
+
+          server.succeed(
+              "rm -r /run/systemd/system/atticd.service.d",
+              "systemctl daemon-reload",
+              "systemctl restart atticd.service",
+          )
+          server.wait_for_open_port(8080)
+      ''}
 
       with subtest("Check that we can make the cache public"):
           client.fail("curl -sL --fail-with-body http://server:8080/test/nix-cache-info")
