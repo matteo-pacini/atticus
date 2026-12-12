@@ -137,7 +137,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every check in `checks.x86_64-linux`, read from the flake: names starting with `stable-` in the stable leg, all others in the nixpkgs leg | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
-| `deny` | `cargo deny check advisories` | yes, if deps changed | yes, if deps changed |
+| `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
 
 | System | Coverage |
 |---|---|
@@ -204,11 +204,12 @@ Lockstep changes:
 
 `deny` runs when a change touches a `Cargo.lock`, a `Cargo.toml` (any depth)
 or `deny.toml`; detection fails safe to running it. It fails on any
-vulnerability that `deny.toml` doesn't ignore; unmaintained and unsound
-advisories are warnings. Run it locally with
-`nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c cargo deny check -W unmaintained -W unsound advisories`.
+vulnerability that `deny.toml` doesn't ignore, and on any dependency licence
+outside `deny.toml`'s `[licenses]` allowlist (permissive licences only);
+unmaintained and unsound advisories are warnings. Run it locally with
+`nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-deny -c cargo deny check -W unmaintained -W unsound advisories bans licenses sources`.
 
-`.github/workflows/deny-scheduled.yml` runs the same check on `main` daily. It
+`.github/workflows/deny-scheduled.yml` runs the advisories check on `main` daily. It
 isn't a PR check. On failure it opens an issue labelled `cargo-deny`, or
 comments on the open one. It never closes the issue. GitHub disables
 scheduled workflows after 60 days without repository activity.
