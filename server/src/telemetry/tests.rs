@@ -124,6 +124,18 @@ async fn the_request_span_is_named_after_the_route() {
     // The request span ends with the response body.
     drop((res, fallback));
 
+    // sqlx-sqlite hands each command a clone of the current span (here the
+    // handler span) for its worker thread, which drops it only after
+    // replying. A child span keeps its parent open, so the request span can
+    // close, and be exported, after the response is gone.
+    crate::testing::eventually("the request span to be exported", || async {
+        exporter
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .any(|span| span.name == "GET /{cache}/nix-cache-info")
+    })
+    .await;
     let spans = exporter.get_finished_spans().unwrap();
     let request = spans
         .iter()
