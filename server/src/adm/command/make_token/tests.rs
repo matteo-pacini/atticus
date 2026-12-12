@@ -20,7 +20,9 @@ use attic_server::access::Token;
 use attic_server::config::Config;
 use attic_server::database::migration::Migrator;
 use attic_server::database::registry;
-use attic_server::testing::{TestServer, fake_nar_info};
+use attic_server::testing::{
+    TEST_DATABASE_ACQUIRE_TIMEOUT, TEST_DATABASE_BUSY_TIMEOUT, TestServer, fake_nar_info,
+};
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
 
@@ -218,7 +220,8 @@ fn dumped_claims_show_the_jti() {
     assert_eq!(claims["sub"], "alice");
 }
 
-/// Loads a config whose database is at `url`.
+/// Loads a config whose database is at `url`, with
+/// [`TEST_DATABASE_ACQUIRE_TIMEOUT`].
 async fn config(url: &str) -> Config {
     let file = std::env::temp_dir().join(format!(
         "atticusadm-make-token-{}-{}.toml",
@@ -252,15 +255,18 @@ async fn config(url: &str) -> Config {
         ),
     )
     .unwrap();
-    let config = attic_server::config::load_config(Some(&file), false).await;
+    let mut config = attic_server::config::load_config(Some(&file), false)
+        .await
+        .unwrap();
     std::fs::remove_file(&file).unwrap();
-    config.unwrap()
+    config.database.acquire_timeout = TEST_DATABASE_ACQUIRE_TIMEOUT;
+    config
 }
 
 /// A SQLite database migrated up to all but the last `pending` migrations.
 async fn database(pending: u32) -> (TempDb, DatabaseConnection) {
     let file = TempDb::new();
-    let db = sqlite_connection(&file, std::time::Duration::from_secs(5)).await;
+    let db = sqlite_connection(&file, TEST_DATABASE_BUSY_TIMEOUT).await;
     let steps = Migrator::migrations().len() as u32 - pending;
     Migrator::up(&db, Some(steps)).await.unwrap();
     (file, db)

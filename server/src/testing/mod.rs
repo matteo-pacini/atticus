@@ -83,12 +83,12 @@ pub const TEST_HOST: &str = "localhost";
 /// setup and the pragmas in `connect_database`) needs CPU and disk time. On
 /// a heavily loaded machine that can take longer than 30 s, and the test
 /// then fails with "pool timed out while waiting for an open connection".
-pub(crate) const TEST_DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const TEST_DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long the crate's own tests let SQLite wait for a lock, instead of
-/// the server's 5 s, for the same reason. `connect_database` applies it.
-#[cfg(test)]
-pub(crate) const TEST_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long tests let SQLite wait for a lock, instead of the server's 5 s,
+/// for the same reason. `connect_database` applies it in the crate's own
+/// tests.
+pub const TEST_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Opens a connection to the database at `url`, outside any server, with
 /// [`TEST_DATABASE_ACQUIRE_TIMEOUT`].
