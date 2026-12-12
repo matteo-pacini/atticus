@@ -201,7 +201,8 @@ async fn upload_download_delete_round_trip() {
         e.to_string(),
         ServerError::from(ErrorKind::IncompleteNar).to_string()
     );
-    assert_storage_error(b.delete_file_db(&file).await);
+    // Deleting a file that is already gone succeeds, as on S3.
+    b.delete_file_db(&file).await.unwrap();
 }
 
 #[tokio::test]
@@ -213,7 +214,7 @@ async fn delete_file_by_name() {
 
     b.delete_file("named".to_owned()).await.unwrap();
     assert!(!tmp.path().join("n/na/named").exists());
-    assert_storage_error(b.delete_file("named".to_owned()).await);
+    b.delete_file("named".to_owned()).await.unwrap();
 }
 
 #[tokio::test]

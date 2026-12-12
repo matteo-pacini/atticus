@@ -180,6 +180,15 @@ impl LocalBackend {
     }
 }
 
+/// Deletes the file at `path`. A file that is already gone counts as
+/// deleted, as with S3's `DeleteObject`.
+async fn remove_file(path: &Path) -> ServerResult<()> {
+    match fs::remove_file(path).await {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(ServerError::storage_error(e)),
+        _ => Ok(()),
+    }
+}
+
 impl StorageBackend for LocalBackend {
     async fn upload_file(
         &self,
@@ -212,11 +221,7 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn delete_file(&self, name: String) -> ServerResult<()> {
-        fs::remove_file(self.get_path(&name)?)
-            .await
-            .map_err(ServerError::storage_error)?;
-
-        Ok(())
+        remove_file(&self.get_path(&name)?).await
     }
 
     async fn delete_file_db(&self, file: &RemoteFile) -> ServerResult<()> {
@@ -229,11 +234,7 @@ impl StorageBackend for LocalBackend {
             .into());
         };
 
-        fs::remove_file(self.get_path(&file.name)?)
-            .await
-            .map_err(ServerError::storage_error)?;
-
-        Ok(())
+        remove_file(&self.get_path(&file.name)?).await
     }
 
     async fn download_file_db(
