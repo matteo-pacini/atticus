@@ -114,3 +114,33 @@ async fn object_with_invalid_nar_is_missing() {
 
     assert_eq!(missing_sorted(&server, "demo", &[PRESENT]).await, [PRESENT]);
 }
+
+/// More hashes than SQLite binds in one statement (32766), which still fit
+/// in the default 2 MiB request body.
+#[tokio::test]
+async fn more_hashes_than_sqlite_variables() {
+    const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    const COUNT: usize = 33_000;
+
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    server.upload("demo", b"contents", PRESENT).await;
+
+    // Distinct valid hashes: the index in Nix base32, padded to 32 digits.
+    let absent: Vec<String> = (0..COUNT)
+        .map(|mut i| {
+            let mut hash = [b'0'; 32];
+            for digit in hash.iter_mut().rev() {
+                *digit = ALPHABET[i % 32];
+                i /= 32;
+            }
+            String::from_utf8(hash.to_vec()).unwrap()
+        })
+        .collect();
+    let mut hashes: Vec<&str> = absent.iter().map(String::as_str).collect();
+    hashes.push(PRESENT);
+
+    let missing = missing_sorted(&server, "demo", &hashes).await;
+    assert_eq!(missing.len(), COUNT);
+    assert!(!missing.iter().any(|h| h == PRESENT));
+}
