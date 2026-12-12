@@ -22,6 +22,8 @@ use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::issued_token::{self, Entity as IssuedToken};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
+use crate::database::entity::pin::{self, Entity as Pin};
+use crate::database::entity::pin_object::{self, Entity as PinObject};
 use crate::database::entity::token_revocation::{self, Entity as TokenRevocation, RevocationScope};
 use crate::database::entity::token_revocation_state::{self, Entity as TokenRevocationState};
 use crate::narinfo::Compression;
@@ -201,6 +203,9 @@ async fn lookup_indexes_exist() {
         ("token_revocation", "idx-token-revocation-expires-at"),
         ("issued_token", "idx-issued-token-sub"),
         ("issued_token", "idx-issued-token-expires-at"),
+        ("pin", "idx-pin-cache-name"),
+        ("pin_object", "idx-pin-object-pin"),
+        ("pin_object", "idx-pin-object-cache-hash"),
     ];
     let mut missing = Vec::new();
     for (table, name) in expected {
@@ -481,6 +486,25 @@ async fn migrations_on_empty_database_match_the_entities() {
     .insert(&db)
     .await
     .unwrap();
+    let pin = pin::ActiveModel {
+        cache_id: Set(cache.id),
+        name: Set("keep".to_string()),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[0].to_string()),
+        store_path: Set(format!("/nix/store/{}-demo", LEGACY_STORE_PATH_HASHES[0])),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let pin_object = pin_object::ActiveModel {
+        pin_id: Set(pin.id),
+        cache_id: Set(cache.id),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[0].to_string()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
 
     assert_eq!(Cache::find().all(&db).await.unwrap(), vec![cache]);
     assert_eq!(Nar::find().all(&db).await.unwrap(), vec![nar]);
@@ -511,6 +535,100 @@ async fn migrations_on_empty_database_match_the_entities() {
         vec![revocation]
     );
     assert_eq!(IssuedToken::find().all(&db).await.unwrap(), vec![issued]);
+    assert_eq!(Pin::find().all(&db).await.unwrap(), vec![pin]);
+    assert_eq!(PinObject::find().all(&db).await.unwrap(), vec![pin_object]);
+}
+
+/// Inserts a cache, and a pin `name` in it that keeps one object.
+async fn insert_pin(db: &DatabaseConnection, cache: &str, name: &str) -> pin::Model {
+    let cache_id = match Cache::find()
+        .filter(cache::Column::Name.eq(cache))
+        .one(db)
+        .await
+        .unwrap()
+    {
+        Some(cache) => cache.id,
+        None => {
+            cache::ActiveModel {
+                name: Set(cache.to_string()),
+                keypair: Set("keypair".to_string()),
+                is_public: Set(false),
+                store_dir: Set("/nix/store".to_string()),
+                priority: Set(41),
+                upstream_cache_key_names: Set(DbJson(Vec::new())),
+                created_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap()
+            .id
+        }
+    };
+
+    let pin = pin::ActiveModel {
+        cache_id: Set(cache_id),
+        name: Set(name.to_string()),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[0].to_string()),
+        store_path: Set(format!("/nix/store/{}-demo", LEGACY_STORE_PATH_HASHES[0])),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    pin_object::ActiveModel {
+        pin_id: Set(pin.id),
+        cache_id: Set(cache_id),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[0].to_string()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    pin
+}
+
+#[tokio::test]
+async fn pin_names_are_unique_per_cache() {
+    let db = migrated_db().await;
+    insert_pin(&db, "a", "keep").await;
+    insert_pin(&db, "a", "other").await;
+    insert_pin(&db, "b", "keep").await;
+
+    let duplicate = pin::ActiveModel {
+        cache_id: Set(1),
+        name: Set("keep".to_string()),
+        store_path_hash: Set(LEGACY_STORE_PATH_HASHES[1].to_string()),
+        store_path: Set(format!("/nix/store/{}-demo", LEGACY_STORE_PATH_HASHES[1])),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await;
+    assert!(duplicate.is_err());
+    assert_eq!(Pin::find().count(&db).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn pins_go_with_their_cache_and_pin_objects_with_their_pin() {
+    let db = migrated_db().await;
+    let keep = insert_pin(&db, "a", "keep").await;
+    insert_pin(&db, "a", "other").await;
+    insert_pin(&db, "b", "keep").await;
+
+    Pin::delete_by_id(keep.id).exec(&db).await.unwrap();
+    assert_eq!(Pin::find().count(&db).await.unwrap(), 2);
+    assert_eq!(PinObject::find().count(&db).await.unwrap(), 2);
+
+    Cache::delete_many()
+        .filter(cache::Column::Name.eq("a"))
+        .exec(&db)
+        .await
+        .unwrap();
+    let pins = Pin::find().all(&db).await.unwrap();
+    assert_eq!(pins.len(), 1);
+    let objects = PinObject::find().all(&db).await.unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].pin_id, pins[0].id);
 }
 
 #[tokio::test]
@@ -793,11 +911,17 @@ async fn down_rolls_back_until_the_first_irreversible_migration() {
     .await;
 
     // The migrations after the last irreversible one are reversible.
-    <Migrator as MigratorTrait>::down(&db, Some(5))
+    <Migrator as MigratorTrait>::down(&db, Some(6))
         .await
         .unwrap();
-    assert_eq!(applied_names(&db).await, all[..all.len() - 5]);
+    assert_eq!(applied_names(&db).await, all[..all.len() - 6]);
     assert!(index_names(&db, "issued_token").await.is_empty());
+    for table in ["pin", "pin_object"] {
+        assert!(
+            column_names(&db, table).await.is_empty(),
+            "{table} was not dropped"
+        );
+    }
     assert!(
         !index_names(&db, "token_revocation")
             .await

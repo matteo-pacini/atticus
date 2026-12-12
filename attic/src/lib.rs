@@ -26,6 +26,7 @@ pub mod io;
 pub mod mime;
 pub mod netrc;
 pub mod nix_store;
+pub mod pin;
 pub mod signing;
 #[cfg(all(target_family = "unix", feature = "tokio"))]
 pub mod testing;

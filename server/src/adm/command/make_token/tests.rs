@@ -356,7 +356,7 @@ async fn without_a_database_no_token_is_returned() {
 
 #[tokio::test]
 async fn with_pending_migrations_no_token_is_returned() {
-    let (file, db) = database(1).await;
+    let (file, db) = database(2).await;
 
     let error = make(&args_with(&[]), &config(&file.url()).await)
         .await
@@ -368,7 +368,7 @@ async fn with_pending_migrations_no_token_is_returned() {
         ),
         "{error:?}"
     );
-    // The registry table itself is the pending migration.
+    // The registry table is created by one of the pending migrations.
     assert!(registry::find(&db, None, None).await.is_err());
 }
 

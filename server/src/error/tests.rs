@@ -68,6 +68,12 @@ async fn test_status_and_body_per_kind() {
             "The requested object does not exist.",
         ),
         (
+            ErrorKind::NoSuchPin,
+            404,
+            "NoSuchPin",
+            "The requested pin does not exist.",
+        ),
+        (
             ErrorKind::InvalidCompressionType {
                 name: "gzip".to_string(),
             },
@@ -131,6 +137,7 @@ async fn test_existence_is_masked_without_discovery_permission() {
     let masked = vec![
         ErrorKind::NoSuchCache,
         ErrorKind::NoSuchObject,
+        ErrorKind::NoSuchPin,
         ErrorKind::AccessError(AccessError::PermissionDenied),
         ErrorKind::AccessError(AccessError::NoDiscoveryPermission),
     ];

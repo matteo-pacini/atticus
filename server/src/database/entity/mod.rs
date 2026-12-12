@@ -8,6 +8,8 @@ pub mod chunkref;
 pub mod issued_token;
 pub mod nar;
 pub mod object;
+pub mod pin;
+pub mod pin_object;
 pub mod token_revocation;
 pub mod token_revocation_state;
 

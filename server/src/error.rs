@@ -55,6 +55,9 @@ pub enum ErrorKind {
     /// The requested object does not exist.
     NoSuchObject,
 
+    /// The requested pin does not exist.
+    NoSuchPin,
+
     /// Invalid compression type "{name}".
     InvalidCompressionType { name: String },
 
@@ -194,6 +197,7 @@ impl ErrorKind {
             Self::InternalServerError => "InternalServerError",
 
             Self::NoSuchObject => "NoSuchObject",
+            Self::NoSuchPin => "NoSuchPin",
             Self::NoSuchCache => "NoSuchCache",
             Self::CacheAlreadyExists => "CacheAlreadyExists",
             Self::InvalidCompressionType { .. } => "InvalidCompressionType",
@@ -213,6 +217,7 @@ impl ErrorKind {
         match self {
             Self::NoSuchCache => Self::Unauthorized,
             Self::NoSuchObject => Self::Unauthorized,
+            Self::NoSuchPin => Self::Unauthorized,
             Self::AccessError(_) => Self::Unauthorized,
 
             _ => self,
@@ -255,6 +260,7 @@ impl ErrorKind {
             Self::AccessError(_) => StatusCode::FORBIDDEN,
             Self::NoSuchCache => StatusCode::NOT_FOUND,
             Self::NoSuchObject => StatusCode::NOT_FOUND,
+            Self::NoSuchPin => StatusCode::NOT_FOUND,
             Self::CacheAlreadyExists => StatusCode::BAD_REQUEST,
             Self::IncompleteNar => StatusCode::SERVICE_UNAVAILABLE,
             Self::ManifestSerializationError(_) => StatusCode::BAD_REQUEST,

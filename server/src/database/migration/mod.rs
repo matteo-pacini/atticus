@@ -22,6 +22,7 @@ mod m20261206_000001_restore_nar_nar_hash_index;
 mod m20261210_000001_add_hash_state_indexes;
 mod m20261210_000002_add_token_revocation_tables;
 mod m20261210_000003_add_issued_token_table;
+mod m20261210_000004_add_pin_table;
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000001_add_hash_state_indexes::Migration),
             Box::new(m20261210_000002_add_token_revocation_tables::Migration),
             Box::new(m20261210_000003_add_issued_token_table::Migration),
+            Box::new(m20261210_000004_add_pin_table::Migration),
         ]
     }
 }

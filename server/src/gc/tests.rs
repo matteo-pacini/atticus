@@ -4,13 +4,15 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    reap_deleted_chunks, run_garbage_collection, run_garbage_collection_once,
-    run_reap_orphan_chunks, run_reap_orphan_nars, run_time_based_garbage_collection,
+    delete_expired_objects, reap_deleted_chunks, run_garbage_collection,
+    run_garbage_collection_once, run_reap_orphan_chunks, run_reap_orphan_nars,
+    run_time_based_garbage_collection,
 };
 use crate::database::AtticDatabase;
 use crate::database::entity::Json as DbJson;
@@ -19,6 +21,7 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::Entity as ChunkRef;
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
+use crate::database::entity::{pin, pin_object};
 use crate::narinfo::Compression;
 use crate::storage::{HttpRemoteFile, RemoteFile};
 use crate::testing::{TestServer, eventually};
@@ -868,4 +871,198 @@ async fn gc_runs_alongside_api_writes_without_lock_conflicts() {
     let (gc, _) = tokio::join!(gc, creates);
     gc.unwrap();
     assert_eq!(object_hashes(&server).await, Vec::<String>::new());
+}
+
+/// A valid store path hash made of one repeated character.
+fn hash(c: char) -> String {
+    c.to_string().repeat(32)
+}
+
+/// Adds a pin to a cache that keeps the objects with the hashes `kept`.
+async fn add_pin(server: &TestServer, cache_id: i64, name: &str, kept: &[char]) -> i64 {
+    let pin = pin::ActiveModel {
+        cache_id: Set(cache_id),
+        name: Set(name.to_string()),
+        store_path_hash: Set(hash(kept[0])),
+        store_path: Set(format!("/nix/store/{}-{}", hash(kept[0]), kept[0])),
+        ..Default::default()
+    }
+    .insert(server.db())
+    .await
+    .unwrap();
+
+    for c in kept {
+        pin_object::ActiveModel {
+            pin_id: Set(pin.id),
+            cache_id: Set(cache_id),
+            store_path_hash: Set(hash(*c)),
+            ..Default::default()
+        }
+        .insert(server.db())
+        .await
+        .unwrap();
+    }
+
+    pin.id
+}
+
+/// Returns the hashes of the objects left in a cache, sorted.
+async fn remaining(server: &TestServer, cache_id: i64) -> Vec<String> {
+    Object::find()
+        .filter(object::Column::CacheId.eq(cache_id))
+        .order_by_asc(object::Column::StorePathHash)
+        .all(server.db())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.store_path_hash)
+        .collect()
+}
+
+/// Seeds caches `a` and `b`, both with a one-day retention period and sharing
+/// one NAR. `a` holds objects `0` to `3` created two days ago and a fresh
+/// object `4`, and a pin keeps `0`, `1` and `4`; `b` holds objects `0` and
+/// `1` created two days ago. Returns `a`, `b`, the NAR and a cutoff one day
+/// ago.
+async fn seed_pin_fixture(
+    server: &TestServer,
+) -> (cache::Model, cache::Model, nar::Model, DateTime<Utc>) {
+    let a = seed_cache_with_retention(server, "a", Some(DAY)).await;
+    let b = seed_cache_with_retention(server, "b", Some(DAY)).await;
+    let nar = server.seed_nar(|_| {}).await;
+    let old = ChronoDuration::days(2);
+    for (cache, c, created) in [
+        (&a, '0', old),
+        (&a, '1', old),
+        (&a, '2', old),
+        (&a, '3', old),
+        (&a, '4', ChronoDuration::zero()),
+        (&b, '0', old),
+        (&b, '1', old),
+    ] {
+        seed_aged_object(server, cache, &nar, &hash(c), created, None).await;
+    }
+    add_pin(server, a.id, "keep", &['0', '1', '4']).await;
+
+    (a, b, nar, Utc::now() - ChronoDuration::days(1))
+}
+
+#[tokio::test]
+async fn pinned_objects_are_kept() {
+    let server = TestServer::new().await;
+    let (a, _, _, cutoff) = seed_pin_fixture(&server).await;
+
+    // `4` is pinned but not expired, so it is not counted as kept by the pin.
+    assert_eq!(
+        delete_expired_objects(server.db(), a.id, cutoff)
+            .await
+            .unwrap(),
+        (2, 2)
+    );
+    assert_eq!(
+        remaining(&server, a.id).await,
+        [hash('0'), hash('1'), hash('4')]
+    );
+}
+
+#[tokio::test]
+async fn pins_keep_objects_of_their_own_cache_only() {
+    let server = TestServer::new().await;
+    let (a, b, _, cutoff) = seed_pin_fixture(&server).await;
+
+    assert_eq!(
+        delete_expired_objects(server.db(), b.id, cutoff)
+            .await
+            .unwrap(),
+        (2, 0)
+    );
+    assert!(remaining(&server, b.id).await.is_empty());
+    assert_eq!(remaining(&server, a.id).await.len(), 5);
+}
+
+#[tokio::test]
+async fn pins_of_a_soft_deleted_cache_keep_nothing() {
+    let server = TestServer::new().await;
+    let (a, _, _, cutoff) = seed_pin_fixture(&server).await;
+    cache::ActiveModel {
+        id: Set(a.id),
+        deleted_at: Set(Some(Utc::now())),
+        ..Default::default()
+    }
+    .update(server.db())
+    .await
+    .unwrap();
+
+    assert_eq!(
+        delete_expired_objects(server.db(), a.id, cutoff)
+            .await
+            .unwrap(),
+        (4, 0)
+    );
+    assert_eq!(remaining(&server, a.id).await, [hash('4')]);
+}
+
+#[tokio::test]
+async fn unpinned_objects_are_collected() {
+    let server = TestServer::new().await;
+    let (a, _, _, cutoff) = seed_pin_fixture(&server).await;
+    pin::Entity::delete_many().exec(server.db()).await.unwrap();
+
+    assert_eq!(
+        delete_expired_objects(server.db(), a.id, cutoff)
+            .await
+            .unwrap(),
+        (4, 0)
+    );
+    assert_eq!(remaining(&server, a.id).await, [hash('4')]);
+}
+
+#[tokio::test]
+async fn objects_kept_by_two_pins_are_kept_while_either_remains() {
+    let server = TestServer::new().await;
+    let (a, _, _, cutoff) = seed_pin_fixture(&server).await;
+    let second = add_pin(&server, a.id, "also", &['1', '2']).await;
+
+    assert_eq!(
+        delete_expired_objects(server.db(), a.id, cutoff)
+            .await
+            .unwrap(),
+        (1, 3)
+    );
+    assert_eq!(
+        remaining(&server, a.id).await,
+        [hash('0'), hash('1'), hash('2'), hash('4')]
+    );
+
+    pin::Entity::delete_by_id(second)
+        .exec(server.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_expired_objects(server.db(), a.id, cutoff)
+            .await
+            .unwrap(),
+        (1, 2)
+    );
+    assert_eq!(
+        remaining(&server, a.id).await,
+        [hash('0'), hash('1'), hash('4')]
+    );
+}
+
+/// A full pass keeps the pinned objects and the NAR behind them, and
+/// collects the expired objects no pin keeps, in every cache.
+#[tokio::test]
+async fn full_pass_keeps_pinned_objects() {
+    let server = TestServer::new().await;
+    let (a, b, nar, _) = seed_pin_fixture(&server).await;
+
+    run_full_pass(&server).await;
+
+    assert_eq!(
+        remaining(&server, a.id).await,
+        [hash('0'), hash('1'), hash('4')]
+    );
+    assert!(remaining(&server, b.id).await.is_empty());
+    assert_eq!(nar_ids(&server).await, [nar.id]);
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use sea_orm::ActiveValue::Set;
@@ -238,4 +240,166 @@ async fn nar_with_first_chunk_missing_from_storage_is_unavailable() {
     let body = body_string(res).await;
     assert!(body.contains("IncompleteNar"), "{body}");
     assert!(!body.contains("chunk0"), "{body}");
+}
+
+/// Sends a request to the pins API, with `store_path` as the JSON body if
+/// given, and returns the status and the `error` field of an error body.
+async fn pins_request(
+    server: &TestServer,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    store_path: Option<&str>,
+) -> (StatusCode, Option<String>) {
+    let req = TestServer::req(method, uri, token);
+    let req = match store_path {
+        Some(path) => req
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(path).unwrap())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+
+    let res = server.send(req).await;
+    let status = res.status();
+    let body = body_bytes(res).await;
+    let error = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|body| body.get("error")?.as_str().map(str::to_string));
+    (status, error)
+}
+
+/// Pin, read, re-point and unpin through the HTTP API, with the permission
+/// each step needs.
+#[tokio::test]
+async fn pins_round_trip() {
+    const OTHER_HASH: &str = "1n58xw4373jp0ljirf06d8077j15pc4j";
+    let path = format!("/nix/store/{STORE_PATH_HASH}-test");
+    let other_path = format!("/nix/store/{OTHER_HASH}-test");
+
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    server.upload("demo", b"contents", STORE_PATH_HASH).await;
+    server.upload("demo", b"other contents", OTHER_HASH).await;
+
+    let pusher = server.token("demo", |p| p.push = true);
+    let deleter = server.token("demo", |p| {
+        p.push = true;
+        p.delete = true;
+    });
+    let pin = "/_api/v1/pins/demo/keep";
+    let send = |method, uri, token, body| pins_request(&server, method, uri, Some(token), body);
+
+    assert_eq!(
+        send(Method::PUT, pin, &pusher, Some(&path)).await,
+        (StatusCode::OK, None)
+    );
+
+    let res = server.get("/_api/v1/pins/demo", Some(&pusher)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        body_json::<BTreeMap<String, String>>(res).await,
+        BTreeMap::from([("keep".to_string(), path.clone())])
+    );
+
+    let res = server.get(pin, Some(&pusher)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json::<String>(res).await, path);
+
+    assert_eq!(
+        send(Method::GET, "/_api/v1/pins/demo/missing", &pusher, None).await,
+        (StatusCode::NOT_FOUND, Some("NoSuchPin".to_string()))
+    );
+
+    // Re-pinning the same path needs only push; moving the pin needs delete.
+    assert_eq!(
+        send(Method::PUT, pin, &pusher, Some(&path)).await,
+        (StatusCode::OK, None)
+    );
+    assert_eq!(
+        send(Method::PUT, pin, &pusher, Some(&other_path)).await,
+        (StatusCode::FORBIDDEN, Some("AccessError".to_string()))
+    );
+    assert_eq!(
+        body_json::<String>(server.get(pin, Some(&pusher)).await).await,
+        path
+    );
+    assert_eq!(
+        send(Method::PUT, pin, &deleter, Some(&other_path)).await,
+        (StatusCode::OK, None)
+    );
+    assert_eq!(
+        body_json::<String>(server.get(pin, Some(&pusher)).await).await,
+        other_path
+    );
+
+    assert_eq!(
+        send(Method::DELETE, pin, &pusher, None).await,
+        (StatusCode::FORBIDDEN, Some("AccessError".to_string()))
+    );
+    assert_eq!(
+        send(Method::DELETE, pin, &deleter, None).await,
+        (StatusCode::OK, None)
+    );
+    assert_eq!(
+        send(Method::GET, pin, &pusher, None).await,
+        (StatusCode::NOT_FOUND, Some("NoSuchPin".to_string()))
+    );
+    assert_eq!(
+        send(Method::DELETE, pin, &deleter, None).await,
+        (StatusCode::OK, None)
+    );
+}
+
+/// Pull alone, as an anonymous user of a public cache has, gives no access
+/// to pins; an anonymous user of a private cache does not learn it exists.
+#[tokio::test]
+async fn pins_need_push() {
+    let server = TestServer::new().await;
+    for (cache, is_public) in [("private", false), ("public", true)] {
+        server.create_cache(cache, is_public).await;
+        server.upload(cache, b"contents", STORE_PATH_HASH).await;
+        let path = format!("/nix/store/{STORE_PATH_HASH}-test");
+        let list = format!("/_api/v1/pins/{cache}");
+        let pin = format!("/_api/v1/pins/{cache}/keep");
+
+        let pusher = server.token(cache, |p| p.push = true);
+        let (status, _) =
+            pins_request(&server, Method::PUT, &pin, Some(&pusher), Some(&path)).await;
+        assert_eq!(status, StatusCode::OK, "{cache}");
+
+        let puller = server.token(cache, |p| p.pull = true);
+        let anonymous = if is_public {
+            (StatusCode::FORBIDDEN, Some("AccessError".to_string()))
+        } else {
+            (StatusCode::UNAUTHORIZED, Some("Unauthorized".to_string()))
+        };
+        for (token, expected) in [
+            (
+                Some(puller.as_str()),
+                (StatusCode::FORBIDDEN, Some("AccessError".to_string())),
+            ),
+            (None, anonymous),
+        ] {
+            for (method, uri, body) in [
+                (Method::GET, &list, None),
+                (Method::GET, &pin, None),
+                (Method::PUT, &pin, Some(path.as_str())),
+                (Method::DELETE, &pin, None),
+            ] {
+                assert_eq!(
+                    pins_request(&server, method.clone(), uri, token, body).await,
+                    expected,
+                    "{method} {uri} with token {token:?}"
+                );
+            }
+        }
+
+        let res = server.get(&pin, Some(&pusher)).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "{cache}: the pin is still there"
+        );
+    }
 }
