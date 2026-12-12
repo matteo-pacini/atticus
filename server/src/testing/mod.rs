@@ -17,10 +17,10 @@
 //!   connection from a [`Config`] would see a different, empty database: use
 //!   [`TestServerBuilder::file_db`] for that.
 //! - The token revocation list is loaded once, when the server is built, and
-//!   never refreshed. A test in the server crate that changes revocations
-//!   must call `refresh_revocations` on [`TestServer::state`] before sending
-//!   requests. The server treats every token as anonymous once the list has
-//!   not been confirmed current for longer than
+//!   never refreshed. A test that changes revocations must call
+//!   [`TestServer::refresh_revocations`] before sending requests. The server
+//!   treats every token as anonymous once the list has not been confirmed
+//!   current for longer than
 //!   `access::revocation::MAX_STALENESS`, so a test must finish sooner.
 //! - Some cleanup (NAR and chunk `holders_count` decrements, aborted-upload
 //!   cleanup) runs in detached tasks after a response is sent. Use
@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -49,7 +49,9 @@ use tempfile::TempDir;
 use toml::{Table, Value};
 use uuid::Uuid;
 
-use crate::access::{CachePermission, RS256KeyPair, SigningKey, Token};
+use crate::access::{
+    CachePermission, JWTClaims, MACLike, RS256KeyPair, SigningKey, Token, UnixTimeStamp,
+};
 use crate::cache_keyring::CacheKeyring;
 use crate::config::{Config, JWTSigningConfig};
 use crate::database::entity::Json as DbJson;
@@ -59,6 +61,8 @@ use crate::database::entity::chunkref;
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object;
 use crate::database::migration::{Migrator, MigratorTrait};
+use crate::database::revocation::{self, Revocation, RevocationTarget};
+use crate::error::ServerResult;
 use crate::storage::{LocalRemoteFile, RemoteFile};
 use crate::{State, StateInner, build_router};
 use attic::cache::CacheNamePattern;
@@ -146,6 +150,7 @@ pub struct TestServerBuilder {
     overlay: String,
     signing: Signing,
     file_db: bool,
+    load_revocations: bool,
 }
 
 impl TestServerBuilder {
@@ -178,8 +183,17 @@ impl TestServerBuilder {
         self
     }
 
-    /// Builds the server, runs all migrations and loads the token revocation
-    /// list once.
+    /// Leaves the token revocation list unloaded, as on a server whose
+    /// startup load failed. Every token is then treated as anonymous until
+    /// [`TestServer::refresh_revocations`] succeeds.
+    pub fn without_revocation_list(mut self) -> Self {
+        self.load_revocations = false;
+        self
+    }
+
+    /// Builds the server, runs all migrations and, unless
+    /// [`Self::without_revocation_list`] was called, loads the token
+    /// revocation list once.
     ///
     /// Panics on any configuration, database or storage error.
     pub async fn build(self) -> TestServer {
@@ -242,10 +256,12 @@ impl TestServerBuilder {
         let state = StateInner::new(config, keyring.map(Arc::new)).await;
         let db = state.database().await.expect("failed to open database");
         Migrator::up(db, None).await.expect("migrations failed");
-        state
-            .refresh_revocations()
-            .await
-            .expect("failed to load the revocation list");
+        if self.load_revocations {
+            state
+                .refresh_revocations()
+                .await
+                .expect("failed to load the revocation list");
+        }
         state.storage().await.expect("failed to open storage");
         let router = build_router(state.clone());
 
@@ -289,6 +305,7 @@ impl TestServer {
             overlay: String::new(),
             signing: Signing::Hs256,
             file_db: false,
+            load_revocations: true,
         }
     }
 
@@ -367,13 +384,15 @@ impl TestServer {
     /// Mints a token exactly as described by `spec`, signed with the server's
     /// key (with the private key for [`Signing::Rs256VerifyOnly`]).
     ///
-    /// Its `nbf` claim is the current time.
+    /// Its `iat` and `nbf` claims are the current time, or
+    /// [`TokenSpec::not_before`] if set. A token with `not_before` set can
+    /// only be minted on an HS256 server; see [`Self::sign_claims`].
     pub fn token_with(&self, spec: TokenSpec) -> String {
-        let mut token = Token::new(spec.sub, &spec.expires_at);
-        for (pattern, permission) in spec.permissions {
-            let pattern = CacheNamePattern::new(pattern).expect("invalid cache name pattern");
-            *token.get_or_insert_permission_mut(pattern) = permission;
+        if spec.not_before.is_some() {
+            return self.sign_claims(self.claims(spec));
         }
+
+        let token = spec_token(&spec);
 
         let signer = match self.signing {
             Signing::Rs256VerifyOnly => SigningKey::Rs256(Box::new(rs256_keypair().clone())),
@@ -388,6 +407,77 @@ impl TestServer {
         token
             .encode(&signer, &spec.issuer, &spec.audiences)
             .expect("failed to encode token")
+    }
+
+    /// Returns the claims of the token that [`Self::token_with`] mints for
+    /// `spec`, for a test to edit and sign with [`Self::sign_claims`].
+    pub fn claims(&self, spec: TokenSpec) -> JWTClaims<serde_json::Value> {
+        let token = spec_token(&spec);
+        let claims = serde_json::to_value(token.opaque_claims()).unwrap();
+        let mut claims: JWTClaims<serde_json::Value> =
+            serde_json::from_value(claims).expect("token claims must round-trip through JSON");
+
+        if let Some(issuer) = spec.issuer {
+            claims = claims.with_issuer(issuer);
+        }
+        if let Some(audiences) = spec.audiences {
+            claims = claims.with_audiences(audiences);
+        }
+        if let Some(not_before) = spec.not_before {
+            let not_before = UnixTimeStamp::from_secs(
+                not_before
+                    .timestamp()
+                    .try_into()
+                    .expect("not_before is before the epoch"),
+            );
+            claims.issued_at = Some(not_before);
+            claims.invalid_before = Some(not_before);
+        }
+        claims
+    }
+
+    /// Signs arbitrary claims with the server's HS256 key.
+    ///
+    /// Panics unless the server uses [`Signing::Hs256`].
+    pub fn sign_claims(&self, claims: JWTClaims<serde_json::Value>) -> String {
+        let Some(SigningKey::Hs256(key)) = self.config().jwt.signing_config.signer() else {
+            panic!("sign_claims supports only HS256 servers");
+        };
+        key.authenticate(claims).expect("failed to sign claims")
+    }
+
+    /// Records a revocation as `atticusadm revoke-token` does, without
+    /// waiting for the cutoff second to begin.
+    ///
+    /// The server applies it only after [`Self::refresh_revocations`].
+    pub async fn revoke(&self, revocation: Revocation) {
+        revocation::revoke(self.db(), &revocation, None, Utc::now())
+            .await
+            .expect("failed to record the revocation");
+    }
+
+    /// Deletes a revocation as `atticusadm unrevoke-token` does.
+    ///
+    /// Returns whether the target was revoked. The server applies it only
+    /// after [`Self::refresh_revocations`].
+    pub async fn unrevoke(&self, target: RevocationTarget) -> bool {
+        revocation::unrevoke(self.db(), &target)
+            .await
+            .expect("failed to delete the revocation")
+    }
+
+    /// Refreshes the server's token revocation list now, as its background
+    /// task does.
+    pub async fn refresh_revocations(&self) -> ServerResult<()> {
+        self.refresh_revocations_at(Instant::now()).await
+    }
+
+    /// Refreshes the server's token revocation list as if the time were `at`.
+    ///
+    /// Requests check the list at the real current time, so an `at` more than
+    /// `access::revocation::MAX_STALENESS` in the past leaves the list stale.
+    pub async fn refresh_revocations_at(&self, at: Instant) -> ServerResult<()> {
+        self.state.revocations.refresh(self.db(), at).await
     }
 
     /// Starts a request to `uri` with `Host: localhost` and, if given, a bearer
@@ -695,11 +785,14 @@ pub struct TokenSpec {
 
     /// Permissions per cache name pattern, in order.
     pub permissions: Vec<(String, CachePermission)>,
+
+    /// The `iat` and `nbf` claims, if not the current time.
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 impl Default for TokenSpec {
     /// Subject `tester`, expiring in one hour, no issuer, audiences or
-    /// permissions.
+    /// permissions, issued now.
     fn default() -> Self {
         Self {
             sub: "tester".to_string(),
@@ -707,6 +800,7 @@ impl Default for TokenSpec {
             issuer: None,
             audiences: None,
             permissions: vec![],
+            not_before: None,
         }
     }
 }
@@ -788,6 +882,17 @@ pub async fn body_json<T: DeserializeOwned>(res: Response<Body>) -> T {
             String::from_utf8_lossy(&bytes)
         )
     })
+}
+
+/// Builds the token for `spec`, without its issuer, audiences or
+/// `not_before`.
+fn spec_token(spec: &TokenSpec) -> Token {
+    let mut token = Token::new(spec.sub.clone(), &spec.expires_at);
+    for (pattern, permission) in &spec.permissions {
+        let pattern = CacheNamePattern::new(pattern.clone()).expect("invalid cache name pattern");
+        *token.get_or_insert_permission_mut(pattern) = permission.clone();
+    }
+    token
 }
 
 fn unique_hash() -> String {
