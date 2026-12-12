@@ -197,7 +197,8 @@ interval = "12 hours"
 # environment variable.
 #
 # Use at least 32 random bytes, e.g. `openssl rand -base64 32`. Shorter
-# secrets print a warning; trailing zero bytes do not count.
+# secrets print a warning; trailing zero bytes do not count. Secrets shorter
+# than 12 bytes are refused.
 token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 
 # JWT RS256 secret key
@@ -212,6 +213,7 @@ token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 # environment variable.
 #
 # Use a key of at least 3072 bits, e.g. `openssl genrsa -traditional 4096`.
-# Keys shorter than 2048 bits are deprecated and print a warning; keys
-# shorter than 1024 bits are refused.
+# Keys of 2048 to 3071 bits print a warning. Keys shorter than 2048 or
+# longer than 4096 bits, or with a public exponent other than 65537, are
+# refused.
 #token-rs256-secret-base64 = ""

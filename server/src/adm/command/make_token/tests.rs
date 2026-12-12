@@ -57,7 +57,7 @@ fn dummy_config() -> attic_server::config::Config {
         max-size = 16384
 
         [jwt.signing]
-        token-hs256-secret-base64 = "dGVzdC1zZWNyZXQ="
+        token-hs256-secret-base64 = "dGVzdC1zZWNyZXQta2V5"
         "#,
     )
     .unwrap()

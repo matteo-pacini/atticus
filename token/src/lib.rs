@@ -239,11 +239,26 @@ pub enum Error {
     /// The HS256 secret is empty
     EmptyHs256Secret,
 
-    /// The RS256 key is {bits} bits; keys shorter than 1024 bits are refused. Generate a new key, e.g. with `openssl genrsa -traditional 4096`. Replacing the key invalidates every token issued with the old one.
+    /// The HS256 secret is {len} bytes long; secrets shorter than 12 bytes are refused. Generate a new random secret, e.g. with `openssl rand -base64 32`. Replacing the secret invalidates every token issued with the old one.
+    ShortHs256Secret {
+        /// Length of the decoded secret in bytes.
+        len: usize,
+    },
+
+    /// The RS256 key is {bits} bits; keys shorter than 2048 bits are refused. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
     WeakRs256Key {
         /// Bit length of the RSA modulus.
         bits: usize,
     },
+
+    /// The RS256 key is {bits} bits; keys longer than 4096 bits are not supported. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
+    UnsupportedRs256KeySize {
+        /// Bit length of the RSA modulus.
+        bits: usize,
+    },
+
+    /// The RS256 key's public exponent is not 65537, the only one supported. Generate a new key, e.g. with `openssl genrsa -traditional 4096 | base64 -w0`. Replacing the key invalidates every token issued with the old one.
+    UnsupportedRs256Exponent,
 }
 
 /// The supported JWT signature types.
@@ -266,7 +281,8 @@ impl Token {
             accept_future: false,
             required_subject: None,
             required_key_id: None,
-            required_public_key: None,
+            required_signature_type: None,
+            required_content_type: None,
             required_nonce: None,
             allowed_issuers: maybe_bound_issuer
                 .as_ref()
@@ -480,13 +496,24 @@ impl CachePermission {
 
 impl StdError for Error {}
 
+/// The shortest HS256 secret accepted, in raw bytes.
+///
+/// jwt-simple refuses to sign or verify with a shorter key, but only when a
+/// token is used, not when the key is created. Checking it on decoding makes
+/// the server refuse such a secret at startup instead.
+const MIN_HS256_SECRET_LEN: usize = 12;
+
 /// Decodes a base64-encoded HS256 secret.
 ///
-/// Fails if the input is not valid base64 or decodes to an empty secret.
+/// Fails if the input is not valid base64, or decodes to an empty secret or
+/// one shorter than 12 bytes.
 pub fn decode_token_hs256_secret_base64(s: &str) -> Result<HS256Key> {
     let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
     if decoded.is_empty() {
         return Err(Error::EmptyHs256Secret);
+    }
+    if decoded.len() < MIN_HS256_SECRET_LEN {
+        return Err(Error::ShortHs256Secret { len: decoded.len() });
     }
     Ok(HS256Key::from_bytes(&decoded))
 }
@@ -494,6 +521,7 @@ pub fn decode_token_hs256_secret_base64(s: &str) -> Result<HS256Key> {
 pub fn decode_token_rs256_secret_base64(s: &str) -> Result<RS256KeyPair> {
     let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
     let secret = std::str::from_utf8(&decoded).map_err(Error::Utf8Error)?;
+    strength::check_rs256_pem(secret)?;
     let keypair = RS256KeyPair::from_pem(secret).map_err(Error::TokenError)?;
 
     Ok(keypair)
@@ -502,6 +530,7 @@ pub fn decode_token_rs256_secret_base64(s: &str) -> Result<RS256KeyPair> {
 pub fn decode_token_rs256_pubkey_base64(s: &str) -> Result<RS256PublicKey> {
     let decoded = BASE64_STANDARD.decode(s).map_err(Error::Base64Error)?;
     let pubkey = std::str::from_utf8(&decoded).map_err(Error::Utf8Error)?;
+    strength::check_rs256_pem(pubkey)?;
     let pubkey = RS256PublicKey::from_pem(pubkey).map_err(Error::TokenError)?;
 
     Ok(pubkey)

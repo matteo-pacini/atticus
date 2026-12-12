@@ -8,6 +8,10 @@
 #[cfg(test)]
 mod tests;
 
+use rsa::pkcs1::der::{Decode, pem};
+use rsa::pkcs1::{RsaPrivateKeyRef, RsaPublicKeyRef};
+use rsa::pkcs8::{PrivateKeyInfoRef, SubjectPublicKeyInfoRef};
+
 use crate::{Error, HS256Key, RS256KeyPair, RS256PublicKey, Result};
 
 /// Measured strength of a configured JWT key.
@@ -65,18 +69,18 @@ impl KeyStrength {
 /// that is accepted with a warning, and an error for a key that must be
 /// refused. The warning message has no "warning:" prefix.
 ///
-/// - RS256: below 1024 bits is an error; 1024 to 2047 bits warns that the
-///   key is insecure and will be refused in a future version; 2048 to 3071
-///   bits warns to use at least 3072 bits.
+/// - RS256: below 2048 or above 4096 bits is an error; 2048 to 3071 bits
+///   warns to use at least 3072 bits. [`check_rs256_pem`] also refuses a
+///   public exponent other than 65537, which this measure cannot see.
 /// - HS256: an effective length below 32 bytes warns that the secret will be
-///   refused in a future version.
+///   refused in a future version. [`crate::decode_token_hs256_secret_base64`]
+///   also refuses secrets shorter than 12 raw bytes.
 pub fn check_key_strength(strength: KeyStrength) -> Result<Option<String>> {
     match strength {
-        KeyStrength::Rs256 { bits } if bits < 1024 => Err(Error::WeakRs256Key { bits }),
-        KeyStrength::Rs256 { bits } if bits < 2048 => Ok(Some(format!(
-            "The RS256 key is {bits} bits, which is insecure. Keys shorter than 2048 bits \
-             will be refused in a future version. {RS256_ADVICE}"
-        ))),
+        KeyStrength::Rs256 { bits } if bits < MIN_RS256_BITS => Err(Error::WeakRs256Key { bits }),
+        KeyStrength::Rs256 { bits } if bits > MAX_RS256_BITS => {
+            Err(Error::UnsupportedRs256KeySize { bits })
+        }
         KeyStrength::Rs256 { bits } if bits < 3072 => Ok(Some(format!(
             "The RS256 key is {bits} bits. Use a key of at least 3072 bits. {RS256_ADVICE}"
         ))),
@@ -92,10 +96,83 @@ pub fn check_key_strength(strength: KeyStrength) -> Result<Option<String>> {
     }
 }
 
-/// What to do about a short RS256 key. Keep in step with the
-/// [`Error::WeakRs256Key`] message.
-const RS256_ADVICE: &str = "Generate a new key, e.g. with `openssl genrsa -traditional 4096`. \
+/// What to do about an unsuitable RS256 key. Keep in step with the messages
+/// of [`Error::WeakRs256Key`], [`Error::UnsupportedRs256KeySize`] and
+/// [`Error::UnsupportedRs256Exponent`].
+const RS256_ADVICE: &str = "Generate a new key, e.g. with \
+    `openssl genrsa -traditional 4096 | base64 -w0`. \
     Replacing the key invalidates every token issued with the old one.";
+
+/// The shortest RS256 modulus accepted, in bits.
+///
+/// This and [`MAX_RS256_BITS`] must not be looser than jwt-simple's own
+/// bounds, 2048 to 4096 bits, or its terser errors reach the user instead.
+const MIN_RS256_BITS: usize = 2048;
+
+/// The longest RS256 modulus accepted, in bits.
+const MAX_RS256_BITS: usize = 4096;
+
+/// The only RS256 public exponent accepted, 65537, as big-endian bytes.
+const RS256_EXPONENT: [u8; 3] = [1, 0, 1];
+
+/// Refuses an RS256 key, given as PEM, that is outside the key policy.
+///
+/// The policy is a modulus of 2048 to 4096 bits and the public exponent
+/// 65537. Call this before handing the PEM to jwt-simple, which enforces the
+/// same policy but with errors that do not say what to do. Accepts PKCS#1
+/// and PKCS#8 private keys and PKCS#1 and SubjectPublicKeyInfo public keys.
+/// PEM that cannot be parsed here passes, and is left for jwt-simple to
+/// refuse.
+pub fn check_rs256_pem(pem: &str) -> Result<()> {
+    let Some((n, e)) = rs256_pem_components(pem) else {
+        return Ok(());
+    };
+
+    let bits = modulus_bits(&n);
+    check_key_strength(KeyStrength::Rs256 { bits })?;
+
+    let exponent_start = e.iter().position(|&b| b != 0).unwrap_or(e.len());
+    if e[exponent_start..] != RS256_EXPONENT {
+        return Err(Error::UnsupportedRs256Exponent);
+    }
+
+    Ok(())
+}
+
+/// Extracts the modulus and public exponent of an RSA key in PEM.
+fn rs256_pem_components(pem: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (label, der) = pem::decode_vec(pem.trim().as_bytes()).ok()?;
+    let components = |k: RsaPublicKeyRef| {
+        (
+            k.modulus.as_bytes().to_vec(),
+            k.public_exponent.as_bytes().to_vec(),
+        )
+    };
+    let public_key = |der: &[u8]| RsaPublicKeyRef::from_der(der).ok().map(components);
+    let private_key = |der: &[u8]| {
+        RsaPrivateKeyRef::from_der(der)
+            .ok()
+            .map(|k| components(k.public_key()))
+    };
+
+    match label {
+        "RSA PRIVATE KEY" => private_key(&der),
+        "PRIVATE KEY" => private_key(
+            PrivateKeyInfoRef::from_der(&der)
+                .ok()?
+                .private_key
+                .as_bytes(),
+        ),
+        "RSA PUBLIC KEY" => public_key(&der),
+        "PUBLIC KEY" => public_key(
+            SubjectPublicKeyInfoRef::from_der(&der)
+                .ok()?
+                .subject_public_key
+                .raw_bytes(),
+        ),
+        _ => None,
+    }
+}
 
 /// Returns the bit length of a big-endian unsigned integer.
 fn modulus_bits(n: &[u8]) -> usize {

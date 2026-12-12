@@ -1297,12 +1297,12 @@ fn test_oobe_first_run() {
 }
 
 /// Test-only keys from the token crate's key-strength tests.
-const TEST_ONLY_RSA_1023: &str = include_str!("../../../token/src/strength/test-keys/rsa-1023.pem");
-const TEST_ONLY_RSA_1024: &str = include_str!("../../../token/src/strength/test-keys/rsa-1024.pem");
+const TEST_ONLY_RSA_2048: &str = include_str!("../../../token/src/strength/test-keys/rsa-2048.pem");
+const TEST_ONLY_RSA_3072: &str = include_str!("../../../token/src/strength/test-keys/rsa-3072.pem");
 
 #[test]
 fn test_check_jwt_key_strength_rs256() {
-    for pem in [TEST_ONLY_RSA_1023, TEST_ONLY_RSA_1024] {
+    for pem in [TEST_ONLY_RSA_2048, TEST_ONLY_RSA_3072] {
         let keypair = RS256KeyPair::from_pem(pem).unwrap();
         let pubkey = keypair.public_key();
 
@@ -1312,10 +1312,10 @@ fn test_check_jwt_key_strength_rs256() {
         ];
         for config in &configs {
             let result = check_jwt_key_strength(config);
-            if pem == TEST_ONLY_RSA_1023 {
-                assert!(result.is_err());
+            if pem == TEST_ONLY_RSA_2048 {
+                assert!(result.unwrap().unwrap().contains("2048 bits"));
             } else {
-                assert!(result.unwrap().unwrap().contains("1024 bits"));
+                assert_eq!(result.unwrap(), None);
             }
         }
     }
