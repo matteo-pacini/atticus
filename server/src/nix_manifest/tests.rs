@@ -242,6 +242,13 @@ impl io::Write for LogBuffer {
 
 #[test]
 fn test_deserialize_missing_colon_logs_bounded_line() {
+    // While only one dispatcher exists, tracing computes a callsite's interest, cached for
+    // every thread, from the default subscriber of whichever thread registers the callsite.
+    // If another test's thread hit this `debug!` first, the callsite would be cached as never
+    // enabled and `subscriber` would see no event. With a second dispatcher alive, interest
+    // is computed from every live dispatcher, `subscriber` included.
+    let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
     let logs = LogBuffer::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -254,6 +261,11 @@ fn test_deserialize_missing_colon_logs_bounded_line() {
     let manifest = format!("{long_line}\nWantMassQuery: 1\nSECRET-NEXT-LINE\n");
 
     let result = tracing::subscriber::with_default(subscriber, || {
+        // Register the callsite from a thread without a subscriber, as a parallel test can.
+        std::thread::spawn(|| deserialize::<HypotheticalManifest>("StoreDir x\n"))
+            .join()
+            .unwrap()
+            .unwrap_err();
         deserialize::<HypotheticalManifest>(&manifest)
     });
     assert!(matches!(result, Err(Error::ExpectedColon)));
