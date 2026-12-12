@@ -464,7 +464,6 @@ async fn failed_chunk_file_deletion_does_not_block_other_chunks() {
 }
 
 #[tokio::test]
-#[ignore = "a deleted chunk whose storage file is already gone is never removed from the database"]
 async fn chunk_with_missing_file_is_removed() {
     let server = TestServer::new().await;
     let missing = server.seed_chunk(|_| {}).await;
@@ -475,7 +474,6 @@ async fn chunk_with_missing_file_is_removed() {
 }
 
 #[tokio::test]
-#[ignore = "deleted chunks whose storage files are gone fill the per-run batch and starve real deletions"]
 async fn chunks_with_missing_files_do_not_starve_deletions() {
     let server = TestServer::new().await;
     // One SQLite batch worth of deleted chunks with no file.
