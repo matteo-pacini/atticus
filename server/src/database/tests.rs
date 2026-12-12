@@ -7,8 +7,7 @@ use axum::response::IntoResponse;
 use chrono::{TimeDelta, Utc};
 use sea_orm::sea_query::Query;
 use sea_orm::{
-    ActiveValue::Set, Database, DatabaseConnection, DbBackend, DbErr, ModelTrait, PaginatorTrait,
-    Statement,
+    ActiveValue::Set, DatabaseConnection, DbBackend, DbErr, ModelTrait, PaginatorTrait, Statement,
 };
 use sea_orm_migration::MigratorTrait;
 
@@ -41,7 +40,7 @@ async fn database_with_object() -> (DatabaseConnection, i64) {
 /// The cache is `test`, the NAR is `Valid` with ID 1 and no chunks, and the
 /// object's store path hash is [`object_hash`].
 async fn database_with_object_at(url: &str) -> (DatabaseConnection, i64) {
-    let db = Database::connect(url).await.unwrap();
+    let db = crate::testing::connect_test_database(url).await;
     Migrator::up(&db, None).await.unwrap();
 
     let cache = Cache::insert(cache::ActiveModel {
@@ -753,7 +752,7 @@ async fn run_migrations_creates_the_schema() {
     let state = crate::StateInner::new(config.clone()).await;
     crate::run_migrations(&state).await.unwrap();
 
-    let db = Database::connect(&config.database.url).await.unwrap();
+    let db = crate::testing::connect_test_database(&config.database.url).await;
     assert!(
         Migrator::get_pending_migrations(&db)
             .await
@@ -1021,7 +1020,7 @@ async fn object_lookup_reads_one_snapshot() {
     )
     .await
     .unwrap();
-    let writer = Database::connect(&url).await.unwrap();
+    let writer = crate::testing::connect_test_database(&url).await;
 
     // The NAR is replaced between the lookup's two queries.
     let (_, _, nar, chunks) =
