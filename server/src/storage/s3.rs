@@ -1,8 +1,9 @@
 //! S3 remote files.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use aws_config::{BehaviorVersion, retry::RetryConfig};
@@ -47,6 +48,13 @@ const MAX_PARTS_IN_FLIGHT: usize = 4;
 #[derive(Debug)]
 pub struct S3Backend {
     client: Client,
+
+    /// Clients for regions other than the configured one, created on first use.
+    ///
+    /// Each `Client` owns its HTTP connection pool, so reusing it keeps connections alive
+    /// across requests.
+    region_clients: Mutex<HashMap<String, Client>>,
+
     config: S3StorageConfig,
 }
 
@@ -140,6 +148,7 @@ impl S3Backend {
 
         Ok(Self {
             client: Client::from_conf(s3_config),
+            region_clients: Mutex::new(HashMap::new()),
             config,
         })
     }
@@ -186,16 +195,25 @@ impl S3Backend {
         let client = if self.client.config().region().unwrap().as_ref() == file.region {
             self.client.clone()
         } else {
-            // FIXME: Cache the client instance
-            // Derived from the existing config so the credentials provider and its
-            // cache are shared rather than resolved again for every request.
-            let s3_conf = self
-                .client
-                .config()
-                .to_builder()
-                .region(Region::new(file.region.to_owned()))
-                .build();
-            Client::from_conf(s3_conf)
+            // A panic while inserting leaves no half-built entry, so a poisoned map is still valid.
+            let mut clients = self
+                .region_clients
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            clients
+                .entry(file.region.clone())
+                .or_insert_with(|| {
+                    // Derived from the existing config so the credentials provider and its
+                    // cache are shared rather than resolved again for every region.
+                    let s3_conf = self
+                        .client
+                        .config()
+                        .to_builder()
+                        .region(Region::new(file.region.to_owned()))
+                        .build();
+                    Client::from_conf(s3_conf)
+                })
+                .clone()
         };
 
         Ok((client, file))

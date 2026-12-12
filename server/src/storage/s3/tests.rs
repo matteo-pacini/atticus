@@ -14,6 +14,8 @@ use crate::testing::eventually;
 /// Set on the re-executed test binary to the name of the child test that should run for real.
 const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
 
+mod region_clients;
+
 /// Role name and access key served by [`FakeImds`].
 const IMDS_ROLE: &str = "test-role";
 const IMDS_ACCESS_KEY: &str = "IMDSKEY";
