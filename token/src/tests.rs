@@ -8,7 +8,7 @@ use jwt_simple::JWTError;
 use jwt_simple::prelude::Clock;
 use jwt_simple::reexports::serde_json::{self, Value, json};
 
-use attic::cache::CacheName;
+use attic::cache::{CacheName, CacheNamePattern};
 
 // nix shell nixpkgs#jwt-cli
 // openssl genpkey -out rs256 -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform der
@@ -1302,4 +1302,20 @@ fn test_max_token_length() {
 
     assert!(verify(&longest, &key).is_ok());
     assert_jwt_error!(verify(&too_long, &key), JWTError::TokenTooLong);
+}
+
+#[test]
+fn test_grants_push_anywhere() {
+    let pattern = |p: &str| CacheNamePattern::new(p.to_string()).unwrap();
+
+    let mut token = Token::new("alice".to_string(), &in_one_hour());
+    assert!(!token.grants_push_anywhere());
+
+    let permission = token.get_or_insert_permission_mut(pattern("team-*"));
+    permission.pull = true;
+    permission.configure_cache = true;
+    assert!(!token.grants_push_anywhere());
+
+    token.get_or_insert_permission_mut(pattern("prod")).push = true;
+    assert!(token.grants_push_anywhere());
 }
