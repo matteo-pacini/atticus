@@ -1037,6 +1037,11 @@ fn test_permission_warning() {
     for mode in [0o100600, 0o100400, 0o100700] {
         assert_eq!(permission_warning(path, mode, &with_secret), None);
     }
+
+    let query_password =
+        without_secret.replace("sqlite::memory:", "postgres://host/db?password=pw");
+    assert!(permission_warning(path, 0o100644, &query_password).is_some());
+    assert_eq!(permission_warning(path, 0o100600, &query_password), None);
 }
 
 #[test]
@@ -1064,6 +1069,51 @@ fn test_holds_secret() {
     assert!(!holds_secret(&with_url(
         "sqlite:///var/lib/atticus/server.db"
     )));
+    assert!(holds_secret(&with_url("postgres://host/db?password=pw")));
+}
+
+#[test]
+fn test_url_has_password() {
+    // In the userinfo.
+    assert!(url_has_password("postgres://user:pw@host/db"));
+    assert!(url_has_password("postgres://user:p@ss@host"));
+    assert!(!url_has_password("postgres://user@host/db"));
+
+    // In the query, as the first or a later parameter, with any case.
+    assert!(url_has_password("postgres://host/db?password=pw"));
+    assert!(url_has_password("postgres://host/db?user=a&password=pw"));
+    assert!(url_has_password(
+        "postgres://host/db?sslmode=require&user=a&password=pw"
+    ));
+    assert!(url_has_password("postgres://host/db?PassWord=pw"));
+    assert!(url_has_password("postgres://host?password=pw"));
+    // A percent-encoded name.
+    assert!(url_has_password("postgres://host/db?pass%77ord=pw"));
+    assert!(url_has_password("postgres://host/db?%50ASSWORD=pw"));
+
+    // An empty password holds no secret.
+    assert!(!url_has_password("postgres://host/db?password="));
+    assert!(!url_has_password("postgres://host/db?password"));
+    assert!(url_has_password("postgres://host/db?password=&password=pw"));
+
+    // A `?` outside the query.
+    assert!(!url_has_password("postgres://host/db#frag?password=pw"));
+    assert!(!url_has_password("postgres://host/db%3Fpassword=pw"));
+    assert!(!url_has_password("postgres://host/db?user=a:b@c"));
+    assert!(!url_has_password("postgres://host/db?user=password"));
+
+    assert!(!url_has_password("sqlite:///var/lib/atticus/server.db"));
+    assert!(!url_has_password("sqlite::memory:"));
+}
+
+#[test]
+fn test_percent_decode() {
+    assert_eq!(percent_decode("pass%77ord"), "password");
+    assert_eq!(percent_decode("%50%41ss+word"), "PAss word");
+    assert_eq!(percent_decode("100%"), "100%");
+    assert_eq!(percent_decode("%7"), "%7");
+    assert_eq!(percent_decode("%+1x"), "% 1x");
+    assert_eq!(percent_decode("%zz"), "%zz");
 }
 
 #[test]
