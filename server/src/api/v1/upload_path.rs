@@ -206,6 +206,7 @@ fn validate_upload_info(info: &UploadPathNarInfo) -> ServerResult<()> {
         ("store_path", Some(&info.store_path)),
         ("deriver", info.deriver.as_ref()),
         ("ca", info.ca.as_ref()),
+        ("system", info.system.as_ref()),
     ] {
         if value.is_some_and(|v| v.chars().any(char::is_control)) {
             return Err(invalid(format!("{field} contains a control character")));
@@ -823,6 +824,7 @@ impl UploadPathNarInfoExt for UploadPathNarInfo {
             store_path_hash: Set(self.store_path_hash.to_string()),
             store_path: Set(self.store_path.clone()),
             references: Set(DbJson(self.references.clone())),
+            system: Set(self.system.clone()),
             deriver: Set(self.deriver.clone()),
             sigs: Set(DbJson(self.sigs.clone())),
             ca: Set(self.ca.clone()),
