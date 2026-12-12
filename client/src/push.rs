@@ -81,6 +81,20 @@ pub struct PushSessionConfig {
     pub keep_going: bool,
 }
 
+/// The outcome of the uploads of a `Pusher` or a `PushSession`.
+///
+/// Only failures are kept, so its size is bounded by the number of distinct
+/// paths that failed, not by the number pushed.
+#[derive(Debug, Default)]
+pub struct PushResults {
+    /// The number of successful uploads, including those the server
+    /// deduplicated.
+    pub uploaded: usize,
+
+    /// The paths whose last upload attempt failed, with the error.
+    pub failed: HashMap<StorePath, anyhow::Error>,
+}
+
 /// A handle to push store paths to a cache.
 ///
 /// The caller is responsible for computing closures and
@@ -91,8 +105,12 @@ pub struct Pusher {
     store: Arc<NixStore>,
     cache: CacheName,
     cache_config: CacheConfig,
-    workers: Vec<JoinHandle<HashMap<StorePath, Result<()>>>>,
+    workers: Vec<JoinHandle<()>>,
     sender: JobSender,
+
+    /// Shared by all workers, so that a later success clears an earlier
+    /// failure of the same path whichever worker handled each.
+    results: Arc<Mutex<PushResults>>,
 }
 
 /// A wrapper over a `Pusher` that accepts a stream of `StorePath`s.
@@ -122,7 +140,7 @@ pub struct PushSession {
     sender: channel::Sender<SessionQueueCommand>,
 
     /// Receiver of results.
-    result_receiver: mpsc::Receiver<Result<HashMap<StorePath, Result<()>>>>,
+    result_receiver: mpsc::Receiver<Result<PushResults>>,
 
     /// Receiver of background worker failures.
     failure_receiver: watch::Receiver<Option<String>>,
@@ -173,6 +191,7 @@ impl Pusher {
         config: PushConfig,
     ) -> Self {
         let (sender, receiver) = channel::unbounded();
+        let results = Arc::new(Mutex::new(PushResults::default()));
         let mut workers = Vec::new();
 
         for _ in 0..config.num_workers {
@@ -183,6 +202,7 @@ impl Pusher {
                 cache.clone(),
                 mp.clone(),
                 config,
+                results.clone(),
             )));
         }
 
@@ -193,6 +213,7 @@ impl Pusher {
             cache_config,
             workers,
             sender,
+            results,
         }
     }
 
@@ -201,20 +222,16 @@ impl Pusher {
         self.sender.send(path_info).await.map_err(|e| anyhow!(e))
     }
 
-    /// Waits for all workers to terminate, returning all results.
-    ///
-    /// TODO: Stream the results with another channel
-    pub async fn wait(self) -> HashMap<StorePath, Result<()>> {
+    /// Waits for all workers to terminate, returning the number of uploads
+    /// and the paths whose last upload failed.
+    pub async fn wait(self) -> PushResults {
         drop(self.sender);
 
-        join_all(self.workers)
-            .await
-            .into_iter()
-            .map(|joinresult| joinresult.unwrap())
-            .fold(HashMap::new(), |mut acc, results| {
-                acc.extend(results);
-                acc
-            })
+        for joinresult in join_all(self.workers).await {
+            joinresult.unwrap();
+        }
+
+        std::mem::take(&mut *self.results.lock().await)
     }
 
     /// Creates a push plan.
@@ -256,9 +273,8 @@ impl Pusher {
         cache: CacheName,
         mp: MultiProgress,
         config: PushConfig,
-    ) -> HashMap<StorePath, Result<()>> {
-        let mut results = HashMap::new();
-
+        results: Arc<Mutex<PushResults>>,
+    ) {
         loop {
             let path_info = match receiver.recv().await {
                 Ok(path_info) => path_info,
@@ -280,10 +296,17 @@ impl Pusher {
             )
             .await;
 
-            results.insert(store_path, r);
+            let mut results = results.lock().await;
+            match r {
+                Ok(()) => {
+                    results.uploaded += 1;
+                    results.failed.remove(&store_path);
+                }
+                Err(e) => {
+                    results.failed.insert(store_path, e);
+                }
+            }
         }
-
-        results
     }
 }
 
@@ -322,7 +345,7 @@ impl PushSession {
         config: PushSessionConfig,
         known_paths_mutex: Arc<Mutex<HashSet<StorePathHash>>>,
         receiver: channel::Receiver<SessionQueueCommand>,
-        result_sender: mpsc::Sender<Result<HashMap<StorePath, Result<()>>>>,
+        result_sender: mpsc::Sender<Result<PushResults>>,
     ) -> Result<()> {
         let mut roots = HashSet::new();
 
@@ -429,8 +452,9 @@ impl PushSession {
         Ok(valid)
     }
 
-    /// Waits for all workers to terminate, returning all results.
-    pub async fn wait(mut self) -> Result<HashMap<StorePath, Result<()>>> {
+    /// Waits for all workers to terminate, returning the number of uploads
+    /// and the paths whose last upload failed.
+    pub async fn wait(mut self) -> Result<PushResults> {
         // The worker might have died, in which case these sends fail and its
         // error is waiting in the result channel.
         let _ = self.flush();
@@ -474,6 +498,16 @@ impl PushSession {
         match self.failure_receiver.borrow().as_ref() {
             Some(failure) => Err(anyhow!("push session failed: {failure}")),
             None => Err(anyhow!("push session worker stopped unexpectedly")),
+        }
+    }
+}
+
+impl PushResults {
+    /// Returns an error if any path failed to upload.
+    pub fn into_result(self) -> Result<()> {
+        match self.failed.into_values().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }

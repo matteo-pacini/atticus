@@ -408,10 +408,8 @@ async fn test_push() {
         }
         let results = pusher.wait().await;
 
-        assert_eq!(3, results.len());
-        for (path, result) in &results {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        assert_eq!(3, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
 
         let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
         assert_eq!(3, uploads.len());
@@ -461,15 +459,37 @@ async fn test_push_failure_is_per_path() {
         assert_eq!(3, uploaded.len());
         assert_eq!(3, uploaded.iter().collect::<HashSet<_>>().len());
 
-        for (path, result) in results {
-            if path.to_hash() == uploaded[0] {
-                let err = result.unwrap_err();
-                assert!(err.to_string().contains("boom"), "{err}");
-            } else {
-                result.unwrap();
-            }
-        }
+        assert_eq!(2, results.uploaded);
+        assert_eq!(1, results.failed.len(), "{:?}", results.failed);
+        let (path, err) = results.failed.into_iter().next().unwrap();
+        assert_eq!(uploaded[0], path.to_hash());
+        assert!(err.to_string().contains("boom"), "{err}");
     })
+    .await;
+}
+
+/// A path that fails and is then uploaded is not reported as failed.
+#[tokio::test]
+async fn test_push_success_clears_earlier_failure() {
+    with_store(
+        "push::tests::test_push_success_clears_earlier_failure",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
+            respond_uploaded(&fake);
+
+            let pusher = pusher(store.clone(), &fake, 1);
+            for info in path_infos(&store, &[&NO_DEPS, &NO_DEPS]).await {
+                pusher.queue(info).await.unwrap();
+            }
+            let results = pusher.wait().await;
+
+            assert_eq!(2, uploaded_hashes(&fake).len());
+            assert_eq!(1, results.uploaded);
+            assert!(results.failed.is_empty(), "{:?}", results.failed);
+        },
+    )
     .await;
 }
 
@@ -493,7 +513,7 @@ async fn test_push_concurrency() {
             fake.release();
             let results = pusher.wait().await;
 
-            assert_eq!(3, results.len());
+            assert_eq!(3, results.uploaded);
             assert_eq!(num_workers, fake.max_in_flight());
         }
     })
@@ -508,7 +528,8 @@ async fn test_push_nothing() {
 
         let results = pusher(store.clone(), &fake, 2).wait().await;
 
-        assert!(results.is_empty());
+        assert_eq!(0, results.uploaded);
+        assert!(results.failed.is_empty());
         assert!(fake.requests().is_empty());
     })
     .await;
@@ -538,9 +559,9 @@ async fn test_push_result_kinds() {
             pusher.queue(info).await.unwrap();
         }
 
-        for (path, result) in pusher.wait().await {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        let results = pusher.wait().await;
+        assert_eq!(2, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
         assert_eq!(2, uploaded_hashes(&fake).len());
     })
     .await;
@@ -569,9 +590,7 @@ async fn test_push_force_preamble() {
             .await
             .unwrap();
         pusher.queue(info).await.unwrap();
-        for (_, result) in pusher.wait().await {
-            result.unwrap();
-        }
+        pusher.wait().await.into_result().unwrap();
 
         let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
         assert_eq!(1, uploads.len());
@@ -624,10 +643,8 @@ async fn test_session() {
             .unwrap();
         let results = session.wait().await.unwrap();
 
-        assert_eq!(3, results.len());
-        for (path, result) in &results {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        assert_eq!(3, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
         let uploaded: HashSet<_> = uploaded_hashes(&fake).into_iter().collect();
         let closure: HashSet<_> = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]
             .into_iter()
@@ -698,7 +715,8 @@ async fn test_session_retries_failed_path() {
         let results = session.wait().await.unwrap();
 
         assert_eq!(2, uploaded_hashes(&fake).len());
-        assert!(results[&path_of(&store, &NO_DEPS)].is_ok());
+        assert_eq!(1, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
     })
     .await;
 }
@@ -757,8 +775,8 @@ async fn test_session_keep_going_skips_invalid_root() {
                     .unwrap();
                 let results = session.wait().await.unwrap();
 
-                assert_eq!(1, results.len(), "no_closure {no_closure}");
-                assert!(results[&path_of(&store, &NO_DEPS)].is_ok());
+                assert_eq!(1, results.uploaded, "no_closure {no_closure}");
+                assert!(results.failed.is_empty(), "{:?}", results.failed);
                 assert_eq!(vec![hash_of(&NO_DEPS)], uploaded_hashes(&fake));
             }
         },
@@ -827,7 +845,8 @@ async fn test_session_nothing() {
 
         let results = session(store.clone(), &fake, false).wait().await.unwrap();
 
-        assert!(results.is_empty());
+        assert_eq!(0, results.uploaded);
+        assert!(results.failed.is_empty());
         assert!(fake.requests().is_empty());
     })
     .await;
@@ -884,9 +903,7 @@ async fn test_push_to_real_server() {
         for (_, info) in plan.store_path_map {
             pusher.queue(info).await.unwrap();
         }
-        for (path, result) in pusher.wait().await {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        pusher.wait().await.into_result().unwrap();
 
         let closure: Vec<_> = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]
             .into_iter()

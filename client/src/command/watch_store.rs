@@ -165,7 +165,7 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
                         return Err(anyhow!("interrupted before the queued uploads finished"));
                     }
                 };
-                results.into_values().collect::<Result<Vec<()>>>()?;
+                results.into_result()?;
                 return Ok(());
             }
         }
