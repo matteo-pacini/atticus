@@ -22,7 +22,9 @@ use crate::access::{HS256Key, MACLike, UnixTimeStamp};
 use crate::database::entity::object::{self, Entity as Object};
 use crate::database::revocation::{Revocation, RevocationTarget};
 use crate::testing::{TestServer, TokenSpec, body_bytes, eventually, fake_nar_info};
-use attic::api::v1::cache_config::{CacheConfig, CreateCacheRequest, KeypairConfig};
+use attic::api::v1::cache_config::{
+    CacheConfig, CreateCacheRequest, KeypairConfig, ListCachesResponse,
+};
 use attic::api::v1::get_missing_paths::GetMissingPathsRequest;
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic::cache::CacheName;
@@ -349,6 +351,67 @@ async fn revoked_token_is_indistinguishable_from_no_token() {
             );
         }
     }
+}
+
+/// The cache list shows a token revoked by subject, or a token that fails
+/// verification, exactly what it shows a request without a token: the public
+/// cache only. A token of another subject with the same permissions also
+/// sees the private cache.
+#[tokio::test]
+async fn revoked_token_lists_only_public_caches() {
+    async fn list(server: &TestServer, authorization: Option<&HeaderValue>) -> Seen {
+        let mut req = TestServer::req(Method::GET, "/_api/v1/cache-config", None);
+        if let Some(authorization) = authorization {
+            req = req.header("Authorization", authorization);
+        }
+        let res = server.send(req.body(Body::empty()).unwrap()).await;
+        Seen {
+            status: res.status(),
+            headers: res.headers().clone(),
+            body: body_bytes(res).await,
+        }
+    }
+
+    fn caches(seen: &Seen) -> Vec<String> {
+        assert_eq!(seen.status, StatusCode::OK, "{seen:?}");
+        serde_json::from_slice::<ListCachesResponse>(&seen.body)
+            .unwrap()
+            .caches
+    }
+
+    let server = server_with_caches().await;
+    let alice = server.token_with(all_permissions("alice"));
+    let bob = server.token_with(all_permissions("bob"));
+    let forged = HS256Key::from_bytes(b"some other secret")
+        .authenticate(server.claims(all_permissions("alice")))
+        .unwrap();
+
+    assert_eq!(
+        caches(&list(&server, Some(&bearer(&alice))).await),
+        ["private", "public"],
+        "alice before the revocation"
+    );
+    server
+        .revoke(revoke_subject("alice", Utc::now().timestamp() + 1))
+        .await;
+    server.refresh_revocations().await.unwrap();
+
+    let anonymous = list(&server, None).await;
+    assert_eq!(caches(&anonymous), ["public"]);
+    for (what, authorization) in [
+        ("revoked bearer", bearer(&alice)),
+        ("revoked netrc", basic(&alice)),
+        ("foreign signature", bearer(&forged)),
+    ] {
+        let seen = list(&server, Some(&authorization)).await;
+        assert_eq!(seen, anonymous, "{what}");
+    }
+
+    assert_eq!(
+        caches(&list(&server, Some(&bearer(&bob))).await),
+        ["private", "public"],
+        "bob"
+    );
 }
 
 /// A revoked token still reads a public cache and is refused a push to it, as
