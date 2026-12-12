@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     delete_expired_objects, reap_deleted_chunks, run_garbage_collection,
-    run_garbage_collection_once, run_reap_orphan_chunks, run_reap_orphan_nars,
-    run_time_based_garbage_collection,
+    run_garbage_collection_once, run_prune_token_revocations, run_reap_orphan_chunks,
+    run_reap_orphan_nars, run_time_based_garbage_collection,
 };
 use crate::database::AtticDatabase;
 use crate::database::entity::Json as DbJson;
@@ -21,7 +21,9 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::Entity as ChunkRef;
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
+use crate::database::entity::token_revocation::{self, Entity as TokenRevocation};
 use crate::database::entity::{pin, pin_object};
+use crate::database::revocation::{self, Revocation};
 use crate::narinfo::Compression;
 use crate::storage::{HttpRemoteFile, RemoteFile};
 use crate::testing::{TestServer, eventually};
@@ -118,6 +120,40 @@ async fn seed_chunk_with_file(
             f(c);
         })
         .await
+}
+
+/// Revokes the token with JWT ID `jti` that expires at `expires_at`.
+async fn seed_jti_revocation(server: &TestServer, jti: &str, expires_at: DateTime<Utc>) {
+    let revocation = Revocation::JwtId {
+        jti: jti.to_string(),
+        expires_at: Some(expires_at.timestamp()),
+    };
+    revocation::revoke(server.db(), &revocation, None, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// Revokes every token of subject `sub` issued before `revoked_before`.
+async fn seed_subject_revocation(server: &TestServer, sub: &str, revoked_before: DateTime<Utc>) {
+    let revocation = Revocation::Subject {
+        sub: sub.to_string(),
+        revoked_before: revoked_before.timestamp(),
+    };
+    revocation::revoke(server.db(), &revocation, None, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// Returns the targets of all token revocations, sorted.
+async fn revocation_targets(server: &TestServer) -> Vec<String> {
+    TokenRevocation::find()
+        .order_by_asc(token_revocation::Column::Target)
+        .all(server.db())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.target)
+        .collect()
 }
 
 async fn run_full_pass(server: &TestServer) {
@@ -659,6 +695,7 @@ async fn run_garbage_collection_once_runs_all_passes() {
     server.seed_chunkref(nar.id, 0, Some(chunk.id)).await;
     let two_days = ChronoDuration::days(2);
     seed_aged_object(&server, &cache, &nar, "expired", two_days, None).await;
+    seed_jti_revocation(&server, "expired", Utc::now() - two_days).await;
 
     run_garbage_collection_once(server.state()).await.unwrap();
 
@@ -666,6 +703,7 @@ async fn run_garbage_collection_once_runs_all_passes() {
     assert_eq!(nar_ids(&server).await, Vec::<i64>::new());
     assert_eq!(chunk_state(&server, chunk.id).await, None);
     assert_eq!(server.storage_files(), Vec::<String>::new());
+    assert_eq!(revocation_targets(&server).await, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1065,4 +1103,50 @@ async fn full_pass_keeps_pinned_objects() {
     );
     assert!(remaining(&server, b.id).await.is_empty());
     assert_eq!(nar_ids(&server).await, [nar.id]);
+}
+
+#[tokio::test]
+async fn prune_deletes_jti_revocations_a_day_after_expiry() {
+    let server = TestServer::new().await;
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    seed_jti_revocation(&server, "expired-2d-ago", now - ChronoDuration::days(2)).await;
+    seed_jti_revocation(&server, "expired-12h-ago", now - ChronoDuration::hours(12)).await;
+    seed_jti_revocation(&server, "expires-tomorrow", now + ChronoDuration::days(1)).await;
+    seed_subject_revocation(&server, "alice", now - ChronoDuration::days(30)).await;
+    let version = revocation::load_version(server.db()).await.unwrap();
+
+    run_prune_token_revocations(server.state(), now)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        revocation_targets(&server).await,
+        ["alice", "expired-12h-ago", "expires-tomorrow"]
+    );
+    assert_eq!(
+        revocation::load_version(server.db()).await.unwrap(),
+        version + 1
+    );
+}
+
+#[tokio::test]
+async fn prune_without_expired_revocations_keeps_the_version() {
+    let server = TestServer::new().await;
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    seed_jti_revocation(&server, "expired-12h-ago", now - ChronoDuration::hours(12)).await;
+    seed_subject_revocation(&server, "alice", now - ChronoDuration::days(30)).await;
+    let version = revocation::load_version(server.db()).await.unwrap();
+
+    run_prune_token_revocations(server.state(), now)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        revocation_targets(&server).await,
+        ["alice", "expired-12h-ago"]
+    );
+    assert_eq!(
+        revocation::load_version(server.db()).await.unwrap(),
+        version
+    );
 }
