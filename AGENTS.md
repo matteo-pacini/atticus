@@ -8,7 +8,7 @@ built and packaged with Nix (flake-parts + crane).
 
 - Run every `cargo` command inside the dev shell (`direnv allow`, or
   `nix develop -c <cmd>`). The `attic` crate links libnixstore through a `cxx`
-  bridge found via pkg-config (Nix >= 2.24, C++23). Outside the shell the build
+  bridge found via pkg-config (Nix >= 2.34, C++23). Outside the shell the build
   fails in `attic/build.rs`.
 - The toolchain is nixpkgs `rustc`. There is no rustup and no
   `rust-toolchain.toml`. To pin another one for the packages and the dev shell,
@@ -72,11 +72,11 @@ Slower checks, for changes that warrant them:
   `.#internalMatrix.<system>."<key>".attic-tests` and runs every binary in its
   `bin/`. On a cold Nix store this takes 10-20 min. It exits non-zero if any
   test binary fails.
-  Matrix keys are `default`, `2.28`, `2.30`, `2.31` and `2.34`.
+  Matrix keys are `default` and `2.34`.
 - If you touched `attic/src/nix_store/bindings/` (C++ version shims), also run
-  the tests against Nix 2.28, the oldest version in the matrix, from the dev
+  the tests against Nix 2.34, the oldest version in the matrix, from the dev
   shell:
-  `(eval "$(jq -er '.["2.28"].shellHook' "$NIX_VERSIONS")" && CARGO_TARGET_DIR=target/nix-2.28 cargo test --workspace)`.
+  `(eval "$(jq -er '.["2.34"].shellHook' "$NIX_VERSIONS")" && CARGO_TARGET_DIR=target/nix-2.34 cargo test --workspace)`.
   The subshell keeps the hook's variables out of your shell, and the separate
   target dir avoids rebuilding the default one. C++ warnings from its older Nix
   headers are expected.
@@ -141,7 +141,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 
 | System | Coverage |
 |---|---|
-| x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.28, 2.30, 2.31 and 2.34, all VM tests |
+| x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.34 and `default` (nixpkgs' `nix`), all VM tests |
 | aarch64-linux | build, unit tests for Nix 2.34. No VM tests: the arm runners have no KVM. |
 | aarch64-darwin | build, unit tests for Nix 2.34. Informational: on every push to `main` or a tag, and in a full PR only for macOS paths. |
 | riscv64-linux | cross build only, of `legacyPackages.x86_64-linux.cross.riscv64-linux.*` |
@@ -181,10 +181,8 @@ Lockstep changes:
   `unit-tests-darwin` matrices in `ci.yml` and their `quick-install` versions
   move together. A `quick-install` version must be a release that
   nix-quick-install-action ships; setup-nix's default `nix-version` is one too.
-  `default` stays out of the matrix while it is the same derivation as `2.34`.
-- **Nix 2.28.** nixpkgs has removed `nix_2_28`. The next nixpkgs bump must drop
-  or move the `2.28` key, its unit cell and the Nix 2.28 `cargo test`
-  one-liner above.
+  `default` has its own cell only while it is a different derivation from
+  `2.34`.
 - **Action pins.** Actions are pinned to full commit SHAs, with the version as
   a comment (`@<sha> # v7.0.0`). Update both together. The repo requires
   full-SHA pins: an action referenced by tag fails the run.

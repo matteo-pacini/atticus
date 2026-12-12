@@ -50,8 +50,8 @@ system-deps = { version = "9.0", optional = true }
 version-compare = "0.2.0"
 
 [package.metadata.system-deps]
-nix-store = { version = "2.24", feature = "nix_store" }
-nix-main = { version = "2.24", feature = "nix_store" }
+nix-store = { version = "2.34", feature = "nix_store" }
+nix-main = { version = "2.34", feature = "nix_store" }
 
 [features]
 default = [

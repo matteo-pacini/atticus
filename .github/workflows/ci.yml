@@ -276,12 +276,10 @@ jobs:
       fail-fast: false
       matrix:
         # Keys are flake/nix-versions.nix attribute names; quick-install gets
-        # the closest release it ships. "default" is omitted while it is the
-        # same derivation as "2.34".
+        # the closest release it ships. "default" is pkgs.nix, which differs
+        # from "2.34" only while nixpkgs' default Nix is newer.
         include:
-          - { runner: ubuntu-24.04, nix: "2.28", quick-install: "2.28.8" }
-          - { runner: ubuntu-24.04, nix: "2.30", quick-install: "2.30.6" }
-          - { runner: ubuntu-24.04, nix: "2.31", quick-install: "2.31.6" }
+          - { runner: ubuntu-24.04, nix: "default", quick-install: "2.35.6" }
           - { runner: ubuntu-24.04, nix: "2.34", quick-install: "2.34.9" }
           - { runner: ubuntu-24.04-arm, nix: "2.34", quick-install: "2.34.9" }
     steps:

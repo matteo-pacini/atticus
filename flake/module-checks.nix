@@ -154,7 +154,7 @@
     # A check that throws counts as failed, so the report lists it by name.
     failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
   in {
-    checks = lib.optionalAttrs pkgs.stdenv.isLinux {
+    checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       module-aliases = pkgs.runCommand "module-aliases" {
         failed = lib.concatMapStrings (name: "FAIL: ${name}\n") failed;
         warnings = lib.concatStringsSep "\n" (oldOptions.warnings ++ bothModules.warnings);
