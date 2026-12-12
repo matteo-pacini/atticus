@@ -6,6 +6,7 @@ pub mod revocation;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Deref;
 
@@ -45,6 +46,15 @@ const SELECT_CHUNK: &str = "CH_";
 /// The timestamp only feeds time-based garbage collection, whose retention
 /// periods are measured in days, so this loss of precision is harmless.
 const LAST_ACCESSED_GRANULARITY: ChronoDuration = ChronoDuration::seconds(60);
+
+/// The maximum number of chunk IDs in one holder release statement.
+///
+/// SQLite before 3.32 binds at most 999 variables in a statement.
+const CHUNK_RELEASE_BATCH_SIZE: usize = 500;
+
+/// How many times a holder release statement is tried when no connection
+/// can be acquired.
+const CHUNK_RELEASE_ATTEMPTS: usize = 3;
 
 pub trait AtticDatabase: Send + Sync {
     /// Retrieves an object in a binary cache by its store path hash, returning all its
@@ -89,9 +99,24 @@ pub struct NarGuard {
     nar: NarModel,
 }
 
+/// A hold on a chunk, which keeps garbage collection from deleting it.
+///
+/// Dropping the guard releases the hold in a background task.
 pub struct ChunkGuard {
-    database: DatabaseConnection,
+    /// `None` once the hold has been handed to a [`ChunkGuards`].
+    database: Option<DatabaseConnection>,
     chunk: ChunkModel,
+}
+
+/// Holds on many chunks, released together when dropped.
+///
+/// Dropping it releases every hold in a background task with one statement
+/// per batch of chunks, where dropping each [`ChunkGuard`] would issue one
+/// statement per chunk.
+pub struct ChunkGuards {
+    database: Option<DatabaseConnection>,
+    /// The held chunk IDs, once per hold.
+    ids: Vec<i64>,
 }
 
 fn prefix_column<E: EntityTrait, S: QuerySelect>(mut select: S, prefix: &str) -> S {
@@ -385,7 +410,7 @@ impl AtticDatabase for DatabaseConnection {
             .await
             .map_err(ServerError::database_error)?
             .map(|chunk| ChunkGuard {
-                database: self.clone(),
+                database: Some(self.clone()),
                 chunk,
             });
 
@@ -460,7 +485,10 @@ impl Drop for NarGuard {
 
 impl ChunkGuard {
     pub fn from_locked(database: DatabaseConnection, chunk: ChunkModel) -> Self {
-        Self { database, chunk }
+        Self {
+            database: Some(database),
+            chunk,
+        }
     }
 }
 
@@ -474,26 +502,85 @@ impl Deref for ChunkGuard {
 
 impl Drop for ChunkGuard {
     fn drop(&mut self) {
-        let database = self.database.clone();
-        let chunk_id = self.chunk.id;
+        if let Some(database) = self.database.take() {
+            task::spawn(release_chunks(database, vec![self.chunk.id]));
+        }
+    }
+}
 
-        task::spawn(async move {
-            tracing::debug!("Unlocking chunk");
+impl ChunkGuards {
+    /// Returns the held chunk IDs, in the order the guards were collected.
+    pub fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+}
 
-            let one = Value::Unsigned(Some(1));
+impl FromIterator<ChunkGuard> for ChunkGuards {
+    fn from_iter<I: IntoIterator<Item = ChunkGuard>>(guards: I) -> Self {
+        let mut database = None;
+        let mut ids = Vec::new();
+        for mut guard in guards {
+            database = guard.database.take().or(database);
+            ids.push(guard.chunk.id);
+        }
+        Self { database, ids }
+    }
+}
+
+impl Drop for ChunkGuards {
+    fn drop(&mut self) {
+        if let Some(database) = self.database.take() {
+            task::spawn(release_chunks(database, std::mem::take(&mut self.ids)));
+        }
+    }
+}
+
+/// Releases one hold on each chunk in `ids`, per occurrence.
+///
+/// A failed release is only logged: the chunk then stays held and is never
+/// garbage collected.
+async fn release_chunks(database: DatabaseConnection, ids: Vec<i64>) {
+    tracing::debug!("Unlocking {} chunks", ids.len());
+
+    // `id IN (...)` matches a row once, so chunks held several times are
+    // released in a statement of their own for each hold count.
+    let mut holds: BTreeMap<i64, u32> = BTreeMap::new();
+    for id in ids {
+        *holds.entry(id).or_default() += 1;
+    }
+    let mut ids_by_holds: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
+    for (id, count) in holds {
+        ids_by_holds.entry(count).or_default().push(id);
+    }
+
+    for (count, ids) in ids_by_holds {
+        for batch in ids.chunks(CHUNK_RELEASE_BATCH_SIZE) {
             let decr_holders = Query::update()
                 .table(Chunk)
                 .values([(
                     chunk::Column::HoldersCount,
-                    Expr::col(chunk::Column::HoldersCount).sub(one),
+                    Expr::col(chunk::Column::HoldersCount).sub(Value::Unsigned(Some(count))),
                 )])
-                .and_where(chunk::Column::Id.eq(chunk_id))
+                .and_where(chunk::Column::Id.is_in(batch.iter().copied()))
                 .to_owned();
             let stmt = database.get_database_backend().build(&decr_holders);
 
-            if let Err(e) = database.execute_raw(stmt).await {
-                tracing::warn!("Failed to decrement holders count: {}", e);
+            for attempt in 1..=CHUNK_RELEASE_ATTEMPTS {
+                match database.execute_raw(stmt.clone()).await {
+                    Ok(_) => break,
+                    // The statement never ran, so retrying cannot release a
+                    // hold twice. Other errors may come after a commit.
+                    Err(DbErr::ConnectionAcquire(_)) if attempt < CHUNK_RELEASE_ATTEMPTS => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to decrement holders count of {} chunks: {}",
+                            batch.len(),
+                            e
+                        );
+                        break;
+                    }
+                }
             }
-        });
+        }
     }
 }

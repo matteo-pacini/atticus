@@ -646,6 +646,105 @@ async fn locked_chunk_is_reaped_only_after_release() {
     assert_eq!(server.storage_files(), Vec::<String>::new());
 }
 
+/// Starts a chunked upload of a 1 MiB NAR in small chunks whose body is
+/// `body`, and returns the request's task.
+///
+/// The NAR info claims the whole NAR, so `body` must end early to fail it.
+fn start_chunked_upload(
+    server: &TestServer,
+    body: axum::body::Body,
+) -> tokio::task::JoinHandle<axum::http::StatusCode> {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    use crate::testing::fake_nar_info;
+    use attic::api::v1::upload_path::ATTIC_NAR_INFO;
+
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let info = fake_nar_info("demo", &nar, "3n58xw4373jp0ljirf06d8077j15pc4j");
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .header(ATTIC_NAR_INFO, serde_json::to_string(&info).unwrap())
+    .body(body)
+    .unwrap();
+    let router = server.router();
+    tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
+}
+
+/// Server configuration for [`start_chunked_upload`].
+const SMALL_CHUNKS: &str = r#"
+[compression]
+type = "none"
+
+[chunking]
+nar-size-threshold = 1
+min-size = 256
+avg-size = 1024
+max-size = 4096
+"#;
+
+/// Waits until the orphan passes have removed everything a failed upload left
+/// behind: its NAR, chunkrefs, chunks and chunk files.
+async fn assert_failed_upload_is_reaped(server: &TestServer) {
+    eventually("the failed upload to be reaped", || async {
+        run_reap_orphan_nars(server.state()).await.unwrap();
+        run_reap_orphan_chunks(server.state()).await.unwrap();
+        nar_ids(server).await.is_empty()
+            && ChunkRef::find().count(server.db()).await.unwrap() == 0
+            && Chunk::find().count(server.db()).await.unwrap() == 0
+            && server.storage_files().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn chunked_upload_with_a_body_error_is_reaped() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let body = futures::stream::iter([
+        Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])),
+        Err(std::io::Error::other("connection reset")),
+    ]);
+    let status = start_chunked_upload(&server, axum::body::Body::from_stream(body))
+        .await
+        .unwrap();
+    assert!(status.is_client_error(), "{status}");
+
+    assert_failed_upload_is_reaped(&server).await;
+}
+
+#[tokio::test]
+async fn cancelled_chunked_upload_is_reaped() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(1);
+    let body = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let upload = start_chunked_upload(&server, axum::body::Body::from_stream(body));
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    eventually("some chunks to be uploaded", || async {
+        Chunk::find().count(server.db()).await.unwrap() > 100
+    })
+    .await;
+
+    // The client disconnects with the body half sent.
+    upload.abort();
+    assert!(upload.await.unwrap_err().is_cancelled());
+    drop(tx);
+
+    assert_failed_upload_is_reaped(&server).await;
+}
+
 /// Objects of a soft-deleted cache can no longer be served, and retention GC is
 /// the only thing that reclaims their space, so it still collects them.
 #[tokio::test]
