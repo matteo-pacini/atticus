@@ -238,7 +238,13 @@ fn build_patch(sub: &Configure) -> Result<CacheConfig> {
     }
 
     if let Some(period) = sub.retention_period {
-        patch.retention_period = Some(RetentionPeriodConfig::Period(period.as_secs() as u32));
+        let seconds = u32::try_from(period.as_secs()).map_err(|_| {
+            anyhow!(
+                "`--retention-period` must be at most {} seconds (about 136 years).",
+                u32::MAX
+            )
+        })?;
+        patch.retention_period = Some(RetentionPeriodConfig::Period(seconds));
     } else if sub.reset_retention_period {
         patch.retention_period = Some(RetentionPeriodConfig::Global);
     }
