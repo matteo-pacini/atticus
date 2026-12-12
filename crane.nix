@@ -144,7 +144,7 @@ let
     meta = with lib; {
       description = "Multi-tenant Nix binary cache system";
       homepage = "https://github.com/matteo-pacini/atticus";
-      license = licenses.asl20;
+      license = licenses.agpl3Plus;
       maintainers = with maintainers; [ zhaofengli ];
       platforms = platforms.linux ++ platforms.darwin;
       mainProgram = "atticus";
@@ -189,6 +189,7 @@ let
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
 
     meta = {
+      license = lib.licenses.agpl3Plus;
       mainProgram = "atticusd";
     };
   } // staticPackageArgs // extraArgs);

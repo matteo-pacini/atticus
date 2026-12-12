@@ -1,5 +1,5 @@
-# cargo-deny configuration. Only the advisories check is configured; CI runs
-# `cargo deny check -W unmaintained -W unsound advisories`.
+# cargo-deny configuration. CI runs
+# `cargo deny check -W unmaintained -W unsound advisories bans licenses sources`.
 #
 # unmaintained and unsound are scopes in cargo-deny >= 0.19, not levels: every
 # advisory in scope is an error. "all" keeps every one in scope, so the -W
@@ -15,4 +15,26 @@ ignore = [
   { id = "RUSTSEC-2023-0071", reason = "rsa 0.7.2 (via jwt-simple 0.11.9): no fixed 0.7 release, the fix is 0.10.0; unblocked by upgrading or replacing jwt-simple." },
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (via aws-sigv4 and elliptic-curve 0.13): the fix is 0.7.6+, a semver-major bump; unblocked when aws-sigv4 and the RustCrypto 0.13 stack move off crypto-bigint 0.5." },
   { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 (dev-only: attic's criterion -> rayon): fixed in the compatible 0.9.20; unblocked by `cargo update -p crossbeam-epoch`, left out of the lock refresh as a follow-up." },
+]
+
+# Every licence must be compatible with AGPL-3.0-or-later. Add one only when a
+# dependency needs it.
+[licenses]
+allow = [
+  "AGPL-3.0-or-later",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+# CDLA-Permissive-2.0 covers the Mozilla CA bundle these crates ship as data.
+# The FSF has not classified it, so it is allowed per crate, not globally.
+exceptions = [
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+  { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]

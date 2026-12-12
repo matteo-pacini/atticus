@@ -211,7 +211,19 @@ See [`AGENTS.md`](AGENTS.md) for building and testing.
 
 Atticus is a fork of [Attic](https://github.com/zhaofengli/attic) by Zhaofeng Li.
 
-Atticus is available under the **Apache License, Version 2.0**.
-See `LICENSE` for details.
+Copyright 2022 Zhaofeng Li and the Attic contributors\
+Copyright 2026 Matteo Pacini and the Atticus contributors
 
-By contributing to the project, you agree to license your work under the aforementioned license.
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See `LICENSE`.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+Code derived from upstream Attic is also available under the Apache License,
+Version 2.0. See `LICENSE-APACHE`.
+
+By contributing, you agree that your contributions are licensed under AGPL-3.0-or-later.

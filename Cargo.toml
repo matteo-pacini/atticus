@@ -10,3 +10,4 @@ members = [
 
 [workspace.package]
 rust-version = "1.99"
+license = "AGPL-3.0-or-later"
