@@ -110,6 +110,10 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
         server = server_name.as_str(),
     );
 
+    // Created once, so that a Ctrl-C while an event is handled is not lost.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
     loop {
         tokio::select! {
             res = rx.recv() => {
@@ -150,11 +154,15 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
                     return Err(anyhow!("push session failed: {failure}"));
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
-                let results = session
-                    .wait()
-                    .await
-                    .context("failed to shut down push session")?;
+            _ = &mut ctrl_c => {
+                let results = tokio::select! {
+                    results = session.wait() => {
+                        results.context("failed to shut down push session")?
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        return Err(anyhow!("interrupted before the queued uploads finished"));
+                    }
+                };
                 results.into_values().collect::<Result<Vec<()>>>()?;
                 return Ok(());
             }

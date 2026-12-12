@@ -706,12 +706,22 @@ async fn test_session_reports_server_error() {
         );
 
         let session = session(store.clone(), &fake, true);
+        let failure = session.failure_receiver();
         session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
-        // Once the worker has died, sending to it fails.
-        eventually("the session worker to stop", || session.flush().is_err()).await;
+        eventually("the session failure", || failure.borrow().is_some()).await;
+        let message = failure.borrow().clone().unwrap();
+        assert!(message.contains("boom"), "{message}");
+
+        // Sending to the dead worker reports its error, without consuming it.
+        let err = session
+            .queue_many(vec![path_of(&store, &NO_DEPS)])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        let err = session.flush().unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
 
         let err = session.wait().await.unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
     })
     .await;
 }

@@ -418,17 +418,30 @@ impl PushSession {
     }
 
     /// Queues multiple store paths to be pushed.
+    ///
+    /// Fails with the worker's error if the session has failed.
     pub fn queue_many(&self, store_paths: Vec<StorePath>) -> Result<()> {
-        self.sender
-            .send_blocking(SessionQueueCommand::Paths(store_paths))
-            .map_err(|e| anyhow!(e))
+        self.send(SessionQueueCommand::Paths(store_paths))
     }
 
     /// Flushes the worker queue.
+    ///
+    /// Fails with the worker's error if the session has failed.
     pub fn flush(&self) -> Result<()> {
-        self.sender
-            .send_blocking(SessionQueueCommand::Flush)
-            .map_err(|e| anyhow!(e))
+        self.send(SessionQueueCommand::Flush)
+    }
+
+    fn send(&self, command: SessionQueueCommand) -> Result<()> {
+        if self.sender.send_blocking(command).is_ok() {
+            return Ok(());
+        }
+
+        // The queue stays open until the worker's task has published its
+        // failure, so a closed queue with no failure means the worker panicked.
+        match self.failure_receiver.borrow().as_ref() {
+            Some(failure) => Err(anyhow!("push session failed: {failure}")),
+            None => Err(anyhow!("push session worker stopped unexpectedly")),
+        }
     }
 }
 
