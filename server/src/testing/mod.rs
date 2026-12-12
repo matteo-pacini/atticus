@@ -750,13 +750,15 @@ pub fn fake_nar_info(
 
 /// Polls `check` every 10 ms until it returns true.
 ///
-/// Panics, naming `what`, if it is still false after 5 seconds.
+/// Panics, naming `what`, if it is still false after 60 seconds. The bound
+/// only matters when `check` never holds; on a loaded machine background work
+/// can take several seconds, so a tight bound fails tests that would pass.
 pub async fn eventually<F, Fut>(what: &str, mut check: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !check().await {
         if tokio::time::Instant::now() >= deadline {
             panic!("timed out waiting for {what}");
