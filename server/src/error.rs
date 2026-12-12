@@ -161,7 +161,8 @@ impl IntoResponse for ServerError {
                 | ErrorKind::StorageError(_)
                 | ErrorKind::ManifestSerializationError(_)
                 | ErrorKind::AtticError(_)
-        ) {
+        ) && !self.kind.is_client_input_error()
+        {
             tracing::error!("{}", self);
         }
 
@@ -231,7 +232,21 @@ impl ErrorKind {
         }
     }
 
+    /// Returns whether this error is caused by invalid client input that
+    /// arrives as a common-component error, such as a malformed store path
+    /// hash in a URL.
+    fn is_client_input_error(&self) -> bool {
+        matches!(
+            self,
+            Self::AtticError(AtticError::InvalidStorePathHash { .. })
+        )
+    }
+
     fn http_status_code(&self) -> StatusCode {
+        if self.is_client_input_error() {
+            return StatusCode::BAD_REQUEST;
+        }
+
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
