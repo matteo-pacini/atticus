@@ -74,6 +74,12 @@ pub trait AtticDatabase: Send + Sync {
         cache: &CacheName,
     ) -> impl Future<Output = ServerResult<CacheModel>> + Send;
 
+    /// Retrieves the name and visibility (`is_public`) of every cache that is
+    /// not deleted, in no particular order.
+    ///
+    /// Nothing else is loaded, in particular not the caches' signing keys.
+    fn list_caches(&self) -> impl Future<Output = ServerResult<Vec<(String, bool)>>> + Send;
+
     /// Retrieves and locks a valid NAR matching a NAR Hash.
     fn find_and_lock_nar(
         &self,
@@ -343,6 +349,17 @@ impl AtticDatabase for DatabaseConnection {
             .await
             .map_err(ServerError::database_error)?
             .ok_or_else(|| ErrorKind::NoSuchCache.into())
+    }
+
+    async fn list_caches(&self) -> ServerResult<Vec<(String, bool)>> {
+        Cache::find()
+            .select_only()
+            .columns([cache::Column::Name, cache::Column::IsPublic])
+            .filter(cache::Column::DeletedAt.is_null())
+            .into_tuple()
+            .all(self)
+            .await
+            .map_err(ServerError::database_error)
     }
 
     async fn find_and_lock_nar(&self, nar_hash: &Hash) -> ServerResult<Option<NarGuard>> {

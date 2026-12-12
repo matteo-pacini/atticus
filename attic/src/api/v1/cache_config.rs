@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::signing::NixKeypair;
 
+/// The response to `GET /_api/v1/cache-config`.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListCachesResponse {
+    /// Names of the caches the caller may discover, ordered by name.
+    pub caches: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateCacheRequest {
     /// The keypair of the cache.

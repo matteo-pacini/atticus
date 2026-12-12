@@ -2,7 +2,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 use const_format::formatcp;
 use displaydoc::Display;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::config::ServerConfig;
 use crate::version::ATTIC_DISTRIBUTOR;
-use attic::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
+use attic::api::v1::cache_config::{CacheConfig, CreateCacheRequest, ListCachesResponse};
 use attic::api::v1::get_missing_paths::{GetMissingPathsRequest, GetMissingPathsResponse};
 use attic::api::v1::upload_path::{
     ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
@@ -78,6 +78,26 @@ impl ApiClient {
     pub fn set_endpoint(&mut self, endpoint: &str) -> Result<()> {
         self.endpoint = parse_endpoint(endpoint)?;
         Ok(())
+    }
+
+    /// Returns the caches visible to the caller.
+    pub async fn list_caches(&self) -> Result<ListCachesResponse> {
+        let endpoint = self.endpoint.join("_api/v1/cache-config")?;
+        let res = self.client.get(endpoint).send().await?;
+
+        if res.status().is_success() {
+            let response = res.json().await?;
+            Ok(response)
+        } else {
+            let api_error = ApiError::try_from_response(res).await?;
+            match api_error {
+                // Servers without this route answer it with their generic NotFound.
+                ApiError::Structured(e) if e.error == "NotFound" => Err(anyhow!(
+                    "The server does not support listing caches; it may be older than this client"
+                )),
+                _ => Err(api_error.into()),
+            }
+        }
     }
 
     /// Returns the configuration of a cache.
