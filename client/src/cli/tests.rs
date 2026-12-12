@@ -55,7 +55,6 @@ async fn test_gen_completions_without_shell() {
 }
 
 #[tokio::test]
-#[ignore = "gen-completions panics on an unknown shell name instead of returning an error"]
 async fn test_gen_completions_unknown_shell() {
     assert!(gen_completions(Some("nosuch".to_string())).await.is_err());
 }
