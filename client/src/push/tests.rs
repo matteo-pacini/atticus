@@ -218,7 +218,13 @@ async fn test_plan_closure() {
         respond_missing(&fake, &[&WITH_DEPS_A]);
 
         let plan = pusher(store.clone(), &fake, 1)
-            .plan(vec![path_of(&store, &WITH_DEPS_A)], false, false)
+            .plan(
+                vec![path_of(&store, &WITH_DEPS_A)],
+                false,
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -247,7 +253,13 @@ async fn test_plan_no_closure() {
         respond_missing(&fake, &[&WITH_DEPS_A]);
 
         let plan = pusher(store.clone(), &fake, 1)
-            .plan(vec![path_of(&store, &WITH_DEPS_A)], true, false)
+            .plan(
+                vec![path_of(&store, &WITH_DEPS_A)],
+                true,
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
 
@@ -268,7 +280,7 @@ async fn test_plan_empty() {
         let fake = FakeServer::start().await;
 
         let plan = pusher(store.clone(), &fake, 1)
-            .plan(Vec::new(), false, false)
+            .plan(Vec::new(), false, false, false, false)
             .await
             .unwrap();
 
@@ -290,7 +302,13 @@ async fn test_plan_ignores_unrequested_missing_paths() {
             respond_missing(&fake, &[&WITH_DEPS_A, &NO_DEPS]);
 
             let plan = pusher(store.clone(), &fake, 1)
-                .plan(vec![path_of(&store, &WITH_DEPS_A)], true, false)
+                .plan(
+                    vec![path_of(&store, &WITH_DEPS_A)],
+                    true,
+                    false,
+                    false,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -316,7 +334,7 @@ async fn test_plan_server_error() {
         );
 
         let err = pusher(store.clone(), &fake, 1)
-            .plan(vec![path_of(&store, &NO_DEPS)], false, false)
+            .plan(vec![path_of(&store, &NO_DEPS)], false, false, false, false)
             .await
             .unwrap_err();
 
@@ -339,7 +357,7 @@ async fn test_plan_absent_path() {
 
         for no_closure in [false, true] {
             let err = pusher(store.clone(), &fake, 1)
-                .plan(vec![absent.clone()], no_closure, false)
+                .plan(vec![absent.clone()], no_closure, false, false, false)
                 .await
                 .unwrap_err();
             assert!(
@@ -569,6 +587,8 @@ async fn test_push_force_preamble() {
 fn session(store: Arc<NixStore>, fake: &FakeServer, no_closure: bool) -> PushSession {
     pusher(store.clone(), fake, 2).into_push_session(PushSessionConfig {
         no_closure,
+        include_outputs: false,
+        include_derivers: false,
         ignore_upstream_cache_filter: false,
     })
 }
@@ -741,7 +761,13 @@ async fn test_push_to_real_server() {
             },
         );
         let plan = pusher
-            .plan(vec![path_of(&store, &WITH_DEPS_A)], false, false)
+            .plan(
+                vec![path_of(&store, &WITH_DEPS_A)],
+                false,
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(3, plan.store_path_map.len());
