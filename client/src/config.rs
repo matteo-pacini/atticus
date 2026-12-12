@@ -234,9 +234,10 @@ impl ConfigData {
     /// Returns the configuration and the warnings to print. Unknown keys, at
     /// the top level or in a server entry, are ignored with a warning, until
     /// they are rejected in a future version; keys with a wrong type or value
-    /// are errors.
+    /// are errors. Several servers without a default-server also get a
+    /// warning, as that will be an error in a future version.
     fn parse(s: &str, path: &Path) -> Result<(Self, Vec<String>)> {
-        let data = toml::from_str(s)?;
+        let data: Self = toml::from_str(s)?;
 
         let keys: ConfigKeys = toml::from_str(s)?;
         let server_keys = keys.servers.into_iter().flat_map(|(name, entry)| {
@@ -245,7 +246,7 @@ impl ConfigData {
                 .into_keys()
                 .map(move |key| format!("servers.{name}.{key}"))
         });
-        let warnings = keys
+        let mut warnings: Vec<String> = keys
             .unknown
             .into_keys()
             .chain(server_keys)
@@ -256,6 +257,17 @@ impl ConfigData {
                 )
             })
             .collect();
+
+        if data.default_server.is_none() && data.servers.len() > 1 {
+            let mut names: Vec<_> = data.servers.keys().map(|name| name.as_str()).collect();
+            names.sort_unstable();
+            warnings.push(format!(
+                "warning: {path} has several servers ({names}) and no default-server, so \"{first}\" is used for caches named without a server; set default-server, as this will be an error in a future version",
+                path = path.display(),
+                names = names.join(", "),
+                first = names[0],
+            ));
+        }
 
         Ok((data, warnings))
     }
@@ -269,7 +281,10 @@ impl ConfigData {
                 )
             })?;
             Ok((name, config))
-        } else if let Some((name, config)) = self.servers.iter().next() {
+        } else if let Some((name, config)) =
+            self.servers.iter().min_by_key(|(name, _)| name.as_str())
+        {
+            // Without a default, the first by name, so the choice is stable.
             Ok((name, config))
         } else {
             Err(anyhow!("No servers are available."))
@@ -568,15 +583,21 @@ mod tests {
         );
     }
 
+    /// With several servers and no default-server, the first server by name
+    /// is used, with a warning that this will be an error.
     #[test]
-    #[ignore = "with several servers and no default-server, the server used depends on hash map order"]
-    fn test_default_server_is_deterministic() {
-        let config = data(TWO_SERVERS);
-        let first = config.default_server().unwrap().0.as_str().to_string();
-
+    fn test_default_server_without_default() {
         for _ in 0..64 {
-            let config = data(TWO_SERVERS);
-            assert_eq!(first, config.default_server().unwrap().0.as_str());
+            let (config, warnings) =
+                ConfigData::parse(TWO_SERVERS, Path::new("/c/atticus/config.toml")).unwrap();
+
+            assert_eq!("one", config.default_server().unwrap().0.as_str());
+            assert_eq!(
+                vec![
+                    "warning: /c/atticus/config.toml has several servers (one, two) and no default-server, so \"one\" is used for caches named without a server; set default-server, as this will be an error in a future version"
+                ],
+                warnings
+            );
         }
     }
 
