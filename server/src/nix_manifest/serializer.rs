@@ -86,10 +86,8 @@ impl ser::Serializer for &mut Serializer {
         self.serialize_f64(f64::from(v))
     }
 
-    fn serialize_f64(self, v: f64) -> Result<()> {
-        let mut buf = ryu::Buffer::new();
-        self.output += buf.format(v);
-        Ok(())
+    fn serialize_f64(self, _v: f64) -> Result<()> {
+        Err(Error::FloatUnsupported)
     }
 
     // Strings
@@ -295,11 +293,12 @@ impl ser::SerializeMap for &mut Serializer {
         T: ?Sized + Serialize,
     {
         self.output += ": ";
-        value.serialize(&mut **self)
+        value.serialize(&mut **self)?;
+        self.output += "\n";
+        Ok(())
     }
 
     fn end(self) -> Result<()> {
-        self.output += "\n";
         Ok(())
     }
 }

@@ -2,8 +2,6 @@
 //!
 //! This maps the manifest format into the serde data model.
 
-use std::ops::{AddAssign, MulAssign};
-
 use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{de, forward_to_deserialize_any};
 
@@ -71,10 +69,10 @@ impl<'de> Deserializer<'de> {
 
     fn parse_unsigned<T>(&mut self) -> Result<T>
     where
-        T: AddAssign<T> + MulAssign<T> + From<u8>,
+        T: TryFrom<u64>,
     {
         let mut int = match self.next_char()? {
-            ch @ '0'..='9' => T::from(ch as u8 - b'0'),
+            ch @ '0'..='9' => u64::from(ch as u8 - b'0'),
             _ => {
                 return Err(Error::ExpectedInteger);
             }
@@ -83,11 +81,13 @@ impl<'de> Deserializer<'de> {
             match self.input.chars().next() {
                 Some(ch @ '0'..='9') => {
                     self.input = &self.input[1..];
-                    int *= T::from(10);
-                    int += T::from(ch as u8 - b'0');
+                    int = int
+                        .checked_mul(10)
+                        .and_then(|int| int.checked_add(u64::from(ch as u8 - b'0')))
+                        .ok_or(Error::IntegerOutOfRange)?;
                 }
                 _ => {
-                    return Ok(int);
+                    return T::try_from(int).map_err(|_| Error::IntegerOutOfRange);
                 }
             }
         }

@@ -544,7 +544,6 @@ dependencies = [
  "rand 0.10.5",
  "regex",
  "rsa",
- "ryu",
  "sea-orm",
  "sea-orm-migration",
  "serde",

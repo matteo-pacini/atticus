@@ -77,6 +77,9 @@ pub enum Error {
     /// Expected an integer.
     ExpectedInteger,
 
+    /// Integer is out of range.
+    IntegerOutOfRange,
+
     /// "{0}" values are unsupported.
     Unsupported(&'static str),
 
