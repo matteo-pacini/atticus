@@ -164,6 +164,13 @@ const GCS_STORAGE: &str = r#"
     grpc-endpoint = "http://127.0.0.1:8888"
 "#;
 
+const AZURE_STORAGE: &str = r#"
+    type = "azure"
+    account = "account"
+    container = "container"
+    account-key-file = "/run/credentials/atticd.service/azure-account-key"
+"#;
+
 fn config_with_storage(storage: &str) -> String {
     BASE_CONFIG.replace("{storage}", storage)
 }
@@ -245,6 +252,10 @@ fn test_valid_config() {
     let config = load_config_from_str(&config_with_storage(GCS_STORAGE)).unwrap();
     assert!(matches!(config.storage, StorageConfig::Gcs(_)));
     assert!(config.unknown_keys().is_empty());
+
+    let config = load_config_from_str(&config_with_storage(AZURE_STORAGE)).unwrap();
+    assert!(matches!(config.storage, StorageConfig::Azure(_)));
+    assert!(config.unknown_keys().is_empty());
 }
 
 #[test]
@@ -263,6 +274,7 @@ fn test_unknown_nested_keys_are_ignored() {
     let local = config_with_storage(LOCAL_STORAGE);
     let s3 = config_with_storage(S3_STORAGE);
     let gcs = config_with_storage(GCS_STORAGE);
+    let azure = config_with_storage(AZURE_STORAGE);
     let cases = [
         (
             &local,
@@ -282,6 +294,12 @@ fn test_unknown_nested_keys_are_ignored() {
             "type = \"gcs\"",
             "credentials_file = \"x\"",
             "storage.credentials_file",
+        ),
+        (
+            &azure,
+            "type = \"azure\"",
+            "account_key_file = \"x\"",
+            "storage.account_key_file",
         ),
         (
             &local,
@@ -359,6 +377,7 @@ fn test_unknown_top_level_key_is_rejected() {
 fn test_invalid_nested_values_are_rejected() {
     let local = config_with_storage(LOCAL_STORAGE);
     let s3 = config_with_storage(S3_STORAGE);
+    let azure = config_with_storage(AZURE_STORAGE);
     let cases = [
         (
             &local,
@@ -373,6 +392,12 @@ fn test_invalid_nested_values_are_rejected() {
             "access_key_id",
             "access-key-id",
             "missing field `access_key_id`",
+        ),
+        (
+            &azure,
+            "account-key-file =",
+            "client-secret-file = \"s\"\n    account-key-file =",
+            "only one of `account-key-file`, `client-secret-file` and `federated-token-file` may be set",
         ),
         (
             &local,
@@ -911,8 +936,8 @@ fn test_storage_type_is_required() {
         "missing field `type`",
     );
     assert_rejected(
-        &config_with_storage("type = \"azure\"\nbucket = \"bucket\""),
-        "unknown variant `azure`",
+        &config_with_storage("type = \"ftp\"\nbucket = \"bucket\""),
+        "unknown variant `ftp`",
     );
 
     let s3 = config_with_storage(S3_STORAGE);

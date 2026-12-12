@@ -60,7 +60,7 @@ use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
-use storage::{GcsBackend, LocalBackend, S3Backend, StorageBackendImpl};
+use storage::{AzureBackend, GcsBackend, LocalBackend, S3Backend, StorageBackendImpl};
 
 /// How long one refresh of the token revocation list may take.
 const REVOCATION_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,6 +148,10 @@ impl StateInner {
                     StorageConfig::Gcs(gcs_config) => {
                         let gcs = GcsBackend::new(gcs_config.clone()).await?;
                         Ok(Arc::new(gcs.into()))
+                    }
+                    StorageConfig::Azure(azure_config) => {
+                        let azure = AzureBackend::new(azure_config.clone()).await?;
+                        Ok(Arc::new(azure.into()))
                     }
                 }
             })

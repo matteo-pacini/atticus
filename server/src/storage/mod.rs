@@ -1,5 +1,6 @@
 //! Remote file storage.
 
+mod azure;
 mod gcs;
 mod local;
 mod s3;
@@ -13,6 +14,7 @@ use tokio::io::AsyncRead;
 
 use crate::error::ServerResult;
 
+pub(crate) use self::azure::{AzureBackend, AzureRemoteFile, AzureStorageConfig};
 pub(crate) use self::gcs::{GcsBackend, GcsRemoteFile, GcsStorageConfig};
 pub(crate) use self::local::{LocalBackend, LocalRemoteFile, LocalStorageConfig};
 pub(crate) use self::s3::{S3Backend, S3RemoteFile, S3StorageConfig};
@@ -34,6 +36,10 @@ pub enum RemoteFile {
 
     /// File in local storage.
     Local(LocalRemoteFile),
+
+    /// Blob in an Azure Blob Storage container.
+    #[serde(rename = "Azure")]
+    Azure(AzureRemoteFile),
 
     /// A direct HTTP link.
     ///
@@ -64,6 +70,7 @@ pub(crate) enum StorageBackendImpl {
     LocalBackend,
     S3Backend,
     GcsBackend,
+    AzureBackend,
 }
 
 // TODO: Maybe make RemoteFile the one true reference instead of having two sets of APIs?
@@ -109,6 +116,7 @@ impl RemoteFile {
             Self::Gcs(f) => format!("gcs:{}/{}", f.bucket, f.name),
             Self::Http(f) => format!("http:{}", f.url),
             Self::Local(f) => format!("local:{}", f.name),
+            Self::Azure(f) => format!("azure:{}/{}/{}", f.account, f.container, f.key),
         }
     }
 }

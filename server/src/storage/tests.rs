@@ -1,6 +1,6 @@
 use super::*;
 
-fn samples() -> [RemoteFile; 3] {
+fn samples() -> [RemoteFile; 4] {
     [
         RemoteFile::S3(S3RemoteFile {
             region: "eu-west-1".to_owned(),
@@ -9,6 +9,11 @@ fn samples() -> [RemoteFile; 3] {
         }),
         RemoteFile::Local(LocalRemoteFile {
             name: "abc.chunk".to_owned(),
+        }),
+        RemoteFile::Azure(AzureRemoteFile {
+            account: "myaccount".to_owned(),
+            container: "my-container".to_owned(),
+            key: "abc.chunk".to_owned(),
         }),
         RemoteFile::Http(HttpRemoteFile {
             url: "https://example.com/nar/abc".to_owned(),
@@ -24,6 +29,7 @@ fn remote_file_id() {
         [
             "s3:eu-west-1/my-bucket/dir/abc.chunk",
             "local:abc.chunk",
+            "azure:myaccount/my-container/abc.chunk",
             "http:https://example.com/nar/abc",
         ]
     );
@@ -35,6 +41,7 @@ fn remote_file_json_shape() {
     let expected = [
         r#"{"S3":{"region":"eu-west-1","bucket":"my-bucket","key":"dir/abc.chunk"}}"#,
         r#"{"Local":{"name":"abc.chunk"}}"#,
+        r#"{"Azure":{"account":"myaccount","container":"my-container","key":"abc.chunk"}}"#,
         r#"{"Http":{"url":"https://example.com/nar/abc"}}"#,
     ];
 
