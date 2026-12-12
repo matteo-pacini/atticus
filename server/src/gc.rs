@@ -21,7 +21,13 @@ use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
-use crate::storage::StorageBackend;
+use crate::storage::{StorageBackend, StorageBackendImpl};
+
+/// The most batches of Deleted chunks one garbage collection run reaps.
+///
+/// This bounds a run on a huge backlog (500,000 chunks on SQLite); the
+/// rest is reaped by the next run.
+const MAX_ORPHAN_CHUNK_BATCHES_PER_RUN: usize = 1000;
 
 #[derive(Debug, FromQueryResult)]
 struct CacheIdAndRetentionPeriod {
@@ -226,64 +232,98 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
 
     db.execute_raw(transition_statement).await?;
 
-    let orphan_chunks: Vec<chunk::Model> = Chunk::find()
-        .filter(chunk::Column::State.eq(ChunkState::Deleted))
-        .order_by_asc(chunk::Column::Id)
-        .limit(orphan_chunk_limit)
-        .all(db)
-        .await?;
+    let deleted = reap_deleted_chunks(
+        db,
+        storage,
+        orphan_chunk_limit,
+        MAX_ORPHAN_CHUNK_BATCHES_PER_RUN,
+    )
+    .await?;
 
-    if orphan_chunks.is_empty() {
-        return Ok(());
-    }
-
-    // Delete the chunks from remote storage
-    let delete_limit = Arc::new(Semaphore::new(20)); // TODO: Make this configurable
-    let futures: Vec<_> = orphan_chunks
-        .into_iter()
-        .map(|chunk| {
-            let delete_limit = delete_limit.clone();
-            async move {
-                let permit = delete_limit.acquire().await?;
-                match storage.delete_file_db(&chunk.remote_file.0).await {
-                    // Already gone: the row can be removed all the same.
-                    Err(e) if e.is_storage_not_found() => {}
-                    result => result?,
-                }
-                drop(permit);
-                Result::<_, anyhow::Error>::Ok(chunk.id)
-            }
-        })
-        .collect();
-
-    // Deletions can result in spurious failures, tolerate them
-    //
-    // Chunks that failed to be deleted from the remote storage will
-    // just be stuck in Deleted state.
-    //
-    // TODO: Maybe have an interactive command to retry deletions?
-    let deleted_chunk_ids: Vec<_> = join_all(futures)
-        .await
-        .into_iter()
-        .filter(|r| {
-            if let Err(e) = r {
-                tracing::warn!("Deletion failed: {}", e);
-            }
-
-            r.is_ok()
-        })
-        .map(|r| r.unwrap())
-        .collect();
-
-    // Finally, delete them from the database
-    let deletion = Chunk::delete_many()
-        .filter(chunk::Column::Id.is_in(deleted_chunk_ids))
-        .exec(db)
-        .await?;
-
-    tracing::info!("Deleted {} orphan chunks", deletion.rows_affected);
+    tracing::info!("Deleted {} orphan chunks", deleted);
 
     Ok(())
+}
+
+/// Deletes Deleted chunks from storage and then from the database, in
+/// batches of `batch_size` in order of ID, until none are left or
+/// `max_batches` batches have been processed. Returns the number of rows
+/// deleted.
+///
+/// A chunk whose file cannot be deleted stays Deleted and is retried on
+/// the next call. The cursor moves past it, so it never holds up the
+/// chunks after it.
+async fn reap_deleted_chunks(
+    db: &DatabaseConnection,
+    storage: &StorageBackendImpl,
+    batch_size: u64,
+    max_batches: usize,
+) -> Result<u64> {
+    let delete_limit = Arc::new(Semaphore::new(20)); // TODO: Make this configurable
+    let mut after_id = i64::MIN;
+    let mut deleted = 0;
+
+    for _ in 0..max_batches {
+        let orphan_chunks: Vec<chunk::Model> = Chunk::find()
+            .filter(chunk::Column::State.eq(ChunkState::Deleted))
+            .filter(chunk::Column::Id.gt(after_id))
+            .order_by_asc(chunk::Column::Id)
+            .limit(batch_size)
+            .all(db)
+            .await?;
+
+        let Some(last_chunk) = orphan_chunks.last() else {
+            break;
+        };
+        after_id = last_chunk.id;
+
+        // Delete the chunks from remote storage
+        let futures: Vec<_> = orphan_chunks
+            .into_iter()
+            .map(|chunk| {
+                let delete_limit = delete_limit.clone();
+                async move {
+                    let permit = delete_limit.acquire().await?;
+                    match storage.delete_file_db(&chunk.remote_file.0).await {
+                        // Already gone: the row can be removed all the same.
+                        Err(e) if e.is_storage_not_found() => {}
+                        result => result?,
+                    }
+                    drop(permit);
+                    Result::<_, anyhow::Error>::Ok(chunk.id)
+                }
+            })
+            .collect();
+
+        // Deletions can result in spurious failures, tolerate them
+        //
+        // Chunks that failed to be deleted from the remote storage will
+        // stay in Deleted state until the next run.
+        let deleted_chunk_ids: Vec<_> = join_all(futures)
+            .await
+            .into_iter()
+            .filter(|r| {
+                if let Err(e) = r {
+                    tracing::warn!("Deletion failed: {}", e);
+                }
+
+                r.is_ok()
+            })
+            .map(|r| r.unwrap())
+            .collect();
+
+        // Finally, delete them from the database
+        let deletion = Chunk::delete_many()
+            .filter(chunk::Column::Id.is_in(deleted_chunk_ids))
+            .exec(db)
+            .await?;
+        deleted += deletion.rows_affected;
+
+        // A large backlog can take many batches; let other tasks run.
+        tokio::task::yield_now().await;
+    }
+
+    Ok(deleted)
 }
 
 #[cfg(test)]

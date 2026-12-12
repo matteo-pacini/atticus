@@ -3,12 +3,14 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    run_garbage_collection, run_garbage_collection_once, run_reap_orphan_chunks,
-    run_reap_orphan_nars, run_time_based_garbage_collection,
+    reap_deleted_chunks, run_garbage_collection, run_garbage_collection_once,
+    run_reap_orphan_chunks, run_reap_orphan_nars, run_time_based_garbage_collection,
 };
 use crate::database::AtticDatabase;
 use crate::database::entity::Json as DbJson;
@@ -18,6 +20,7 @@ use crate::database::entity::chunkref::Entity as ChunkRef;
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::{self, Entity as Object};
 use crate::narinfo::Compression;
+use crate::storage::{HttpRemoteFile, RemoteFile};
 use crate::testing::{TestServer, eventually};
 use attic::hash::Hash;
 
@@ -494,28 +497,87 @@ async fn chunks_with_missing_files_do_not_starve_deletions() {
 }
 
 #[tokio::test]
-async fn reap_orphan_chunks_deletes_at_most_500_per_run_on_sqlite() {
+async fn reap_orphan_chunks_reaps_more_than_one_batch_per_run() {
     let server = TestServer::new().await;
+    // More than one SQLite batch of 500.
     for i in 0..501 {
         seed_chunk_with_file(&server, &format!("chunk-{i:03}"), |_| {}).await;
     }
 
     run_reap_orphan_chunks(server.state()).await.unwrap();
 
-    let remaining: Vec<ChunkState> = Chunk::find()
+    assert_eq!(Chunk::find().count(server.db()).await.unwrap(), 0);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn failing_chunks_do_not_stop_later_ones() {
+    let server = TestServer::new().await;
+    // One SQLite batch of Deleted chunks whose file the local backend can
+    // never delete, ahead of a reapable orphan.
+    for i in 0..500 {
+        let remote_file = RemoteFile::Http(HttpRemoteFile {
+            url: format!("https://example.com/{i}"),
+        });
+        server
+            .seed_chunk(|c| {
+                c.state = Set(ChunkState::Deleted);
+                c.remote_file_id = Set(remote_file.remote_file_id());
+                c.remote_file = Set(DbJson(remote_file));
+            })
+            .await;
+    }
+    let orphan = seed_chunk_with_file(&server, "orphan", |_| {}).await;
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(chunk_state(&server, orphan.id).await, None);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+    let failing = Chunk::find()
+        .filter(chunk::Column::State.eq(ChunkState::Deleted))
+        .count(server.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        failing, 500,
+        "failed deletions stay Deleted for the next run"
+    );
+}
+
+#[tokio::test]
+async fn reaping_stops_after_the_batch_cap() {
+    let server = TestServer::new().await;
+    let mut ids = Vec::new();
+    for _ in 0..10 {
+        ids.push(
+            server
+                .seed_chunk(|c| c.state = Set(ChunkState::Deleted))
+                .await
+                .id,
+        );
+    }
+    let storage = server.state().storage().await.unwrap();
+
+    // Three batches of two: the six lowest IDs.
+    let deleted = reap_deleted_chunks(server.db(), storage, 2, 3)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 6);
+    let remaining: Vec<i64> = Chunk::find()
         .select_only()
-        .column(chunk::Column::State)
+        .column(chunk::Column::Id)
+        .order_by_asc(chunk::Column::Id)
         .into_tuple()
         .all(server.db())
         .await
         .unwrap();
-    assert_eq!(remaining, [ChunkState::Deleted]);
-    assert_eq!(server.storage_files().len(), 1);
+    assert_eq!(remaining, ids[6..]);
 
-    run_reap_orphan_chunks(server.state()).await.unwrap();
-
+    let deleted = reap_deleted_chunks(server.db(), storage, 2, 3)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 4);
     assert_eq!(Chunk::find().count(server.db()).await.unwrap(), 0);
-    assert_eq!(server.storage_files(), Vec::<String>::new());
 }
 
 #[tokio::test]
