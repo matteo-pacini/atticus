@@ -104,9 +104,37 @@ let
     };
   };
 
+  s3AccessKey = "GKaaaaaaaaaaaaaaaaaaaaaaaa";
+  s3SecretKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  # A curl command that signs its request for the S3 server of `region`.
+  s3Curl = region: "${pkgs.curl}/bin/curl -sf --aws-sigv4 aws:amz:${region}:s3 --user ${s3AccessKey}:${s3SecretKey}";
+
+  # The parts of an S3 storage module that only depend on the server's region.
+  s3Storage = region: {
+    settings = {
+      type = "s3";
+      endpoint = "http://server:9000";
+      inherit region;
+      bucket = "attic";
+      credentials = {
+        access_key_id = s3AccessKey;
+        secret_access_key = s3SecretKey;
+      };
+    };
+    testScript = ''
+      def delete_storage_object(remote_file):
+          key = remote_file["S3"]["key"]
+          server.succeed(f"${s3Curl region} -X DELETE http://127.0.0.1:9000/attic/{key}")
+    '';
+    listBucket = "${s3Curl region} 'http://127.0.0.1:9000/attic?list-type=2'";
+  };
+
   # Each storage module's testScript defines `delete_storage_object(remote_file)`,
   # which removes the object behind a chunk's `remote_file` JSON from storage.
   # `missingChunkStatus` is the status of a NAR whose first chunk is gone.
+  # S3 modules (see `s3Storages`) also set `listBucket`, a command that prints
+  # the bucket's ListObjectsV2 XML.
   storageModules = {
     local = {
       missingChunkStatus = 503;
@@ -117,8 +145,7 @@ let
       '';
     };
     garage = let
-      accessKey = "GKaaaaaaaaaaaaaaaaaaaaaaaa";
-      secretKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      s3 = s3Storage "garage";
     in {
       missingChunkStatus = 503;
       server = {
@@ -140,18 +167,7 @@ let
 
         networking.firewall.allowedTCPPorts = [ 9000 ];
 
-        services.atticusd.settings = {
-          storage = {
-            type = "s3";
-            endpoint = "http://server:9000";
-            region = "garage";
-            bucket = "attic";
-            credentials = {
-              access_key_id = accessKey;
-              secret_access_key = secretKey;
-            };
-          };
-        };
+        services.atticusd.settings.storage = s3.settings;
       };
       testScript = ''
         server.wait_for_unit("garage.service")
@@ -160,19 +176,51 @@ let
         server.succeed(
             f"garage layout assign -c 100MB -z garage {garage_node_id}",
             "garage layout apply --version 1",
-            "garage key import ${accessKey} ${secretKey} --yes",
+            "garage key import ${s3AccessKey} ${s3SecretKey} --yes",
             "garage bucket create attic",
-            "garage bucket allow --read --write --owner attic --key ${accessKey}"
+            "garage bucket allow --read --write --owner attic --key ${s3AccessKey}"
         )
 
         server.wait_for_unit("atticd.service")
         server.wait_for_open_port(9000)
 
-        def delete_storage_object(remote_file):
-            key = remote_file["S3"]["key"]
-            server.succeed(f"curl -sf --aws-sigv4 aws:amz:garage:s3 --user ${accessKey}:${secretKey} -X DELETE http://127.0.0.1:9000/attic/{key}")
+        ${s3.testScript}
       '';
-      listBucket = "${pkgs.curl}/bin/curl -sf --aws-sigv4 aws:amz:garage:s3 --user ${accessKey}:${secretKey} 'http://127.0.0.1:9000/attic?list-type=2'";
+      inherit (s3) listBucket;
+    };
+    # Unlike Garage, versitygw enforces S3's 5 MiB minimum for every part but
+    # the last.
+    versitygw = let
+      s3 = s3Storage "us-east-1";
+    in {
+      missingChunkStatus = 503;
+      server = {
+        systemd.services.versitygw = {
+          wantedBy = [ "multi-user.target" ];
+          environment = {
+            ROOT_ACCESS_KEY = s3AccessKey;
+            ROOT_SECRET_KEY = s3SecretKey;
+          };
+          serviceConfig = {
+            ExecStart = "${pkgs.versitygw}/bin/versitygw --port :9000 posix /var/lib/versitygw";
+            StateDirectory = "versitygw";
+          };
+        };
+
+        networking.firewall.allowedTCPPorts = [ 9000 ];
+
+        services.atticusd.settings.storage = s3.settings;
+      };
+      testScript = ''
+        server.wait_for_unit("versitygw.service")
+        server.wait_for_open_port(9000)
+        server.succeed("${s3Curl "us-east-1"} -X PUT http://127.0.0.1:9000/attic")
+
+        server.wait_for_unit("atticd.service")
+
+        ${s3.testScript}
+      '';
+      inherit (s3) listBucket;
     };
     gcs = let
       testbench = pkgs.callPackage ../gcs-testbench.nix { };
@@ -343,6 +391,10 @@ let
     };
   };
 
+  # The storage modules that are S3 servers.
+  s3Storages = [ "garage" "versitygw" ];
+  isS3 = lib.elem config.storage s3Storages;
+
   # The server config with chunking disabled: a NAR is stored as one object, so
   # one larger than the S3 part size (8 MiB) is uploaded in parts.
   unchunkedConfigFile = (pkgs.formats.toml { }).generate "server-unchunked.toml"
@@ -354,7 +406,7 @@ in {
       default = "sqlite";
     };
     storage = lib.mkOption {
-      type = types.enum [ "local" "garage" "gcs" "azure" ];
+      type = types.enum [ "local" "garage" "gcs" "azure" "versitygw" ];
       default = "local";
     };
   };
@@ -557,15 +609,32 @@ in {
               client.succeed(f"nix-store -r {path}")
               client.succeed(f"grep hello {path}")
 
+      def chunk_remote_files(store_path_hash):
+          return server.succeed(
+              f"${databaseModules.${config.database}.query} \"SELECT chunk.remote_file FROM object JOIN chunkref ON chunkref.nar_id = object.nar_id JOIN chunk ON chunk.id = chunkref.chunk_id WHERE object.store_path_hash = '{store_path_hash}' ORDER BY chunkref.seq\""
+          ).strip().splitlines()
+
+      ${lib.optionalString isS3 ''
+      with subtest("Check that a multi-chunk NAR round-trips through S3"):
+          client.succeed("head -c 3M /dev/urandom >chunked.bin")
+          chunked_path = client.succeed("nix-store --add chunked.bin").strip()
+          client.succeed(f"atticus push test {chunked_path}")
+          chunked_hash = chunked_path.removeprefix("/nix/store/")[:32]
+          assert len(chunk_remote_files(chunked_hash)) > 1, "expected several chunks"
+
+          client.succeed(f"nix-store --delete {chunked_path}")
+          client.fail(f"ls {chunked_path}")
+          client.succeed(f"nix-store -r {chunked_path}")
+          client.succeed(f"cmp chunked.bin {chunked_path}")
+      ''}
+
       with subtest("Check that a NAR whose first chunk is missing from storage is not served"):
           client.succeed("head -c 3M /dev/urandom > big.bin")
           big_path = client.succeed("nix-store --add big.bin").strip()
           big_hash = big_path.removeprefix("/nix/store/")[:32]
           client.succeed(f"atticus push test {big_path}")
 
-          remote_files = server.succeed(
-              f"${databaseModules.${config.database}.query} \"SELECT chunk.remote_file FROM object JOIN chunkref ON chunkref.nar_id = object.nar_id JOIN chunk ON chunk.id = chunkref.chunk_id WHERE object.store_path_hash = '{big_hash}' ORDER BY chunkref.seq\""
-          ).strip().splitlines()
+          remote_files = chunk_remote_files(big_hash)
           assert len(remote_files) > 1, f"expected several chunks, got {remote_files}"
           delete_storage_object(json.loads(remote_files[0]))
 
@@ -575,7 +644,7 @@ in {
           expected = "${toString storageModules.${config.storage}.missingChunkStatus}"
           assert status == expected, f"expected {expected}, got {status}"
 
-      ${lib.optionalString (lib.elem config.storage [ "garage" ]) ''
+      ${lib.optionalString isS3 ''
       import re
 
       with subtest("Check that a NAR above the S3 part size round-trips as a multipart upload"):
@@ -595,7 +664,7 @@ in {
           # object in the bucket is a chunk far below the part size.
           listing = server.succeed("${storageModules.${config.storage}.listBucket}")
           etags = re.findall(r"<ETag>(.*?)</ETag>", listing)
-          assert any(re.search(r"-2(&quot;|\")$", e) for e in etags), f"no 2-part object in the bucket: {etags}"
+          assert any(re.search(r"-2(&quot;|&#34;|\")$", e) for e in etags), f"no 2-part object in the bucket: {etags}"
 
           client.succeed(f"nix-store --delete {multipart_path}")
           client.fail(f"ls {multipart_path}")
@@ -757,6 +826,13 @@ in {
           blobs = server.succeed("azure-container list").split()
           print(f"Remaining blobs: {blobs}")
           assert blobs == [], f"Some blobs remain after GC: {blobs}"
+      ''}
+
+      ${lib.optionalString isS3 ''
+      with subtest("Check that all objects are actually deleted from the bucket after GC"):
+          listing = server.succeed("${storageModules.${config.storage}.listBucket}")
+          keys = re.findall(r"<Key>(.*?)</Key>", listing)
+          assert keys == [], f"Some objects remain after GC: {keys}"
       ''}
 
       with subtest("Check that we can include the upload info in the payload"):
