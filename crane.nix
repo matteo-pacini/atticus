@@ -34,11 +34,13 @@ let
   src = lib.cleanSourceWith {
     # Markdown files, Nix files and flake.lock are not read by the build.
     # Keeping them out of `src` stops a docs-only or packaging-only change from
-    # rebuilding every package.
+    # rebuilding every package. The exception is attic/src/testing/test_nar/drv:
+    # the nix_store tests embed Nix files from it with include_bytes!.
     filter = name: type:
       !(type == "directory" && builtins.elem (baseNameOf name) ignoredPaths)
       && !(type == "regular" && lib.hasSuffix ".md" name)
-      && !(type == "regular" && (lib.hasSuffix ".nix" name || baseNameOf name == "flake.lock"));
+      && !(type == "regular" && (lib.hasSuffix ".nix" name || baseNameOf name == "flake.lock")
+           && !lib.hasInfix "/attic/src/testing/test_nar/drv/" name);
     src = lib.cleanSource ./.;
   };
 
