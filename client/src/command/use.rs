@@ -106,7 +106,11 @@ pub async fn run(
         let host = Url::parse(&substituter)?
             .host()
             .map(|h| h.to_string())
-            .unwrap();
+            .ok_or_else(|| {
+                anyhow!(
+                    "The binary cache endpoint {substituter} has no host to give the access token for."
+                )
+            })?;
         nix_netrc.add_token(host, token.to_string());
         nix_netrc
             .save()

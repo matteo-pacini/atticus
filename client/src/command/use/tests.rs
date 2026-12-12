@@ -172,7 +172,6 @@ async fn test_use_errors() {
 }
 
 #[tokio::test]
-#[ignore = "use panics when the substituter URL has no host and a token is configured"]
 async fn test_use_substituter_without_host() {
     let fake = FakeServer::start().await;
     fake.respond_json(
