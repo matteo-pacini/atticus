@@ -18,10 +18,12 @@ body:
         > - the password in the database URL (`[database] url`, `ATTICUS_SERVER_DATABASE_URL`, `ATTIC_SERVER_DATABASE_URL`), e.g. `postgres://atticus:REDACTED@db/atticus`;
         > - storage credentials: `[storage.credentials]` `access_key_id` and `secret_access_key`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`;
         > - Google Cloud credentials: never paste or attach the service account key JSON named by `credentials-file` or `GOOGLE_APPLICATION_CREDENTIALS`, or the Application Default Credentials file (`~/.config/gcloud/application_default_credentials.json`). Their paths are fine;
+        > - Azure Blob Storage credentials: never paste or attach the files named by `account-key-file`, `client-secret-file` or `federated-token-file` under `[storage]`. Their paths are fine;
+        > - the cache key encryption key: `kek-base64` under `[cache-key-encryption]` and the `ATTICUS_SERVER_CACHE_KEK_BASE64` variable; never paste or attach the files named by `kek-file`, `previous-kek-files` or `ATTICUS_SERVER_CACHE_KEK_FILE`, or the systemd credentials `atticus-cache-kek` and `atticus-cache-kek-previous-*`. Their paths and names are fine;
         > - the contents of `services.atticusd.environmentFile`;
         > - cache signing private keys (the `keypair` column of the `cache` table);
         > - access tokens: `token` in the client's `~/.config/atticus/config.toml` (or `~/.config/attic/config.toml`), the file named by `token-file`, `Authorization: Bearer …` headers, any JWT (they start with `eyJ`), and passwords in Nix's `netrc` file;
-        > - signed URLs in logs (query strings with `X-Amz-Signature`, `X-Amz-Credential`, `X-Goog-Signature`, `X-Goog-Credential` or similar).
+        > - signed URLs in logs (query strings with `X-Amz-Signature`, `X-Amz-Credential`, `X-Goog-Signature`, `X-Goog-Credential`, Azure SAS `sig` or similar).
         >
         > Debug and trace logs can contain tokens and signed URLs: read them before you paste them.
 
@@ -147,6 +149,7 @@ body:
         - 'Local (type = "local")'
         - 'S3 or S3-compatible (type = "s3")'
         - 'Google Cloud Storage, native (type = "gcs")'
+        - 'Azure Blob Storage (type = "azure")'
         - Other
         - "Not applicable (client-only problem) or unknown"
     validations:
@@ -176,7 +179,7 @@ body:
     id: storage-endpoint
     attributes:
       label: Storage bucket, region and endpoint
-      description: 'From `[storage]`: for `type = "s3"`, `bucket`, `region` and `endpoint`; for `type = "gcs"`, `bucket`, `endpoint`, `grpc-endpoint`, and whether `credentials-file` is set or Application Default Credentials are used. Never the credentials themselves.'
+      description: 'From `[storage]`: for `type = "s3"`, `bucket`, `region` and `endpoint`; for `type = "gcs"`, `bucket`, `endpoint`, `grpc-endpoint`, and whether `credentials-file` is set or Application Default Credentials are used; for `type = "azure"`, `account`, `container`, `endpoint`, and whether `account-key-file`, `client-secret-file` or `federated-token-file` is set or the managed identity is used. Never the credentials themselves.'
       placeholder: 'region = "auto", endpoint = "https://<account>.r2.cloudflarestorage.com"'
     validations:
       required: false
