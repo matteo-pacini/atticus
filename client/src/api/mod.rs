@@ -263,6 +263,15 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
 
     let mut builder = HttpClient::builder().default_headers(headers);
 
+    // reqwest defaults to a 30-second TCP_USER_TIMEOUT, which kills an
+    // upload whenever the server stops reading its body for that long,
+    // e.g. while its storage is busy. The kernel's retransmission timeout
+    // and keepalive probes still detect a dead peer.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    {
+        builder = builder.tcp_user_timeout(None);
+    }
+
     let cert_file = std::env::var_os("NIX_SSL_CERT_FILE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
