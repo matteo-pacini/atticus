@@ -477,6 +477,22 @@ in {
           client.succeed(f"curl -sL --fail-with-body -H 'Authorization: Bearer {root_token}' http://server:8080/test/{env_file_hash}.narinfo")
           client.succeed("test -z \"$(ls -A /tmp/env-xdg)\"")
 
+      with subtest("Check that we can push after an ephemeral login"):
+          client.succeed("${makeTestDerivation} ephemeral.nix")
+          ephemeral_file = client.succeed("nix-build --no-out-link ephemeral.nix").strip()
+          ephemeral_file_hash = ephemeral_file.removeprefix("/nix/store/")[:32]
+
+          client.succeed("mkdir /tmp/ephemeral-xdg")
+          client.succeed(
+              "export XDG_CONFIG_HOME=/tmp/ephemeral-xdg && "
+              "eval \"$(atticus login --ephemeral ephemeral http://server:8080 --token-file /tmp/env-token)\" && "
+              f"atticus push test {ephemeral_file} && "
+              "test -f \"$ATTICUS_EPHEMERAL_DIR/netrc\" && "
+              "rm -rf \"$ATTICUS_EPHEMERAL_DIR\""
+          )
+          client.succeed(f"curl -sL --fail-with-body -H 'Authorization: Bearer {root_token}' http://server:8080/test/{ephemeral_file_hash}.narinfo")
+          client.succeed("test -z \"$(ls -A /tmp/ephemeral-xdg)\"")
+
       with subtest("Check that we can pull a path"):
           client.succeed("atticus use readonly:test")
           # `atticus use` keeps cache.nixos.org in the substituters it writes.

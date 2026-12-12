@@ -267,7 +267,7 @@ impl fmt::Display for StructuredApiError {
 /// [`Url::join`] replaces the last path segment of a base that doesn't end
 /// with `/`, so `https://host/prefix` would send requests to
 /// `https://host/_api/…` instead of `https://host/prefix/_api/…`.
-fn parse_endpoint(endpoint: &str) -> Result<Url> {
+pub(crate) fn parse_endpoint(endpoint: &str) -> Result<Url> {
     let mut url = Url::parse(endpoint)?;
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
