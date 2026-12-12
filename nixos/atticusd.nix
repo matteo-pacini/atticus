@@ -25,7 +25,9 @@ let
         cat $configFile
 
         export ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64="YXR0aWN1cy1jaGVjay1jb25maWctZHVtbXkta2V5ISE="
-        export ATTICUS_SERVER_DATABASE_URL="sqlite://:memory:"
+        # PostgreSQL, not SQLite: a configFile that takes its URL from the environment may set
+        # database.max-connections above 1, which only SQLite rejects.
+        export ATTICUS_SERVER_DATABASE_URL="postgresql://check-config"
         ${lib.getExe cfg.package} --mode check-config -f $configFile
         cat <$configFile >$out
       '';
