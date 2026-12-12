@@ -414,8 +414,9 @@ async fn revoked_token_lists_only_public_caches() {
     );
 }
 
-/// A revoked token still reads a public cache and is refused a push to it, as
-/// a request without a token is.
+/// A revoked token behaves exactly like no token: it still reads a public
+/// cache, and its push to it is refused as unauthenticated (401), before the
+/// cache is known.
 #[tokio::test]
 async fn revoked_token_reads_public_cache_but_cannot_push() {
     let server = server_with_caches().await;
@@ -440,7 +441,7 @@ async fn revoked_token_reads_public_cache_but_cannot_push() {
         Some(&bearer(&alice)),
     )
     .await;
-    assert_eq!(push.status, StatusCode::FORBIDDEN);
+    assert_eq!(push.status, StatusCode::UNAUTHORIZED);
 }
 
 /// A push with a revoked token is refused and stores nothing.
