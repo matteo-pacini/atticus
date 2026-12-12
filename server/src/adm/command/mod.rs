@@ -1,10 +1,12 @@
 //! The subcommands, and the database access they share.
 
 pub mod cache_keys;
+pub mod generate_jwt_key;
 pub mod list_revocations;
 pub mod list_tokens;
 pub mod make_token;
 pub mod revoke_token;
+pub mod show_jwt_public_key;
 pub mod unrevoke_token;
 
 #[cfg(test)]

@@ -25,6 +25,10 @@ WARNING: --no-record: this token is not recorded, so list-tokens does not show
 it and `revoke-token --jti` cannot find it. Revoke it with `revoke-token --sub`,
 `--all`, or `--token`.";
 
+/// The error for a configuration that can verify tokens but not sign them.
+const VERIFY_ONLY_ERROR: &str = "This is a verify-only server: [jwt.signing] has no signing key. \
+Run make-token with a configuration that has the secret key (`token-secret-base64`).";
+
 /// Generate a new token.
 ///
 /// For example, to generate a token for Alice with read-write access
@@ -165,7 +169,7 @@ async fn make(sub: &MakeToken, config: &Config) -> Result<String> {
         .jwt
         .signing_config()
         .signer()
-        .ok_or_else(|| anyhow!("Pubkey-only JWT authentication cannot create signed JWTs"))?;
+        .ok_or_else(|| anyhow!(VERIFY_ONLY_ERROR))?;
     let encoded_token = token.encode(signer, issuer, audiences)?;
 
     let entry = registry_entry(
@@ -287,10 +291,11 @@ fn output(sub: &MakeToken, config: &Config) -> Result<String> {
     if sub.dump_claims {
         Ok(serde_json::to_string(token.opaque_claims())?)
     } else {
-        let signer =
-            config.jwt.signing_config().signer().ok_or_else(|| {
-                anyhow!("Pubkey-only JWT authentication cannot create signed JWTs")
-            })?;
+        let signer = config
+            .jwt
+            .signing_config()
+            .signer()
+            .ok_or_else(|| anyhow!(VERIFY_ONLY_ERROR))?;
 
         Ok(token.encode(
             signer,

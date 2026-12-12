@@ -21,7 +21,7 @@ use attic_server::config::Config;
 use attic_server::database::migration::Migrator;
 use attic_server::database::registry;
 use attic_server::testing::{
-    TEST_DATABASE_ACQUIRE_TIMEOUT, TEST_DATABASE_BUSY_TIMEOUT, TestServer, fake_nar_info,
+    Signing, TEST_DATABASE_ACQUIRE_TIMEOUT, TEST_DATABASE_BUSY_TIMEOUT, TestServer, fake_nar_info,
 };
 
 const STORE_PATH_HASH: &str = "3n58xw4373jp0ljirf06d8077j15pc4j";
@@ -479,4 +479,22 @@ fn narrow_grants_do_not_widen_broad_patterns() {
         !other.pull && other.push && !other.destroy_cache,
         "{other:?}"
     );
+}
+
+#[tokio::test]
+async fn verify_only_server_cannot_mint() {
+    for signing in [Signing::Rs256VerifyOnly, Signing::MlDsa44VerifyOnly] {
+        let server = TestServer::builder().signing(signing).build().await;
+        let sub = parse(&["--sub", "alice", "--validity", "1h"]).unwrap();
+        let errors = [
+            output(&sub, server.config()).unwrap_err().to_string(),
+            make(&sub, server.config()).await.unwrap_err().to_string(),
+        ];
+        for error in errors {
+            assert!(
+                error.contains("verify-only server") && error.contains("no signing key"),
+                "{signing:?}: {error}"
+            );
+        }
+    }
 }
