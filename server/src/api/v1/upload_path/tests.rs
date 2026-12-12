@@ -1,20 +1,30 @@
 use std::collections::HashMap;
+use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use bytes::Bytes;
 use futures::TryStreamExt;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::ActiveValue::Set;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+};
+use tokio::sync::Barrier;
+use tower::ServiceExt;
 
 use super::upload_path_new_chunked;
 use crate::database::entity::chunk::Entity as Chunk;
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::Entity as Object;
-use crate::testing::{TestServer, body_string, fake_nar_info};
-use attic::api::v1::upload_path::{ATTIC_NAR_INFO, UploadPathNarInfo};
+use crate::testing::{TestServer, body_bytes, body_string, eventually, fake_nar_info};
+use attic::api::v1::upload_path::{
+    ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
+    UploadPathResultKind,
+};
 use attic::chunking::chunk_stream;
 use attic::hash::Hash;
 
@@ -26,16 +36,7 @@ type Mutation = fn(&mut UploadPathNarInfo);
 /// Uploads `nar` with `info` in the `X-Attic-Nar-Info` header using an admin
 /// token, returning the status and body.
 async fn put(server: &TestServer, info: &UploadPathNarInfo, nar: &[u8]) -> (StatusCode, String) {
-    let req = TestServer::req(
-        Method::PUT,
-        "/_api/v1/upload-path",
-        Some(&server.admin_token()),
-    )
-    .header(ATTIC_NAR_INFO, serde_json::to_string(info).unwrap())
-    .body(Body::from(nar.to_vec()))
-    .unwrap();
-    let res = server.send(req).await;
-    (res.status(), body_string(res).await)
+    put_as(server, Some(&server.admin_token()), info, nar).await
 }
 
 #[tokio::test]
@@ -273,4 +274,684 @@ async fn test_chunked_upload_batches_chunkrefs_and_releases() {
         total <= 3 * num_chunks + 10,
         "{total} statements for {num_chunks} chunks"
     );
+}
+
+const OTHER_HASH: &str = "1n58xw4373jp0ljirf06d8077j15pc4j";
+
+/// Pseudo-random, incompressible bytes, so that content-defined chunking finds
+/// boundaries.
+fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Uploads `nar` with `info` as `token`, returning the status and body.
+async fn put_as(
+    server: &TestServer,
+    token: Option<&str>,
+    info: &UploadPathNarInfo,
+    nar: &[u8],
+) -> (StatusCode, String) {
+    let req = TestServer::req(Method::PUT, "/_api/v1/upload-path", token)
+        .header(ATTIC_NAR_INFO, serde_json::to_string(info).unwrap())
+        .body(Body::from(nar.to_vec()))
+        .unwrap();
+    let res = server.send(req).await;
+    (res.status(), body_string(res).await)
+}
+
+/// Uploads with the upload info in a body preamble of `size` bytes.
+async fn put_preamble(server: &TestServer, size: &str, body: Vec<u8>) -> (StatusCode, String) {
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .header(ATTIC_NAR_INFO_PREAMBLE_SIZE, size)
+    .body(Body::from(body))
+    .unwrap();
+    let res = server.send(req).await;
+    (res.status(), body_string(res).await)
+}
+
+async fn count<E: EntityTrait>(server: &TestServer) -> u64
+where
+    E::Model: Sync,
+{
+    E::find().count(server.db()).await.unwrap()
+}
+
+/// Waits until a failed upload has left no NAR, chunk, chunkref or object
+/// rows and no files behind.
+async fn wait_cleaned_up(server: &TestServer) {
+    eventually("a failed upload to be cleaned up", || async {
+        count::<Nar>(server).await == 0
+            && count::<Chunk>(server).await == 0
+            && count::<ChunkRef>(server).await == 0
+            && count::<Object>(server).await == 0
+            && server.storage_files().is_empty()
+    })
+    .await;
+}
+
+async fn narinfo(server: &TestServer, cache: &str, hash: &str) -> (StatusCode, String) {
+    let res = server
+        .get(
+            &format!("/{cache}/{hash}.narinfo"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    (res.status(), body_string(res).await)
+}
+
+#[tokio::test]
+async fn test_upload_with_header() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = random_bytes(4096, 1);
+
+    let result = server.upload("demo", &nar, STORE_PATH_HASH).await;
+    assert_eq!(result.kind, UploadPathResultKind::Uploaded);
+    assert!(result.file_size.unwrap() > 0);
+    assert_eq!(result.frac_deduplicated, None);
+
+    let nar_row = Nar::find()
+        .filter(nar::Column::State.eq(NarState::Valid))
+        .one(server.db())
+        .await
+        .unwrap()
+        .expect("no valid NAR");
+    assert_eq!(nar_row.num_chunks, 1);
+    assert_eq!(nar_row.nar_size, nar.len() as i64);
+    assert_eq!(
+        nar_row.nar_hash,
+        Hash::sha256_from_bytes(&nar).to_typed_base16()
+    );
+
+    let object = Object::find().one(server.db()).await.unwrap().unwrap();
+    assert_eq!(object.store_path_hash, STORE_PATH_HASH);
+    assert_eq!(object.created_by.as_deref(), Some("tester"));
+
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_upload_with_preamble() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let info = serde_json::to_vec(&fake_nar_info("demo", &nar, STORE_PATH_HASH)).unwrap();
+
+    let mut body = info.clone();
+    body.extend_from_slice(&nar);
+    let (status, body) = put_preamble(&server, &info.len().to_string(), body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let res = server
+        .get(
+            &format!("/demo/nar/{STORE_PATH_HASH}.nar"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_rejects_bad_preamble() {
+    let server = TestServer::with_config("max-nar-info-size = 512\n").await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let info = serde_json::to_vec(&fake_nar_info("demo", &nar, STORE_PATH_HASH)).unwrap();
+    let with_nar = |prefix: &[u8]| [prefix, nar.as_slice()].concat();
+
+    let cases = [
+        (
+            "abc".to_string(),
+            with_nar(&info),
+            "must be a valid unsigned integer",
+        ),
+        (
+            "513".to_string(),
+            with_nar(&[b' '; 513]),
+            "Upload info is too large",
+        ),
+        (
+            (info.len() + 10).to_string(),
+            info.clone(),
+            "Upload info doesn't match specified size",
+        ),
+        ("5".to_string(), with_nar(b"nope!"), "RequestError"),
+        ("0".to_string(), with_nar(b""), "RequestError"),
+    ];
+    for (size, body, message) in cases {
+        let (status, response) = put_preamble(&server, &size, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "size {size}: {response}");
+        assert!(response.contains(message), "size {size}: {response}");
+    }
+    assert_eq!(count::<Object>(&server).await, 0);
+}
+
+#[tokio::test]
+async fn test_rejects_missing_upload_info() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .body(Body::from("contents"))
+    .unwrap();
+    let res = server.send(req).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        body_string(res)
+            .await
+            .contains("X-Attic-Nar-Info must be set")
+    );
+}
+
+#[tokio::test]
+async fn test_preamble_takes_precedence_over_header() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let preamble = serde_json::to_vec(&fake_nar_info("demo", &nar, STORE_PATH_HASH)).unwrap();
+    let header = serde_json::to_string(&fake_nar_info("demo", &nar, OTHER_HASH)).unwrap();
+
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .header(ATTIC_NAR_INFO_PREAMBLE_SIZE, preamble.len().to_string())
+    .header(ATTIC_NAR_INFO, header)
+    .body(Body::from([preamble.as_slice(), &nar].concat()))
+    .unwrap();
+    assert_eq!(server.send(req).await.status(), StatusCode::OK);
+
+    let object = Object::find().one(server.db()).await.unwrap().unwrap();
+    assert_eq!(object.store_path_hash, STORE_PATH_HASH);
+}
+
+#[tokio::test]
+async fn test_rejects_wrong_nar_hash() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = random_bytes(4096, 1);
+    let info = fake_nar_info("demo", &random_bytes(4096, 2), STORE_PATH_HASH);
+
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Bad chunk hash or size"), "{body}");
+    wait_cleaned_up(&server).await;
+}
+
+#[tokio::test]
+async fn test_nar_size_bounds_the_body() {
+    let server = TestServer::with_config("[compression]\ntype = \"none\"\n").await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+
+    // Claiming more bytes than are sent fails.
+    let mut info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    info.nar_size += 10;
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    wait_cleaned_up(&server).await;
+
+    // Bytes past nar_size are ignored.
+    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    let (status, body) = put(&server, &info, &[nar.as_slice(), b"trailing"].concat()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let res = server
+        .get(
+            &format!("/demo/nar/{STORE_PATH_HASH}.nar"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    assert_eq!(body_bytes(res).await.as_ref(), nar.as_slice());
+}
+
+#[tokio::test]
+async fn test_chunked_upload() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = random_bytes(256 * 1024, 1);
+
+    let result = server.upload("demo", &nar, STORE_PATH_HASH).await;
+    assert_eq!(result.kind, UploadPathResultKind::Uploaded);
+    assert_eq!(result.frac_deduplicated, Some(0.0));
+
+    let nar_row = Nar::find()
+        .filter(nar::Column::State.eq(NarState::Valid))
+        .one(server.db())
+        .await
+        .unwrap()
+        .expect("no valid NAR");
+    assert!(
+        nar_row.num_chunks > 1,
+        "num_chunks = {}",
+        nar_row.num_chunks
+    );
+    assert_eq!(count::<ChunkRef>(&server).await, nar_row.num_chunks as u64);
+    assert_eq!(count::<Chunk>(&server).await, nar_row.num_chunks as u64);
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_chunked_upload_rejects_wrong_nar_hash() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = random_bytes(256 * 1024, 1);
+    let info = fake_nar_info("demo", &random_bytes(256 * 1024, 2), STORE_PATH_HASH);
+
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Bad NAR Hash or Size"), "{body}");
+
+    // The chunks themselves are valid and may stay for deduplication, but
+    // nothing may refer to the rejected NAR.
+    eventually("the rejected NAR to be removed", || async {
+        count::<Nar>(&server).await == 0
+            && count::<ChunkRef>(&server).await == 0
+            && count::<Object>(&server).await == 0
+    })
+    .await;
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_chunks_are_deduplicated() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let first = random_bytes(256 * 1024, 1);
+    let mut second = first[..192 * 1024].to_vec();
+    second.extend(random_bytes(64 * 1024, 2));
+
+    server.upload("demo", &first, STORE_PATH_HASH).await;
+    let result = server.upload("demo", &second, OTHER_HASH).await;
+    let frac = result.frac_deduplicated.unwrap();
+    assert!(frac > 0.5 && frac < 1.0, "frac_deduplicated = {frac}");
+
+    let chunkrefs = count::<ChunkRef>(&server).await;
+    let chunks = count::<Chunk>(&server).await;
+    assert!(
+        chunks < chunkrefs,
+        "{chunks} chunks for {chunkrefs} chunkrefs"
+    );
+    server.wait_holders_zero().await;
+
+    let res = server
+        .get(
+            &format!("/demo/nar/{OTHER_HASH}.nar"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_nar_is_deduplicated_across_caches() {
+    let server = TestServer::new().await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(4096, 1);
+
+    server.upload("a", &nar, STORE_PATH_HASH).await;
+    let result = server.upload("b", &nar, STORE_PATH_HASH).await;
+    assert_eq!(result.kind, UploadPathResultKind::Deduplicated);
+
+    assert_eq!(count::<Nar>(&server).await, 1);
+    assert_eq!(count::<Object>(&server).await, 2);
+    assert_eq!(
+        narinfo(&server, "b", STORE_PATH_HASH).await.0,
+        StatusCode::OK
+    );
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_nar_deduplication_requires_possession() {
+    let server = TestServer::new().await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(4096, 1);
+    server.upload("a", &nar, STORE_PATH_HASH).await;
+
+    // The right hash, but not the data.
+    let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+    let (status, body) = put(&server, &info, &random_bytes(4096, 2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Bad NAR Hash or Size"), "{body}");
+
+    // The right data, but the wrong size.
+    let mut info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+    info.nar_size += 1;
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    assert_eq!(count::<Object>(&server).await, 1);
+    assert_eq!(
+        narinfo(&server, "b", STORE_PATH_HASH).await.0,
+        StatusCode::NOT_FOUND
+    );
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_nar_deduplication_without_proof_of_possession() {
+    let server = TestServer::with_config("require-proof-of-possession = false\n").await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(4096, 1);
+    server.upload("a", &nar, STORE_PATH_HASH).await;
+
+    let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+    let (status, body) = put(&server, &info, b"").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result: UploadPathResult = serde_json::from_str(&body).unwrap();
+    assert_eq!(result.kind, UploadPathResultKind::Deduplicated);
+    assert_eq!(
+        narinfo(&server, "b", STORE_PATH_HASH).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn test_chunk_deduplication_requires_possession() {
+    let server = TestServer::new().await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(4096, 1);
+    server.upload("a", &nar, STORE_PATH_HASH).await;
+
+    // Hide the NAR from NAR-level deduplication, leaving its chunk.
+    let nar_row = Nar::find().one(server.db()).await.unwrap().unwrap();
+    nar::ActiveModel {
+        id: Set(nar_row.id),
+        state: Set(NarState::ConfirmedDeduplicated),
+        ..Default::default()
+    }
+    .update(server.db())
+    .await
+    .unwrap();
+
+    let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+    let (status, body) = put(&server, &info, &random_bytes(4096, 2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Bad chunk hash or size"), "{body}");
+
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count::<Chunk>(&server).await, 1);
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+async fn test_reupload_replaces_object() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let first = random_bytes(4096, 1);
+    let second = random_bytes(4096, 2);
+
+    server.upload("demo", &first, STORE_PATH_HASH).await;
+    server.upload("demo", &second, STORE_PATH_HASH).await;
+
+    assert_eq!(count::<Object>(&server).await, 1);
+    let (_, body) = narinfo(&server, "demo", STORE_PATH_HASH).await;
+    let expected = format!(
+        "NarHash: {}\n",
+        Hash::sha256_from_bytes(&second).to_typed_base16()
+    );
+    assert!(body.contains(&expected), "{body}");
+}
+
+#[tokio::test]
+async fn test_upload_permissions() {
+    let server = TestServer::new().await;
+    server.create_cache("private", false).await;
+    server.create_cache("public", true).await;
+    let nar = b"contents".to_vec();
+
+    let pull_only = server.token("private", |p| p.pull = true);
+    let push_all = server.token("*", |p| p.push = true);
+    let pusher = server.token("private", |p| p.push = true);
+
+    let cases = [
+        ("private", None, StatusCode::UNAUTHORIZED),
+        ("nonexistent", None, StatusCode::UNAUTHORIZED),
+        ("private", Some(&pull_only), StatusCode::FORBIDDEN),
+        ("public", None, StatusCode::FORBIDDEN),
+        ("nonexistent", Some(&push_all), StatusCode::NOT_FOUND),
+        ("private", Some(&pusher), StatusCode::OK),
+    ];
+    for (cache, token, expected) in cases {
+        let info = fake_nar_info(cache, &nar, STORE_PATH_HASH);
+        let (status, body) = put_as(&server, token.map(String::as_str), &info, &nar).await;
+        assert_eq!(status, expected, "{cache} with {token:?}: {body}");
+    }
+    assert_eq!(count::<Object>(&server).await, 1);
+}
+
+#[tokio::test]
+async fn test_compression_types() {
+    for (config_type, name) in [
+        ("none", "none"),
+        ("brotli", "br"),
+        ("zstd", "zstd"),
+        ("xz", "xz"),
+    ] {
+        for len in [4096, 256 * 1024] {
+            let server =
+                TestServer::with_config(&format!("[compression]\ntype = \"{config_type}\"\n"))
+                    .await;
+            server.create_cache("demo", false).await;
+            let result = server
+                .upload("demo", &random_bytes(len, 1), STORE_PATH_HASH)
+                .await;
+
+            let nar_row = Nar::find().one(server.db()).await.unwrap().unwrap();
+            assert_eq!(nar_row.compression, name);
+            let chunks = Chunk::find().all(server.db()).await.unwrap();
+            assert!(chunks.iter().all(|c| c.compression == name));
+            let stored: i64 = chunks.iter().map(|c| c.file_size.unwrap()).sum();
+            assert_eq!(
+                result.file_size,
+                Some(stored as usize),
+                "{config_type} {len}"
+            );
+
+            let (_, body) = narinfo(&server, "demo", STORE_PATH_HASH).await;
+            assert!(
+                body.contains(&format!("\nCompression: {name}\n")),
+                "{config_type} {len}: {body}"
+            );
+        }
+    }
+}
+
+/// Sends the same upload twice at once through clones of the router.
+async fn upload_concurrently(
+    server: &TestServer,
+    caches: [&str; 2],
+    nar: &[u8],
+) -> [StatusCode; 2] {
+    let barrier = Arc::new(Barrier::new(2));
+    let tasks = caches.map(|cache| {
+        let router = server.router();
+        let barrier = barrier.clone();
+        let info = serde_json::to_string(&fake_nar_info(cache, nar, STORE_PATH_HASH)).unwrap();
+        let req = TestServer::req(
+            Method::PUT,
+            "/_api/v1/upload-path",
+            Some(&server.admin_token()),
+        )
+        .header(ATTIC_NAR_INFO, info)
+        .body(Body::from(nar.to_vec()))
+        .unwrap();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status();
+            assert_eq!(status, StatusCode::OK, "{}", body_string(res).await);
+            status
+        })
+    });
+    let [a, b] = tasks;
+    [a.await.unwrap(), b.await.unwrap()]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_uploads_to_one_cache() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = random_bytes(256 * 1024, 1);
+
+    upload_concurrently(&server, ["demo", "demo"], &nar).await;
+
+    assert_eq!(count::<Object>(&server).await, 1);
+    let nars = count::<Nar>(&server).await;
+    assert!((1..=2).contains(&nars), "{nars} NARs");
+    let res = server
+        .get(
+            &format!("/demo/nar/{STORE_PATH_HASH}.nar"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_uploads_to_two_caches() {
+    let server = TestServer::new().await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(256 * 1024, 1);
+
+    upload_concurrently(&server, ["a", "b"], &nar).await;
+
+    assert_eq!(count::<Object>(&server).await, 2);
+    for cache in ["a", "b"] {
+        assert_eq!(
+            narinfo(&server, cache, STORE_PATH_HASH).await.0,
+            StatusCode::OK
+        );
+    }
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+#[ignore = "the system of an uploaded path is dropped, so the narinfo never has a System field"]
+async fn test_system_is_served() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let mut info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    info.system = Some("x86_64-linux".to_string());
+    let (status, body) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, body) = narinfo(&server, "demo", STORE_PATH_HASH).await;
+    assert!(body.contains("\nSystem: x86_64-linux\n"), "{body}");
+}
+
+#[tokio::test]
+async fn test_empty_nar() {
+    let server = TestServer::with_config("[compression]\ntype = \"none\"\n").await;
+    server.create_cache("demo", false).await;
+
+    server.upload("demo", b"", STORE_PATH_HASH).await;
+    let res = server
+        .get(
+            &format!("/demo/nar/{STORE_PATH_HASH}.nar"),
+            Some(&server.admin_token()),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body_bytes(res).await.is_empty());
+}
+
+/// Uploads the first half of a `len`-byte NAR, then fails the request body,
+/// and returns the response status and body.
+async fn upload_interrupted(server: &TestServer, len: usize) -> (StatusCode, String) {
+    let nar = random_bytes(len, 1);
+    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    let parts: Vec<Result<Bytes, io::Error>> = vec![
+        Ok(Bytes::copy_from_slice(&nar[..len / 2])),
+        Err(io::Error::other("client went away")),
+    ];
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .header(ATTIC_NAR_INFO, serde_json::to_string(&info).unwrap())
+    .body(Body::from_stream(futures::stream::iter(parts)))
+    .unwrap();
+    let res = server.send(req).await;
+    (res.status(), body_string(res).await)
+}
+
+#[tokio::test]
+async fn test_interrupted_chunked_body() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+
+    let (status, body) = upload_interrupted(&server, 256 * 1024).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    eventually("the interrupted upload to be cleaned up", || async {
+        count::<Nar>(&server).await == 0
+            && count::<ChunkRef>(&server).await == 0
+            && count::<Object>(&server).await == 0
+    })
+    .await;
+    server.wait_holders_zero().await;
+}
+
+#[tokio::test]
+#[ignore = "a request body that fails mid-upload of an unchunked NAR is reported as a 500 storage error instead of a 400"]
+async fn test_interrupted_unchunked_body() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+
+    let (status, body) = upload_interrupted(&server, 4096).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    wait_cleaned_up(&server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_storage_failure() {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+
+    let root = server.storage_path().to_owned();
+    set_permissions(&root, Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(root.join("probe"), b"").is_ok() {
+        // Permissions are not enforced, e.g. for root.
+        set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let nar = b"contents".to_vec();
+    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    let (status, body) = put(&server, &info, &nar).await;
+    set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("\"error\":\"InternalServerError\""), "{body}");
+    wait_cleaned_up(&server).await;
 }
