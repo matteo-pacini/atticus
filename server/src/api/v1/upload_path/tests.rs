@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -734,7 +734,8 @@ async fn test_upload_permissions() {
         ("private", None, StatusCode::UNAUTHORIZED),
         ("nonexistent", None, StatusCode::UNAUTHORIZED),
         ("private", Some(&pull_only), StatusCode::FORBIDDEN),
-        ("public", None, StatusCode::FORBIDDEN),
+        // Anonymous clients are refused before the cache is known.
+        ("public", None, StatusCode::UNAUTHORIZED),
         ("nonexistent", Some(&push_all), StatusCode::NOT_FOUND),
         ("private", Some(&pusher), StatusCode::OK),
     ];
@@ -957,4 +958,78 @@ async fn test_storage_failure() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(body.contains("\"error\":\"InternalServerError\""), "{body}");
     wait_cleaned_up(&server).await;
+}
+
+/// Returns a request body that yields `head`, then `tail` from a part that
+/// sets `read` when the server reads it.
+fn tracked_body(head: Vec<u8>, tail: Vec<u8>, read: Arc<AtomicBool>) -> Body {
+    let head = futures::stream::iter([Ok::<_, io::Error>(Bytes::from(head))]);
+    let tail = futures::stream::once(async move {
+        read.store(true, Ordering::SeqCst);
+        Ok(Bytes::from(tail))
+    });
+    Body::from_stream(head.chain(tail))
+}
+
+#[tokio::test]
+async fn test_unauthorised_upload_is_refused_before_reading_the_body() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let info = serde_json::to_vec(&fake_nar_info("demo", &nar, STORE_PATH_HASH)).unwrap();
+    let pull_only = server.token("demo", |p| p.pull = true);
+
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(pull_only.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let read = Arc::new(AtomicBool::new(false));
+        let req = TestServer::req(Method::PUT, "/_api/v1/upload-path", token)
+            .header(ATTIC_NAR_INFO_PREAMBLE_SIZE, info.len().to_string())
+            .body(tracked_body(
+                vec![],
+                [info.as_slice(), &nar].concat(),
+                read.clone(),
+            ))
+            .unwrap();
+        let res = server.send(req).await;
+        assert_eq!(res.status(), expected, "{token:?}");
+        assert!(
+            !read.load(Ordering::SeqCst),
+            "{token:?}: the preamble was read before authorisation"
+        );
+    }
+    assert_eq!(count::<Object>(&server).await, 0);
+}
+
+#[tokio::test]
+async fn test_deduplication_reads_only_nar_size() {
+    let server = TestServer::new().await;
+    server.create_cache("a", false).await;
+    server.create_cache("b", false).await;
+    let nar = random_bytes(4096, 1);
+    server.upload("a", &nar, STORE_PATH_HASH).await;
+
+    let read = Arc::new(AtomicBool::new(false));
+    let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+    let req = TestServer::req(
+        Method::PUT,
+        "/_api/v1/upload-path",
+        Some(&server.admin_token()),
+    )
+    .header(ATTIC_NAR_INFO, serde_json::to_string(&info).unwrap())
+    .body(tracked_body(nar.clone(), vec![0; 1 << 20], read.clone()))
+    .unwrap();
+    let res = server.send(req).await;
+    let status = res.status();
+    let body = body_string(res).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result: UploadPathResult = serde_json::from_str(&body).unwrap();
+    assert_eq!(result.kind, UploadPathResultKind::Deduplicated);
+    assert!(
+        !read.load(Ordering::SeqCst),
+        "the body was read past nar_size"
+    );
+    server.wait_holders_zero().await;
 }

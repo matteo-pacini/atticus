@@ -28,6 +28,7 @@ use tokio_util::io::StreamReader;
 use tracing::instrument;
 use uuid::Uuid;
 
+use crate::access::Error as AccessError;
 use crate::compression::{CompressionStream, CompressorFn};
 use crate::config::CompressionType;
 use crate::error::{ErrorKind, ServerError, ServerResult};
@@ -99,6 +100,17 @@ pub(crate) async fn upload_path(
     headers: HeaderMap,
     body: Body,
 ) -> ServerResult<Json<UploadPathResult>> {
+    // In preamble mode the upload info, and with it the cache name, is in the
+    // body, so the per-cache check below cannot run before the body is read.
+    // Refuse clients that may not push to any cache before reading anything.
+    match req_state.auth.token.get() {
+        None => return Err(ErrorKind::Unauthorized.into()),
+        Some(token) if !token.grants_push_anywhere() => {
+            return Err(AccessError::PermissionDenied.into());
+        }
+        Some(_) => {}
+    }
+
     let stream = body.into_data_stream();
     let mut stream =
         StreamReader::new(stream.map(|r| r.map_err(|e| io::Error::other(e.to_string()))));
@@ -254,6 +266,7 @@ async fn upload_path_dedup(
     existing_nar: NarGuard,
 ) -> ServerResult<Json<UploadPathResult>> {
     if state.config.require_proof_of_possession {
+        let stream = stream.take(upload_info.nar_size as u64);
         let (mut stream, nar_compute) = HashReader::new(stream, Sha256::new());
         tokio::io::copy(&mut stream, &mut tokio::io::sink())
             .await
