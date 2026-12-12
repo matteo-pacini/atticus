@@ -553,7 +553,7 @@ async fn test_nar_with_missing_chunk_is_unavailable() {
 }
 
 #[tokio::test]
-async fn test_nar_with_missing_file_is_internal_error() {
+async fn test_nar_with_missing_file_is_unavailable() {
     let server = TestServer::new().await;
     let cache = server.seed_cache("demo", |_| {}).await;
     let nar = server.seed_nar(|_| {}).await;
@@ -565,9 +565,9 @@ async fn test_nar_with_missing_file_is_internal_error() {
     let res = server
         .get(&format!("/demo/nar/{PRESENT}.nar"), Some(&token))
         .await;
-    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         body_string(res).await,
-        r#"{"code":500,"error":"InternalServerError","message":"The server encountered an internal error or misconfiguration."}"#
+        r#"{"code":503,"error":"IncompleteNar","message":"The requested NAR has missing chunks and needs to be repaired."}"#
     );
 }
