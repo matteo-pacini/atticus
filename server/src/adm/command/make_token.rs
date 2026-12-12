@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::Parser;
 use humantime::Duration;
+use uuid::Uuid;
 
 use crate::Opts;
 use attic::cache::CacheNamePattern;
@@ -98,7 +99,8 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
     Ok(())
 }
 
-/// Builds the unsigned token described by `sub`, expiring `sub.validity` from now.
+/// Builds the unsigned token described by `sub`, expiring `sub.validity` from now,
+/// with a random JWT ID.
 fn build_token(sub: &MakeToken) -> Result<Token> {
     let duration = ChronoDuration::from_std(sub.validity.into())?;
     let exp = Utc::now()
@@ -106,6 +108,7 @@ fn build_token(sub: &MakeToken) -> Result<Token> {
         .ok_or_else(|| anyhow!("Expiry timestamp overflowed"))?;
 
     let mut token = Token::new(sub.sub.to_owned(), &exp);
+    token.set_jwt_id(Uuid::new_v4().to_string());
 
     grant_permissions!(token, &sub.pull_patterns, pull);
     grant_permissions!(token, &sub.push_patterns, push);
