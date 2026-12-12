@@ -94,10 +94,20 @@ async fn upgrade_0_to_1(storage_path: &Path) -> ServerResult<()> {
             .is_file()
         {
             let name = file.file_name();
-            let name_bytes = name.as_os_str().as_bytes();
-            let parents = storage_path
-                .join(OsStr::from_bytes(&name_bytes[0..1]))
-                .join(OsStr::from_bytes(&name_bytes[0..2]));
+            let parents = match name.to_str() {
+                Some(name) => {
+                    let (level1, level2) = shard_dirs(name);
+                    storage_path.join(level1).join(level2)
+                }
+                // Not reachable through `get_path`, which takes UTF-8 names;
+                // shard by bytes so the upgrade still completes.
+                None => {
+                    let bytes = name.as_bytes();
+                    storage_path
+                        .join(OsStr::from_bytes(&bytes[..1]))
+                        .join(OsStr::from_bytes(&bytes[..bytes.len().min(2)]))
+                }
+            };
             let new_path = parents.join(name);
             fs::create_dir_all(&parents).await.map_err(|e| {
                 ErrorKind::StorageError(anyhow::anyhow!("Failed to create directory {}", e))
@@ -114,6 +124,16 @@ async fn upgrade_0_to_1(storage_path: &Path) -> ServerResult<()> {
     }
 
     Ok(())
+}
+
+/// Returns the two directory levels that the file `name` is stored under:
+/// its first character, and its first two characters (or just the first,
+/// if it has only one).
+fn shard_dirs(name: &str) -> (&str, &str) {
+    let mut ends = name.char_indices().map(|(i, c)| i + c.len_utf8());
+    let first = ends.next().unwrap_or(0);
+    let second = ends.next().unwrap_or(first);
+    (&name[..first], &name[..second])
 }
 
 impl LocalBackend {
@@ -148,15 +168,14 @@ impl LocalBackend {
     /// Returns the path of the file named `p`, under two levels of
     /// directories named after its first one and two characters.
     ///
-    /// Fails if `p` could resolve outside the storage root: if it contains
-    /// a path separator or NUL, or is `.` or `..`.
+    /// Fails if `p` is empty, or could resolve outside the storage root: if
+    /// it contains a path separator or NUL, or is `.` or `..`.
     fn get_path(&self, p: &str) -> ServerResult<PathBuf> {
-        if p.contains(['/', '\0']) || p == "." || p == ".." {
+        if p.is_empty() || p.contains(['/', '\0']) || p == "." || p == ".." {
             return Err(ErrorKind::StorageError(anyhow::anyhow!("Invalid file name {p:?}")).into());
         }
 
-        let level1 = &p[0..1];
-        let level2 = &p[0..2];
+        let (level1, level2) = shard_dirs(p);
         Ok(self.config.path.join(level1).join(level2).join(p))
     }
 }

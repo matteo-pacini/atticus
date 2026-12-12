@@ -142,7 +142,6 @@ async fn new_rejects_newer_version() {
 }
 
 #[tokio::test]
-#[ignore = "the 0 to 1 layout upgrade panics on a file whose name is a single byte"]
 async fn upgrade_0_to_1_handles_one_byte_name() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -263,7 +262,6 @@ async fn names_cannot_escape_root() {
 }
 
 #[tokio::test]
-#[ignore = "an empty file name panics instead of returning an error"]
 async fn empty_name_is_an_error() {
     let tmp = TempDir::new().unwrap();
     let b = backend(tmp.path()).await.unwrap();
@@ -274,7 +272,6 @@ async fn empty_name_is_an_error() {
 }
 
 #[tokio::test]
-#[ignore = "a file name starting with a multi-byte character panics on a byte-index slice"]
 async fn non_ascii_name_does_not_panic() {
     let tmp = TempDir::new().unwrap();
     let b = backend(tmp.path()).await.unwrap();
