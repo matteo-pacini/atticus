@@ -190,7 +190,7 @@ async fn get_store_path_info(
     }
 
     if narinfo.signature().is_none() {
-        let keypair = cache.keypair()?;
+        let keypair = cache.decrypt_keypair(state.keyring(), state.require_encrypted())?;
         narinfo.sign(&keypair);
     }
 

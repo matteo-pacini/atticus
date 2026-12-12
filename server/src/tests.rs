@@ -28,7 +28,7 @@ async fn run_migrations_keeps_the_shared_connection_open() {
     )
     .unwrap();
     config.database.acquire_timeout = crate::testing::TEST_DATABASE_ACQUIRE_TIMEOUT;
-    let state = StateInner::new(config).await;
+    let state = StateInner::new(config, None).await;
 
     run_migrations(&state).await.unwrap();
 
@@ -73,7 +73,7 @@ async fn run_migrations_on_a_file_database_uses_one_connection() {
     ))
     .unwrap();
     config.database.acquire_timeout = crate::testing::TEST_DATABASE_ACQUIRE_TIMEOUT;
-    let state = StateInner::new(config).await;
+    let state = StateInner::new(config, None).await;
 
     run_migrations(&state).await.unwrap();
 

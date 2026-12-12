@@ -56,6 +56,7 @@ use tower_http::trace::TraceLayer;
 use access::http::{AuthState, apply_auth};
 use access::revocation::{REFRESH_INTERVAL, Revocations};
 use attic::cache::CacheName;
+use cache_keyring::CacheKeyring;
 use config::{Config, DatabaseConfig, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
@@ -85,6 +86,9 @@ pub struct StateInner {
 
     /// The cached token revocation list.
     revocations: Revocations,
+
+    /// Keys that encrypt cache signing keypairs at rest.
+    keyring: Option<Arc<CacheKeyring>>,
 }
 
 /// Request state.
@@ -116,13 +120,24 @@ impl StateInner {
     /// Creates the server state for `config`.
     ///
     /// The database and the storage backend are opened on first use.
-    pub async fn new(config: Config) -> State {
+    pub async fn new(config: Config, keyring: Option<Arc<CacheKeyring>>) -> State {
         Arc::new(Self {
             config,
             database: OnceCell::new(),
             storage: OnceCell::new(),
             revocations: Revocations::default(),
+            keyring,
         })
+    }
+
+    /// Returns the keyring for cache signing keypairs, if one is configured.
+    fn keyring(&self) -> Option<&CacheKeyring> {
+        self.keyring.as_deref()
+    }
+
+    /// Returns whether plaintext cache signing keypairs are rejected.
+    fn require_encrypted(&self) -> bool {
+        self.config.cache_key_encryption.require_encrypted
     }
 
     /// Returns a handle to the database.
@@ -272,6 +287,8 @@ pub async fn run_api_server(
     shutdown: CancellationToken,
 ) -> Result<()> {
     eprintln!("Starting API server...");
+
+    cache_keyring::startup::check(&state).await.report()?;
 
     let listen = if let Some(cli_listen) = cli_listen {
         cli_listen
