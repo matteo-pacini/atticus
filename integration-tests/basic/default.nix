@@ -307,6 +307,10 @@ in {
 
       with subtest("Check that we can pull a path"):
           client.succeed("atticus use readonly:test")
+          # `atticus use` keeps cache.nixos.org in the substituters it writes.
+          # The VMs have no network, and Nix would retry it for seconds on
+          # every substitution.
+          client.succeed("sed -i 's| https://cache.nixos.org$||' ~/.config/nix/nix.conf")
           client.succeed(f"nix-store -r {test_file}")
           client.succeed(f"grep hello {test_file}")
 
