@@ -56,7 +56,7 @@ fn test_basic() {
 
                 let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmF0dGljLnJzL3YxIjp7ImNhY2hlcyI6eyJhbGwtKiI6eyJyIjoxfSwiYWxsLWNpLSoiOnsidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwidGVhbS0qIjp7ImNjIjoxLCJyIjoxLCJ3IjoxfX19LCJpYXQiOjE3MjgyMzI5OTYsIm5iZiI6MCwic3ViIjoibWVvdyJ9.wESluTI5K5v2W1WISGwAjazKMMUZBD-zSUYN-_XFN9I";
 
-                Token::from_jwt(token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
+                Token::from_jwt(token, &VerifyingKey::Hs256(dec_key), &None, &None).unwrap()
             }),
         ),
         (
@@ -69,7 +69,7 @@ fn test_basic() {
 
                 Token::from_jwt(
                     token,
-                    &SignatureType::RS256(Box::new(dec_key)),
+                    &VerifyingKey::Rs256(dec_key.public_key()),
                     &None,
                     &None,
                 )
@@ -176,16 +176,16 @@ macro_rules! assert_jwt_error {
     };
 }
 
-fn hs256(secret: &[u8]) -> SignatureType {
-    SignatureType::HS256(HS256Key::from_bytes(secret))
+fn hs256(secret: &[u8]) -> SigningKey {
+    SigningKey::Hs256(HS256Key::from_bytes(secret))
 }
 
-fn rs256() -> SignatureType {
-    SignatureType::RS256(Box::new(RS256_KEYPAIR.clone()))
+fn rs256() -> SigningKey {
+    SigningKey::Rs256(Box::new(RS256_KEYPAIR.clone()))
 }
 
-fn rs256_pubkey_only() -> SignatureType {
-    SignatureType::RS256PubkeyOnly(RS256_KEYPAIR.public_key())
+fn rs256_pubkey_only() -> VerifyingKey {
+    VerifyingKey::Rs256(RS256_KEYPAIR.public_key())
 }
 
 fn in_one_hour() -> DateTime<Utc> {
@@ -207,8 +207,26 @@ fn sign_raw_claims(secret: &[u8], custom: Value) -> String {
     HS256Key::from_bytes(secret).authenticate(claims).unwrap()
 }
 
-fn verify(token: &str, signature_type: &SignatureType) -> Result<Token> {
-    Token::from_jwt(token, signature_type, &None, &None)
+/// A key that verifies tokens in tests: a verifying key, or a signing key's
+/// verifying half.
+trait Verifier {
+    fn verifier(&self) -> VerifyingKey;
+}
+
+impl Verifier for SigningKey {
+    fn verifier(&self) -> VerifyingKey {
+        self.verifying_key()
+    }
+}
+
+impl Verifier for VerifyingKey {
+    fn verifier(&self) -> VerifyingKey {
+        self.clone()
+    }
+}
+
+fn verify(token: &str, key: &impl Verifier) -> Result<Token> {
+    Token::from_jwt(token, &key.verifier(), &None, &None)
 }
 
 #[test]
@@ -235,7 +253,7 @@ fn test_hs256_round_trip() {
 fn test_rs256_round_trip() {
     let encoded = team_token("bob").encode(&rs256(), &None, &None).unwrap();
 
-    for verifier in [rs256(), rs256_pubkey_only()] {
+    for verifier in [rs256().verifying_key(), rs256_pubkey_only()] {
         let decoded = verify(&encoded, &verifier).unwrap();
         assert_eq!(decoded.sub(), Some("bob"));
         assert!(
@@ -245,14 +263,6 @@ fn test_rs256_round_trip() {
                 .is_ok()
         );
     }
-}
-
-#[test]
-fn test_pubkey_only_cannot_encode() {
-    assert!(matches!(
-        team_token("bob").encode(&rs256_pubkey_only(), &None, &None),
-        Err(Error::PubkeyOnlyCannotCreateToken)
-    ));
 }
 
 #[test]
@@ -384,6 +394,7 @@ fn test_bound_issuer() {
 
     let with_issuer = team_token("alice").encode(&key, &issuer, &None).unwrap();
     let without_issuer = team_token("alice").encode(&key, &None, &None).unwrap();
+    let key = key.verifying_key();
 
     assert!(Token::from_jwt(&with_issuer, &key, &issuer, &None).is_ok());
     assert_jwt_error!(
@@ -407,6 +418,7 @@ fn test_bound_audiences() {
         .encode(&key, &None, &audiences(&["aud-a"]))
         .unwrap();
     let without_audience = team_token("alice").encode(&key, &None, &None).unwrap();
+    let key = key.verifying_key();
 
     assert!(Token::from_jwt(&with_audience, &key, &None, &audiences(&["aud-a", "aud-b"])).is_ok());
     assert_jwt_error!(
@@ -566,7 +578,7 @@ fn test_encoded_claims_format() {
         .pull = true;
 
     let encoded = token
-        .encode(&SignatureType::HS256(key.clone()), &None, &None)
+        .encode(&SigningKey::Hs256(key.clone()), &None, &None)
         .unwrap();
     let claims = key.verify_token::<Value>(&encoded, None).unwrap();
 
@@ -628,7 +640,7 @@ fn test_decode_rs256_pubkey() {
     let pubkey = decode_token_rs256_pubkey_base64(&BASE64_STANDARD.encode(public_pem)).unwrap();
 
     let encoded = team_token("bob").encode(&rs256(), &None, &None).unwrap();
-    let decoded = verify(&encoded, &SignatureType::RS256PubkeyOnly(pubkey)).unwrap();
+    let decoded = verify(&encoded, &VerifyingKey::Rs256(pubkey)).unwrap();
     assert_eq!(decoded.sub(), Some("bob"));
 }
 
@@ -675,32 +687,32 @@ fn test_tokens_from_jwt_simple_0_11() {
     let cases = [
         (
             COMPAT_RS256_TOKEN,
-            SignatureType::RS256(Box::new(rs256_key.clone())),
+            VerifyingKey::Rs256(rs256_key.public_key()),
             false,
         ),
         (
             COMPAT_RS256_TOKEN,
-            SignatureType::RS256PubkeyOnly(rs256_pubkey.clone()),
+            VerifyingKey::Rs256(rs256_pubkey.clone()),
             false,
         ),
         (
             COMPAT_RS256_TOKEN_BOUND,
-            SignatureType::RS256(Box::new(rs256_key)),
+            VerifyingKey::Rs256(rs256_key.public_key()),
             true,
         ),
         (
             COMPAT_RS256_TOKEN_BOUND,
-            SignatureType::RS256PubkeyOnly(rs256_pubkey),
+            VerifyingKey::Rs256(rs256_pubkey),
             true,
         ),
         (
             COMPAT_HS256_TOKEN,
-            SignatureType::HS256(hs256_key.clone()),
+            VerifyingKey::Hs256(hs256_key.clone()),
             false,
         ),
         (
             COMPAT_HS256_TOKEN_BOUND,
-            SignatureType::HS256(hs256_key),
+            VerifyingKey::Hs256(hs256_key),
             true,
         ),
     ];
@@ -751,7 +763,7 @@ fn test_tokens_from_jwt_simple_0_11() {
 
     // The bound tokens are still checked against the issuer and audience.
     let hs256_key =
-        SignatureType::HS256(decode_token_hs256_secret_base64(COMPAT_HS256_SECRET_BASE64).unwrap());
+        VerifyingKey::Hs256(decode_token_hs256_secret_base64(COMPAT_HS256_SECRET_BASE64).unwrap());
     assert_jwt_error!(
         Token::from_jwt(COMPAT_HS256_TOKEN, &hs256_key, &issuer, &None),
         JWTError::RequiredIssuerMissing
@@ -765,4 +777,529 @@ fn test_tokens_from_jwt_simple_0_11() {
         ),
         JWTError::RequiredAudienceMismatch
     );
+}
+
+/// A throwaway ML-DSA-44 key for tests only: the base64 of its raw 32-byte
+/// seed and of its raw 1312-byte public key. Never use it to sign real tokens.
+///
+/// Generated with OpenSSL 3.6.2:
+///
+/// ```text
+/// openssl genpkey -algorithm ML-DSA-44 -provparam ml-dsa.output_formats=seed-only \
+///   -outform DER -out k44.der
+/// tail -c 32 k44.der | base64 -w0 > ml-dsa-44.seed.b64
+/// openssl pkey -inform DER -in k44.der -pubout -outform DER | tail -c 1312 > pk44.bin
+/// base64 -w0 < pk44.bin > ml-dsa-44.pub.b64
+/// ```
+const TEST_ONLY_ML_DSA_44_SEED_BASE64: &str = include_str!("test-keys/ml-dsa-44.seed.b64");
+const TEST_ONLY_ML_DSA_44_PUBKEY_BASE64: &str = include_str!("test-keys/ml-dsa-44.pub.b64");
+
+/// A token signed by OpenSSL 3.6.2 with the ML-DSA-44 key above: subject
+/// `openssl`, expiry 4102444800 (2100-01-01), pull on `cache-ro`, and the
+/// key's RFC 7638 thumbprint as `kid`. The header and claims were written by
+/// hand, then:
+///
+/// ```text
+/// printf '%s.%s' "$header_b64url" "$claims_b64url" > input
+/// openssl pkeyutl -sign -rawin -keyform DER -inkey k44.der -in input -out sig.bin
+/// ```
+///
+/// with `kid` from
+/// `printf '{"alg":"ML-DSA-44","kty":"AKP","pub":"%s"}' "$pub_b64url" | openssl dgst -sha256 -binary`.
+const OPENSSL_ML_DSA_44_TOKEN: &str = include_str!("test-keys/openssl-ml-dsa-44.jwt");
+
+/// A token signed the same way with a throwaway ML-DSA-65 key, `alg:
+/// ML-DSA-65`, and that key's raw 1952-byte public key, in base64.
+const OPENSSL_ML_DSA_65_TOKEN: &str = include_str!("test-keys/openssl-ml-dsa-65.jwt");
+const ML_DSA_65_PUBKEY_BASE64: &str = include_str!("test-keys/ml-dsa-65.pub.b64");
+
+/// RFC 9964 Appendix A.1: the ML-DSA-44 public key of the all-zero seed, in
+/// base64url, its `kid`, and a JWS it signed, whose payload is not JSON.
+const RFC9964_A1_PUB: &str = include_str!("test-keys/rfc9964-a1-ml-dsa-44.pub");
+const RFC9964_A1_KID: &str = "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o";
+const RFC9964_A1_JWS: &str = include_str!("test-keys/rfc9964-a1-ml-dsa-44.jws");
+
+fn ml_dsa_44() -> SigningKey {
+    decode_secret_base64(Algorithm::MlDsa44, TEST_ONLY_ML_DSA_44_SEED_BASE64).unwrap()
+}
+
+fn ml_dsa_44_pubkey_only() -> VerifyingKey {
+    decode_pubkey_base64(Algorithm::MlDsa44, TEST_ONLY_ML_DSA_44_PUBKEY_BASE64).unwrap()
+}
+
+/// The jwt-simple key pair of the test seed, without a key ID.
+fn ml_dsa_44_without_kid() -> MLDSA44KeyPair {
+    MLDSA44KeyPair::from_bytes(
+        &BASE64_STANDARD
+            .decode(TEST_ONLY_ML_DSA_44_SEED_BASE64)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The `kid` header of a token, read without verifying it.
+fn header_kid(token: &str) -> Option<String> {
+    jwt_simple::token::Token::decode_metadata(token)
+        .unwrap()
+        .key_id()
+        .map(str::to_string)
+}
+
+/// Replaces the header of a token.
+fn with_header(token: &str, header: &str) -> String {
+    let (_, rest) = token.split_once('.').unwrap();
+    format!("{}.{rest}", URL_SAFE_NO_PAD.encode(header))
+}
+
+#[test]
+fn test_ml_dsa_44_rfc9964_vector() {
+    let key = decode_secret_base64(Algorithm::MlDsa44, &BASE64_STANDARD.encode([0u8; 32])).unwrap();
+    let verifier = key.verifying_key();
+    let VerifyingKey::MlDsa44(public) = &verifier else {
+        panic!("not an ML-DSA-44 key");
+    };
+    assert_eq!(URL_SAFE_NO_PAD.encode(public.to_bytes()), RFC9964_A1_PUB);
+    assert_eq!(verifier.key_id(), Some(RFC9964_A1_KID));
+
+    let raw_pub = URL_SAFE_NO_PAD.decode(RFC9964_A1_PUB).unwrap();
+    let pubkey_only =
+        decode_pubkey_base64(Algorithm::MlDsa44, &BASE64_STANDARD.encode(raw_pub)).unwrap();
+    assert_eq!(pubkey_only.key_id(), Some(RFC9964_A1_KID));
+
+    // The RFC's JWS verifies, then fails only because its payload is not a JWT.
+    for verifier in [&verifier, &pubkey_only] {
+        match verify(RFC9964_A1_JWS, verifier) {
+            Err(Error::TokenError(e)) => assert!(
+                e.downcast_ref::<serde_json::Error>().is_some(),
+                "unexpected error: {e:?}"
+            ),
+            other => panic!("expected a claims error, got {other:?}"),
+        }
+    }
+    let (signed, signature) = RFC9964_A1_JWS.rsplit_once('.').unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    signature[0] ^= 1;
+    let tampered = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature));
+    assert_jwt_error!(verify(&tampered, &verifier), JWTError::InvalidSignature);
+}
+
+#[test]
+fn test_ml_dsa_44_round_trip() {
+    let key = ml_dsa_44();
+    let encoded = team_token("carol").encode(&key, &None, &None).unwrap();
+
+    for verifier in [key.verifying_key(), ml_dsa_44_pubkey_only()] {
+        let decoded = verify(&encoded, &verifier).unwrap();
+        assert_eq!(decoded.sub(), Some("carol"));
+        assert!(
+            decoded
+                .get_permission_for_cache(&cache!("team-a"))
+                .require_push()
+                .is_ok()
+        );
+    }
+
+    // With a bound issuer and audience.
+    let issuer = Some("issuer-x".to_string());
+    let audiences = Some(["aud-a".to_string()].into());
+    let bound = team_token("carol")
+        .encode(&key, &issuer, &audiences)
+        .unwrap();
+    assert!(Token::from_jwt(&bound, &ml_dsa_44_pubkey_only(), &issuer, &audiences).is_ok());
+    assert_jwt_error!(
+        Token::from_jwt(&bound, &ml_dsa_44_pubkey_only(), &Some("y".into()), &None),
+        JWTError::RequiredIssuerMismatch
+    );
+
+    // Signing is hedged, so the signature changes but the claims do not.
+    let again = team_token("carol").encode(&key, &None, &None).unwrap();
+    assert_ne!(
+        again.rsplit_once('.').unwrap().1,
+        encoded.rsplit_once('.').unwrap().1
+    );
+}
+
+#[test]
+fn test_ml_dsa_44_jti_round_trip() {
+    let key = ml_dsa_44();
+    let mut token = team_token("carol");
+    token.set_jwt_id("0b6f6e4c-3333".to_string());
+    let encoded = token.encode(&key, &None, &None).unwrap();
+
+    for verifier in [key.verifying_key(), ml_dsa_44_pubkey_only()] {
+        let decoded = verify(&encoded, &verifier).unwrap();
+        assert_eq!(decoded.jwt_id(), Some("0b6f6e4c-3333"));
+    }
+}
+
+#[test]
+fn test_ml_dsa_44_wrong_key() {
+    let other =
+        decode_secret_base64(Algorithm::MlDsa44, &BASE64_STANDARD.encode([7u8; 32])).unwrap();
+    let encoded = team_token("carol").encode(&other, &None, &None).unwrap();
+    assert_jwt_error!(
+        verify(&encoded, &ml_dsa_44_pubkey_only()),
+        JWTError::KeyIdentifierMismatch
+    );
+
+    // The signature is checked even when the kid matches.
+    let forged = with_header(
+        &encoded,
+        &format!(
+            r#"{{"alg":"ML-DSA-44","typ":"JWT","kid":"{}"}}"#,
+            ml_dsa_44_pubkey_only().key_id().unwrap()
+        ),
+    );
+    assert_jwt_error!(
+        verify(&forged, &ml_dsa_44_pubkey_only()),
+        JWTError::InvalidSignature
+    );
+}
+
+#[test]
+fn test_kid_only_on_ml_dsa_44() {
+    let ml_dsa = team_token("carol")
+        .encode(&ml_dsa_44(), &None, &None)
+        .unwrap();
+    let kid = header_kid(&ml_dsa).expect("an ML-DSA-44 token has a kid");
+    assert_eq!(Some(kid.as_str()), ml_dsa_44_pubkey_only().key_id());
+    assert_eq!(Some(kid.as_str()), ml_dsa_44().verifying_key().key_id());
+    let VerifyingKey::MlDsa44(public) = ml_dsa_44_pubkey_only() else {
+        panic!("not an ML-DSA-44 key");
+    };
+    assert_eq!(kid, public.jwk_thumbprint());
+
+    let hs256_key = hs256(b"test secret key");
+    for (key, name) in [(hs256_key, "HS256"), (rs256(), "RS256")] {
+        let encoded = team_token("carol").encode(&key, &None, &None).unwrap();
+        assert_eq!(header_kid(&encoded), None, "{name}");
+        assert_eq!(key.verifying_key().key_id(), None, "{name}");
+    }
+}
+
+#[test]
+fn test_ml_dsa_44_kid_required() {
+    let claims = || Claims::with_custom_claims(json!({}), Duration::from_hours(1));
+
+    let without_kid = ml_dsa_44_without_kid().sign(claims()).unwrap();
+    assert_eq!(header_kid(&without_kid), None);
+    assert_jwt_error!(
+        verify(&without_kid, &ml_dsa_44_pubkey_only()),
+        JWTError::MissingJWTKeyIdentifier
+    );
+
+    let other_kid = ml_dsa_44_without_kid()
+        .with_key_id("other")
+        .sign(claims())
+        .unwrap();
+    assert_jwt_error!(
+        verify(&other_kid, &ml_dsa_44_pubkey_only()),
+        JWTError::KeyIdentifierMismatch
+    );
+
+    // A verifying key built without a key ID still requires the thumbprint.
+    let bare = VerifyingKey::MlDsa44(ml_dsa_44_without_kid().public_key());
+    assert_eq!(bare.key_id(), None);
+    assert_jwt_error!(
+        verify(&without_kid, &bare),
+        JWTError::MissingJWTKeyIdentifier
+    );
+    let encoded = team_token("carol")
+        .encode(&ml_dsa_44(), &None, &None)
+        .unwrap();
+    assert!(verify(&encoded, &bare).is_ok());
+}
+
+#[test]
+fn test_openssl_ml_dsa_44_token() {
+    for verifier in [ml_dsa_44_pubkey_only(), ml_dsa_44().verifying_key()] {
+        let token = verify(OPENSSL_ML_DSA_44_TOKEN.trim(), &verifier).unwrap();
+        assert_eq!(token.sub(), Some("openssl"));
+        assert_eq!(token.expires_at(), Some(4102444800));
+        let perm = token.get_permission_for_cache(&cache!("cache-ro"));
+        assert!(perm.pull && !perm.push);
+    }
+}
+
+#[test]
+fn test_ml_dsa_65_token_refused() {
+    let token = OPENSSL_ML_DSA_65_TOKEN.trim();
+    assert_eq!(
+        jwt_simple::token::Token::decode_metadata(token)
+            .unwrap()
+            .algorithm(),
+        "ML-DSA-65"
+    );
+    assert_jwt_error!(
+        verify(token, &ml_dsa_44_pubkey_only()),
+        JWTError::AlgorithmMismatch
+    );
+
+    assert!(matches!(
+        decode_pubkey_base64(Algorithm::MlDsa44, ML_DSA_65_PUBKEY_BASE64),
+        Err(Error::MlDsaPublicKeyLength { len: 1952 })
+    ));
+}
+
+/// No key verifies a token of another algorithm, even when the HS256 secret
+/// is the ML-DSA-44 seed or public key.
+#[test]
+fn test_algorithm_confusion_ml_dsa_44() {
+    let seed = BASE64_STANDARD
+        .decode(TEST_ONLY_ML_DSA_44_SEED_BASE64)
+        .unwrap();
+    let public = BASE64_STANDARD
+        .decode(TEST_ONLY_ML_DSA_44_PUBKEY_BASE64)
+        .unwrap();
+    let hs256_seed = hs256(&seed);
+    let hs256_public = hs256(&public);
+
+    let ml_dsa_token = team_token("carol")
+        .encode(&ml_dsa_44(), &None, &None)
+        .unwrap();
+    for verifier in [
+        hs256_seed.verifying_key(),
+        hs256_public.verifying_key(),
+        rs256_pubkey_only(),
+    ] {
+        assert_jwt_error!(
+            verify(&ml_dsa_token, &verifier),
+            JWTError::AlgorithmMismatch
+        );
+    }
+
+    for signer in [hs256_seed, hs256_public, rs256()] {
+        let encoded = team_token("carol").encode(&signer, &None, &None).unwrap();
+        assert_jwt_error!(
+            verify(&encoded, &ml_dsa_44_pubkey_only()),
+            JWTError::AlgorithmMismatch
+        );
+    }
+}
+
+/// Every key refuses `alg: none` and every algorithm Atticus does not offer,
+/// before checking the signature.
+#[test]
+fn test_unsupported_algorithms_refused() {
+    let encoded = team_token("carol")
+        .encode(&ml_dsa_44(), &None, &None)
+        .unwrap();
+    let kid = ml_dsa_44_pubkey_only().key_id().unwrap().to_string();
+    let verifiers = [
+        hs256(b"test secret key").verifying_key(),
+        rs256_pubkey_only(),
+        ml_dsa_44_pubkey_only(),
+    ];
+
+    for alg in [
+        "none",
+        "None",
+        "HS384",
+        "HS512",
+        "RS384",
+        "PS256",
+        "ES256",
+        "EdDSA",
+        "ML-DSA-65",
+        "ML-DSA-87",
+        "ml-dsa-44",
+        "hs256",
+    ] {
+        let header = format!(r#"{{"alg":"{alg}","typ":"JWT","kid":"{kid}"}}"#);
+        let forged = with_header(&encoded, &header);
+        let unsigned = format!("{}.", forged.rsplit_once('.').unwrap().0);
+        for verifier in &verifiers {
+            for token in [&forged, &unsigned] {
+                assert_jwt_error!(verify(token, verifier), JWTError::AlgorithmMismatch);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_decode_ml_dsa_44_key_errors() {
+    let b64 = |bytes: &[u8]| BASE64_STANDARD.encode(bytes);
+    let rsa_pem = b64(RS256_KEYPAIR.to_pem().unwrap().as_bytes());
+    let rsa_public_pem = b64(RS256_KEYPAIR.public_key().to_pem().unwrap().as_bytes());
+
+    assert!(matches!(
+        decode_secret_base64(Algorithm::MlDsa44, &rsa_pem),
+        Err(Error::MlDsaKeyIsPem)
+    ));
+    assert!(matches!(
+        decode_pubkey_base64(Algorithm::MlDsa44, &rsa_public_pem),
+        Err(Error::MlDsaKeyIsPem)
+    ));
+
+    // 54 bytes is OpenSSL's seed-only PKCS#8 DER, 1334 its public key DER.
+    for len in [0, 31, 33, 54] {
+        match decode_secret_base64(Algorithm::MlDsa44, &b64(&vec![1; len])) {
+            Err(Error::MlDsaSeedLength { len: l }) if l == len => (),
+            other => panic!("{len} bytes: {other:?}"),
+        }
+    }
+    for len in [32, 1311, 1313, 1334, 1952] {
+        match decode_pubkey_base64(Algorithm::MlDsa44, &b64(&vec![1; len])) {
+            Err(Error::MlDsaPublicKeyLength { len: l }) if l == len => (),
+            other => panic!("{len} bytes: {other:?}"),
+        }
+    }
+
+    for alg in [Algorithm::Hs256, Algorithm::Rs256, Algorithm::MlDsa44] {
+        assert!(matches!(
+            decode_secret_base64(alg, "!!!"),
+            Err(Error::Base64Error(_))
+        ));
+    }
+    for alg in [Algorithm::Rs256, Algorithm::MlDsa44] {
+        assert!(matches!(
+            decode_pubkey_base64(alg, "!!!"),
+            Err(Error::Base64Error(_))
+        ));
+    }
+}
+
+#[test]
+fn test_decode_rs256_and_hs256_key_errors() {
+    let b64 = |bytes: &[u8]| BASE64_STANDARD.encode(bytes);
+
+    // An ML-DSA-44 seed or public key, or an HS256 secret, is not an RSA key.
+    for raw in [vec![1; 32], vec![1; 1312]] {
+        assert!(matches!(
+            decode_secret_base64(Algorithm::Rs256, &b64(&raw)),
+            Err(Error::Rs256KeyNotPem)
+        ));
+        assert!(matches!(
+            decode_pubkey_base64(Algorithm::Rs256, &b64(&raw)),
+            Err(Error::Rs256KeyNotPem)
+        ));
+    }
+
+    assert!(matches!(
+        decode_pubkey_base64(Algorithm::Hs256, &b64(b"test secret key")),
+        Err(Error::Hs256HasNoPublicKey)
+    ));
+    assert!(matches!(
+        decode_secret_base64(Algorithm::Hs256, &b64(&[1; 11])),
+        Err(Error::ShortHs256Secret { len: 11 })
+    ));
+
+    // The RSA key policy applies.
+    let weak = b64(include_str!("strength/test-keys/rsa-2047.pem").as_bytes());
+    assert!(matches!(
+        decode_secret_base64(Algorithm::Rs256, &weak),
+        Err(Error::WeakRs256Key { bits: 2047 })
+    ));
+}
+
+#[test]
+fn test_key_error_messages_say_what_to_do() {
+    let seed = Error::MlDsaSeedLength { len: 54 }.to_string();
+    assert!(seed.contains("32-byte seed"), "{seed}");
+    assert!(seed.contains("openssl rand -base64 32"), "{seed}");
+    assert!(seed.contains("tail -c 32"), "{seed}");
+
+    let public = Error::MlDsaPublicKeyLength { len: 1952 }.to_string();
+    assert!(public.contains("1312 bytes"), "{public}");
+    assert!(public.contains("ML-DSA-65"), "{public}");
+    assert!(public.contains("tail -c 1312"), "{public}");
+
+    let pem = Error::MlDsaKeyIsPem.to_string();
+    assert!(pem.contains("32-byte seed"), "{pem}");
+    assert!(pem.contains("not PEM"), "{pem}");
+
+    assert!(Error::Rs256KeyNotPem.to_string().contains("PEM"));
+    assert!(Error::Hs256HasNoPublicKey.to_string().contains("HS256"));
+}
+
+/// The new decoders give the same keys as the legacy ones.
+#[test]
+fn test_decoders_match_legacy() {
+    let hs256_secret = COMPAT_HS256_SECRET_BASE64;
+    let SigningKey::Hs256(key) = decode_secret_base64(Algorithm::Hs256, hs256_secret).unwrap()
+    else {
+        panic!("not an HS256 key");
+    };
+    assert_eq!(
+        key.to_bytes(),
+        decode_token_hs256_secret_base64(hs256_secret)
+            .unwrap()
+            .to_bytes()
+    );
+
+    let SigningKey::Rs256(key) =
+        decode_secret_base64(Algorithm::Rs256, COMPAT_RS256_SECRET_BASE64).unwrap()
+    else {
+        panic!("not an RS256 key");
+    };
+    let legacy = decode_token_rs256_secret_base64(COMPAT_RS256_SECRET_BASE64).unwrap();
+    assert_eq!(key.to_der().unwrap(), legacy.to_der().unwrap());
+
+    let public_pem = BASE64_STANDARD.encode(legacy.public_key().to_pem().unwrap());
+    let VerifyingKey::Rs256(key) = decode_pubkey_base64(Algorithm::Rs256, &public_pem).unwrap()
+    else {
+        panic!("not an RS256 key");
+    };
+    assert_eq!(
+        key.to_der().unwrap(),
+        decode_token_rs256_pubkey_base64(&public_pem)
+            .unwrap()
+            .to_der()
+            .unwrap()
+    );
+
+    // Tokens issued before ML-DSA-44 verify under the new decoders.
+    assert!(verify(COMPAT_RS256_TOKEN, &VerifyingKey::Rs256(key)).is_ok());
+    let hs256 = decode_secret_base64(Algorithm::Hs256, hs256_secret).unwrap();
+    assert!(verify(COMPAT_HS256_TOKEN, &hs256).is_ok());
+}
+
+#[test]
+fn test_algorithm() {
+    let cases = [
+        (Algorithm::Hs256, "hs256", "HS256", false),
+        (Algorithm::Rs256, "rs256", "RS256", true),
+        (Algorithm::MlDsa44, "ml-dsa-44", "ML-DSA-44", false),
+    ];
+    for (alg, config_name, jose_name, deprecated) in cases {
+        assert_eq!(alg.jose_name(), jose_name);
+        assert_eq!(alg.is_deprecated(), deprecated);
+        let parsed: Algorithm = serde_json::from_value(json!(config_name)).unwrap();
+        assert_eq!(parsed, alg);
+        assert!(serde_json::from_value::<Algorithm>(json!(jose_name)).is_err());
+    }
+
+    for key in [hs256(b"test secret key"), rs256(), ml_dsa_44()] {
+        let encoded = team_token("carol").encode(&key, &None, &None).unwrap();
+        let header_alg = jwt_simple::token::Token::decode_metadata(&encoded)
+            .unwrap()
+            .algorithm()
+            .to_string();
+        assert_eq!(key.algorithm().jose_name(), header_alg);
+        assert_eq!(key.verifying_key().algorithm(), key.algorithm());
+    }
+}
+
+#[test]
+fn test_max_token_length() {
+    let key = hs256(b"test secret key");
+    let encode = |sub_len: usize| {
+        Token::new("a".repeat(sub_len), &in_one_hour())
+            .encode(&key, &None, &None)
+            .unwrap()
+    };
+
+    // The longest token that fits, and the next one up. Base64 encodes every
+    // 3 bytes of subject as 4, so start one block below the limit.
+    let mut sub_len = (MAX_TOKEN_LENGTH - encode(0).len()) / 4 * 3 - 3;
+    while encode(sub_len + 1).len() <= MAX_TOKEN_LENGTH {
+        sub_len += 1;
+    }
+    let longest = encode(sub_len);
+    let too_long = encode(sub_len + 1);
+    assert!(longest.len() <= MAX_TOKEN_LENGTH && longest.len() > MAX_TOKEN_LENGTH - 4);
+    assert!(too_long.len() > MAX_TOKEN_LENGTH);
+
+    assert!(verify(&longest, &key).is_ok());
+    assert_jwt_error!(verify(&too_long, &key), JWTError::TokenTooLong);
 }

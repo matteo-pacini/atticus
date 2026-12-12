@@ -49,7 +49,7 @@ use tempfile::TempDir;
 use toml::{Table, Value};
 use uuid::Uuid;
 
-use crate::access::{CachePermission, RS256KeyPair, SignatureType, Token};
+use crate::access::{CachePermission, RS256KeyPair, SigningKey, Token};
 use crate::config::{Config, JWTSigningConfig};
 use crate::database::entity::Json as DbJson;
 use crate::database::entity::cache::{self, Entity as Cache};
@@ -372,13 +372,18 @@ impl TestServer {
             *token.get_or_insert_permission_mut(pattern) = permission;
         }
 
-        let signature_type = match self.signing {
-            Signing::Rs256VerifyOnly => SignatureType::RS256(Box::new(rs256_keypair().clone())),
-            _ => self.config().jwt.signing_config.clone().into(),
+        let signer = match self.signing {
+            Signing::Rs256VerifyOnly => SigningKey::Rs256(Box::new(rs256_keypair().clone())),
+            _ => self
+                .config()
+                .jwt
+                .signing_config
+                .signer()
+                .expect("the signing config cannot sign"),
         };
 
         token
-            .encode(&signature_type, &spec.issuer, &spec.audiences)
+            .encode(&signer, &spec.issuer, &spec.audiences)
             .expect("failed to encode token")
     }
 

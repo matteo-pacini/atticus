@@ -153,8 +153,12 @@ async fn make(sub: &MakeToken, config: &Config) -> Result<String> {
     let token = build_token(sub)?;
     let issuer = &config.jwt.token_bound_issuer;
     let audiences = &config.jwt.token_bound_audiences;
-    let signature_type = config.jwt.signing_config.clone().into();
-    let encoded_token = token.encode(&signature_type, issuer, audiences)?;
+    let signer = config
+        .jwt
+        .signing_config
+        .signer()
+        .ok_or_else(|| anyhow!("Pubkey-only JWT authentication cannot create signed JWTs"))?;
+    let encoded_token = token.encode(&signer, issuer, audiences)?;
 
     let entry = registry_entry(
         &token,
@@ -248,10 +252,13 @@ fn output(sub: &MakeToken, config: &Config) -> Result<String> {
     if sub.dump_claims {
         Ok(serde_json::to_string(token.opaque_claims())?)
     } else {
-        let signature_type = config.jwt.signing_config.clone().into();
+        let signer =
+            config.jwt.signing_config.signer().ok_or_else(|| {
+                anyhow!("Pubkey-only JWT authentication cannot create signed JWTs")
+            })?;
 
         Ok(token.encode(
-            &signature_type,
+            &signer,
             &config.jwt.token_bound_issuer,
             &config.jwt.token_bound_audiences,
         )?)
