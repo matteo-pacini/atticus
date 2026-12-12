@@ -158,11 +158,17 @@ impl FakeRangeS3 {
 
     /// Stops serving and returns the requests seen. Call it once the client is
     /// done, so that a request the client never made does not block the test.
-    fn finish(mut self) -> Vec<SeenRequest> {
+    async fn finish(mut self) -> Vec<SeenRequest> {
         self.stop.store(true, Ordering::SeqCst);
         // Wakes a blocking accept so the thread sees the flag.
         let _ = TcpStream::connect(self.endpoint.trim_start_matches("http://"));
-        self.thread.take().unwrap().join().unwrap()
+        let thread = self.thread.take().unwrap();
+        // Joined off the runtime thread: the server thread may be blocked
+        // writing a body the client dropped unread, and only the client's
+        // connection task, which runs on this runtime, closes that socket.
+        tokio::task::spawn_blocking(move || thread.join().unwrap())
+            .await
+            .unwrap()
     }
 }
 
@@ -226,7 +232,10 @@ async fn truncated_body_is_resumed_with_range() {
 
     assert_eq!(result.unwrap(), object.len());
     assert!(data == object, "the resumed stream differs from the object");
-    assert_eq!(server.finish(), [FIRST_REQUEST, resume_request(300_000)]);
+    assert_eq!(
+        server.finish().await,
+        [FIRST_REQUEST, resume_request(300_000)]
+    );
 }
 
 #[tokio::test]
@@ -242,7 +251,7 @@ async fn short_partial_reply_is_resumed_again() {
     assert_eq!(result.unwrap(), object.len());
     assert!(data == object, "the resumed stream differs from the object");
     assert_eq!(
-        server.finish(),
+        server.finish().await,
         [
             FIRST_REQUEST,
             resume_request(300_000),
@@ -265,7 +274,10 @@ async fn resume_fails_when_object_changed() {
         data == object[..300_000],
         "the stream must stop where the body broke off"
     );
-    assert_eq!(server.finish(), [FIRST_REQUEST, resume_request(300_000)]);
+    assert_eq!(
+        server.finish().await,
+        [FIRST_REQUEST, resume_request(300_000)]
+    );
 }
 
 #[tokio::test]
@@ -282,7 +294,10 @@ async fn resume_rejects_a_reply_that_ignores_range() {
         data == object[..300_000],
         "the whole object must not be appended"
     );
-    assert_eq!(server.finish(), [FIRST_REQUEST, resume_request(300_000)]);
+    assert_eq!(
+        server.finish().await,
+        [FIRST_REQUEST, resume_request(300_000)]
+    );
 }
 
 /// The SDK validates any checksum header against the body it receives, so a
@@ -300,7 +315,10 @@ async fn object_checksum_on_a_range_fails_without_resuming_again() {
     let error = result.unwrap_err();
     assert!(error.to_string().contains("checksum"), "{error}");
     assert!(data == object, "the stream differs from the object");
-    assert_eq!(server.finish(), [FIRST_REQUEST, resume_request(300_000)]);
+    assert_eq!(
+        server.finish().await,
+        [FIRST_REQUEST, resume_request(300_000)]
+    );
 }
 
 #[tokio::test]
@@ -319,5 +337,5 @@ async fn resume_gives_up_after_repeated_drops() {
     let expected: Vec<_> = std::iter::once(FIRST_REQUEST)
         .chain((1..=resumes).map(|i| resume_request(i * 100_000)))
         .collect();
-    assert_eq!(server.finish(), expected);
+    assert_eq!(server.finish().await, expected);
 }
