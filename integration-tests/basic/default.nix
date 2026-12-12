@@ -479,6 +479,39 @@ in {
           client.succeed(f"curl -sfL -o /dev/null http://server:8080/test/nar/{test_file_hash}.nar")
       ''}
 
+      with subtest("Check that we can push derivers and outputs"):
+          def narinfo(path):
+              return f"curl -sL --fail-with-body http://server:8080/test/{path.removeprefix('/nix/store/')[:32]}.narinfo"
+
+          client.succeed("${makeTestDerivation} deriver.nix")
+          deriver_out = client.succeed("nix-build --no-out-link deriver.nix").strip()
+          deriver_drv = client.succeed(f"nix-store -q --deriver {deriver_out}").strip()
+          client.succeed(f"atticus push test {deriver_out}")
+          client.fail(narinfo(deriver_drv))
+          client.succeed(f"atticus push --include-derivers test {deriver_out}")
+          client.succeed(narinfo(deriver_drv))
+
+          client.succeed("${makeTestDerivation} outputs.nix")
+          outputs_out = client.succeed("nix-build --no-out-link outputs.nix").strip()
+          outputs_drv = client.succeed(f"nix-store -q --deriver {outputs_out}").strip()
+          client.succeed(f"atticus push test {outputs_drv}")
+          client.fail(narinfo(outputs_out))
+          client.succeed(f"atticus push --include-outputs test {outputs_drv}")
+          client.succeed(narinfo(outputs_out))
+
+          client.succeed("${makeTestDerivation} stdin-deriver.nix")
+          stdin_out = client.succeed("nix-build --no-out-link stdin-deriver.nix").strip()
+          stdin_drv = client.succeed(f"nix-store -q --deriver {stdin_out}").strip()
+          client.succeed(f"echo {stdin_out} | atticus push --stdin --include-derivers test")
+          client.succeed(narinfo(stdin_drv))
+
+          # Only the cache has the .drv now, so realising it must substitute it.
+          client.succeed(f"nix-store --delete {stdin_out} {stdin_drv}")
+          client.fail(f"ls {stdin_drv}")
+          client.succeed(f"nix-store -r {stdin_drv}")
+          client.succeed(f"ls {stdin_drv}")
+          client.succeed(f"grep hello {stdin_out}")
+
       with subtest("Check that we can trigger garbage collection"):
           test_file_hash = test_file.removeprefix("/nix/store/")[:32]
           client.succeed(f"curl -sL --fail-with-body http://server:8080/test/{test_file_hash}.narinfo")
