@@ -1020,7 +1020,9 @@ async fn prefer_stream_streams_from_endpoint() {
     );
 }
 
-/// Only presigning uses `public-endpoint`: streaming and deleting go to `endpoint`.
+/// Only presigning uses `public-endpoint`: streaming and deleting go to `endpoint`,
+/// also when both happen in the same other region on one backend, which caches a
+/// client per region.
 #[tokio::test]
 async fn public_endpoint_is_not_used_for_io() {
     let (addr, requests) = start_no_such_key_s3();
@@ -1030,8 +1032,11 @@ async fn public_endpoint_is_not_used_for_io() {
 
     for region in ["eu-west-1", "us-west-2"] {
         let file = s3_file(region, "configured-bucket", "dir/abc.chunk");
+        let public_url = "http://public.example:9000/configured-bucket/dir/abc.chunk";
+        assert_eq!(presign(&backend, &file).await.0, public_url);
         assert!(backend.download_file_db(&file, true).await.is_err());
         let _ = backend.delete_file_db(&file).await;
+        assert_eq!(presign(&backend, &file).await.0, public_url);
     }
 
     let requests = requests.lock().unwrap();
