@@ -2,7 +2,7 @@
 
 Atticus is a fork of [zhaofengli/attic](https://github.com/zhaofengli/attic), a
 self-hostable Nix binary cache. It is a Rust workspace (edition 2024) that is
-built and packaged with Nix (flake-parts + crane).
+built and packaged with Nix (a plain flake + crane).
 
 ## Environment
 
@@ -12,8 +12,8 @@ built and packaged with Nix (flake-parts + crane).
   fails in `attic/build.rs`.
 - The toolchain is nixpkgs `rustc`. There is no rustup and no
   `rust-toolchain.toml`. To pin another one for the packages and the dev shell,
-  set `perSystem.attic.toolchain` to a function of the package set (contract in
-  `flake/packages.nix`): normally built from nixpkgs' `rust_1_XX`, or, when a
+  set `toolchain` in `flake.nix` to a function of the package set (contract
+  there): normally built from nixpkgs' `rust_1_XX`, or, when a
   Rust newer than nixpkgs is needed, from a `rust-toolchain.toml` through
   rust-overlay, which adds a flake input.
 - The MSRV is `rust-version` in the root `[workspace.package]`. It equals the

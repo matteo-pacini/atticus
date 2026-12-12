@@ -5,17 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
 
-    flake-parts = {
-      url = "github:hercules-ci/flake-parts";
-      inputs.nixpkgs-lib.follows = "nixpkgs";
-    };
-
     crane.url = "github:ipetkov/crane";
-
-    nix-github-actions = {
-      url = "github:nix-community/nix-github-actions";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
 
     flake-compat = {
       url = "github:edolstra/flake-compat";
@@ -23,30 +13,75 @@
     };
   };
 
-  outputs = inputs @ { self, flake-parts, ... }: let
-    supportedSystems = [
+  outputs = { self, nixpkgs, nixpkgs-stable, crane, ... }: let
+    inherit (nixpkgs) lib;
+
+    systems = [
       "x86_64-linux"
       "aarch64-linux"
       "riscv64-linux"
       "aarch64-darwin"
     ];
 
-    inherit (inputs.nixpkgs) lib;
+    # The Rust toolchain to build and develop with. null uses nixpkgs' default
+    # toolchain. Otherwise, a function from a package set to the toolchain: it
+    # is called with each package set the build uses (native, static, cross),
+    # and must return one package providing `rustc`, `cargo`, `clippy` and
+    # `rustfmt` for that package set's target, with the standard library
+    # source at `lib/rustlib/src/rust/library`.
+    toolchain = null;
 
-    modules = builtins.foldl' (acc: f: f acc) ./flake [
-      builtins.readDir
-      (lib.filterAttrs (name: type:
-        type == "regular" && lib.hasSuffix ".nix" name
-      ))
-      (lib.mapAttrsToList (name: _:
-        lib.path.append ./flake name
-      ))
-    ];
+    makeCranePkgs = pkgs: let
+      craneLib = builtins.foldl' (acc: f: f acc) pkgs [
+        crane.mkLib
+        (craneLib:
+          if toolchain == null then craneLib
+          else craneLib.overrideToolchain toolchain
+        )
+      ];
+    in pkgs.callPackage ./crane.nix {
+      inherit craneLib;
+    };
 
-  in flake-parts.lib.mkFlake { inherit inputs; } {
-    imports = modules;
-    systems = supportedSystems;
+    makePackages = import ./flake/packages.nix { inherit lib makeCranePkgs; };
 
-    debug = true;
+    perSystem = lib.genAttrs systems (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+      packages = makePackages pkgs;
+      nixVersions = import ./flake/nix-versions.nix {
+        inherit lib pkgs;
+        cranePkgs = makeCranePkgs pkgs;
+      };
+    in {
+      inherit packages;
+      inherit (nixVersions) internalMatrix;
+
+      devShells = import ./flake/devshells.nix {
+        inherit lib pkgs packages toolchain;
+        nixVersionsManifest = nixVersions.manifestFile;
+      };
+
+      checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+        import ./flake/integration-tests.nix { inherit lib system nixpkgs nixpkgs-stable self; }
+        // import ./flake/module-checks.nix { inherit lib pkgs system nixpkgs nixpkgs-stable self; }
+      );
+    });
+
+    forAllSystems = name: lib.mapAttrs (_: outputs: outputs.${name}) perSystem;
+  in {
+    packages = forAllSystems "packages";
+    devShells = forAllSystems "devShells";
+    checks = forAllSystems "checks";
+    internalMatrix = forAllSystems "internalMatrix";
+
+    # In legacyPackages so that `nix flake show` and `nix flake check` don't walk them
+    legacyPackages.x86_64-linux.cross.riscv64-linux = {
+      inherit (makePackages nixpkgs.legacyPackages.x86_64-linux.pkgsCross.riscv64)
+        atticus atticus-client atticus-server;
+    };
+
+    overlays.default = import ./flake/overlays.nix { inherit makeCranePkgs; };
+
+    nixosModules = import ./flake/nixos.nix { overlay = self.overlays.default; };
   };
 }

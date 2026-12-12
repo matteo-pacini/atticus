@@ -1,114 +1,81 @@
 # Development shells
 
-toplevel @ { lib, flake-parts-lib, ... }:
+{ lib, pkgs, packages, toolchain, nixVersionsManifest }:
+
 let
-  inherit (lib)
-    mkOption
-    types
-    ;
-  inherit (flake-parts-lib)
-    mkPerSystemOption
-    ;
+  packageSets = with pkgs; {
+    rustc = if toolchain == null then [
+      rustc
+    ] else [
+      (toolchain pkgs)
+    ];
+
+    rust = [
+      cargo-audit
+      cargo-expand
+      cargo-outdated
+      cargo-edit
+      cargo-udeps
+      tokio-console
+    ];
+
+    linters = lib.optionals (toolchain == null) [
+      clippy
+      rustfmt
+    ] ++ [
+      editorconfig-checker
+    ];
+
+    utils = [
+      jq
+    ];
+
+    ops = [
+      postgresql
+      sqlite-interactive
+
+      skopeo
+      manifest-tool
+    ];
+
+    # Checks luajit rather than wrk: wrk's own meta allows every Unix,
+    # but its luajit dependency doesn't support some of them (e.g. riscv64)
+    bench = lib.optionals (lib.meta.availableOn pkgs.stdenv.hostPlatform luajit) [
+      wrk
+    ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+      perf
+    ];
+  };
 in
 {
-  options = {
-    perSystem = mkPerSystemOption {
-      options.attic.devshell = {
-        packageSets = mkOption {
-          type = types.attrsOf (types.listOf types.package);
-          default = {};
-        };
-        extraPackages = mkOption {
-          type = types.listOf types.package;
-          default = [];
-        };
-        extraArgs = mkOption {
-          type = types.attrsOf types.unspecified;
-          default = {};
-        };
-      };
+  default = pkgs.mkShell {
+    inputsFrom = [
+      packages.atticus
+    ];
+
+    packages = lib.flatten (lib.attrValues packageSets);
+
+    env = {
+      ATTICUS_DISTRIBUTOR = "dev";
+
+      RUST_SRC_PATH = if toolchain == null
+        then pkgs.rustPlatform.rustLibSrc
+        else "${toolchain pkgs}/lib/rustlib/src/rust/library";
+
+      NIX_PATH = "nixpkgs=${pkgs.path}";
+
+      # Used to build/test with alternative Nix versions (see AGENTS.md).
+      NIX_VERSIONS = nixVersionsManifest;
     };
   };
 
-  config = {
-    perSystem = { self', pkgs, config, ... }: let
-      cfg = config.attic.devshell;
-      toolchain = config.attic.toolchain pkgs;
-    in {
-      attic.devshell.packageSets = with pkgs; {
-        rustc = if config.attic.toolchain == null then [
-          rustc
-        ] else [
-          toolchain
-        ];
+  demo = pkgs.mkShell {
+    packages = [ packages.default ];
 
-        rust = [
-          cargo-audit
-          cargo-expand
-          cargo-outdated
-          cargo-edit
-          cargo-udeps
-          tokio-console
-        ];
-
-        linters = lib.optionals (config.attic.toolchain == null) [
-          clippy
-          rustfmt
-        ] ++ [
-          editorconfig-checker
-        ];
-
-        utils = [
-          jq
-        ];
-
-        ops = [
-          postgresql
-          sqlite-interactive
-
-          skopeo
-          manifest-tool
-        ];
-
-        # Checks luajit rather than wrk: wrk's own meta allows every Unix,
-        # but its luajit dependency doesn't support some of them (e.g. riscv64)
-        bench = lib.optionals (lib.meta.availableOn pkgs.stdenv.hostPlatform luajit) [
-          wrk
-        ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-          perf
-        ];
-      };
-
-      devShells.default = pkgs.mkShell (lib.recursiveUpdate {
-        inputsFrom = [
-          self'.packages.atticus
-        ];
-
-        packages = lib.flatten (lib.attrValues cfg.packageSets);
-
-        env = {
-          ATTICUS_DISTRIBUTOR = toplevel.config.attic.distributor;
-
-          RUST_SRC_PATH = if config.attic.toolchain == null
-            then pkgs.rustPlatform.rustLibSrc
-            else "${toolchain}/lib/rustlib/src/rust/library";
-
-          NIX_PATH = "nixpkgs=${pkgs.path}";
-
-          # Used to build/test with alternative Nix versions (see AGENTS.md).
-          NIX_VERSIONS = config.attic.nix-versions.manifestFile;
-        };
-      } cfg.extraArgs);
-
-      devShells.demo = pkgs.mkShell {
-        packages = [ self'.packages.default ];
-
-        shellHook = ''
-          >&2 echo
-          >&2 echo '🚀 Run `atticusd` to get started!'
-          >&2 echo
-        '';
-      };
-    };
+    shellHook = ''
+      >&2 echo
+      >&2 echo '🚀 Run `atticusd` to get started!'
+      >&2 echo
+    '';
   };
 }

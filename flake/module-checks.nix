@@ -1,171 +1,168 @@
-{ lib, inputs, self, ... }:
-{
-  perSystem = { pkgs, system, ... }: let
-    evalNixosWith = nixpkgs: modules: (import (nixpkgs + "/nixos/lib/eval-config.nix") {
-      inherit system;
-      modules = modules ++ [
-        { system.stateVersion = nixpkgs.lib.trivial.release; }
-      ];
-    }).config;
-    evalNixos = evalNixosWith inputs.nixpkgs;
+{ lib, pkgs, system, nixpkgs, nixpkgs-stable, self }:
 
-    countDeprecatedModuleWarnings = config:
-      lib.count (lib.hasPrefix "nixosModules.atticd is deprecated") config.warnings;
-
-    hasRenameWarning = config: option: lib.any (w:
-      lib.hasInfix "`services.atticd.${option}' defined in" w
-      && lib.hasInfix "renamed to `services.atticusd.${option}'" w
-    ) config.warnings;
-
-    hasCredentialsFileWarning = config: lib.any (w:
-      lib.hasInfix "`services.atticd.credentialsFile' defined in" w
-      && lib.hasInfix "renamed to `services.atticusd.environmentFile'" w
-    ) config.warnings;
-
-    oldOptions = evalNixos [
-      self.nixosModules.atticusd
-      {
-        services.atticd = {
-          enable = true;
-          credentialsFile = "/run/atticd.env";
-          mode = "api-server";
-          settings.listen = "[::]:8081";
-        };
-      }
+let
+  evalNixosWith = nixpkgs: modules: (import (nixpkgs + "/nixos/lib/eval-config.nix") {
+    inherit system;
+    modules = modules ++ [
+      { system.stateVersion = nixpkgs.lib.trivial.release; }
     ];
+  }).config;
+  evalNixos = evalNixosWith nixpkgs;
 
-    bothModules = evalNixos [
-      self.nixosModules.atticd
-      self.nixosModules.atticusd
-      {
-        services.atticusd = {
-          enable = true;
-          environmentFile = "/run/atticd.env";
-        };
-      }
-    ];
+  countDeprecatedModuleWarnings = config:
+    lib.count (lib.hasPrefix "nixosModules.atticd is deprecated") config.warnings;
 
-    pathLiteralWarning = "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store.";
+  hasRenameWarning = config: option: lib.any (w:
+    lib.hasInfix "`services.atticd.${option}' defined in" w
+    && lib.hasInfix "renamed to `services.atticusd.${option}'" w
+  ) config.warnings;
 
-    environmentFileWarnings = config:
-      lib.filter (lib.hasPrefix "services.atticusd.environmentFile ") config.warnings;
+  hasCredentialsFileWarning = config: lib.any (w:
+    lib.hasInfix "`services.atticd.credentialsFile' defined in" w
+    && lib.hasInfix "renamed to `services.atticusd.environmentFile'" w
+  ) config.warnings;
 
-    # Some messages throw unless their assertion fails, so test the assertion first.
-    passesEnvironmentFileAssertions = config: lib.all
-      (a: a.assertion || !lib.hasInfix "services.atticusd.environmentFile" a.message)
-      config.assertions;
+  oldOptions = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticd = {
+        enable = true;
+        credentialsFile = "/run/atticd.env";
+        mode = "api-server";
+        settings.listen = "[::]:8081";
+      };
+    }
+  ];
 
-    hasUnitEnvironmentFile = config: path:
-      lib.hasInfix "\nEnvironmentFile=${path}\n" config.systemd.units."atticd.service".text;
+  bothModules = evalNixos [
+    self.nixosModules.atticd
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/run/atticd.env";
+      };
+    }
+  ];
 
-    pathLiteralModules = [
-      self.nixosModules.atticusd
-      { services.atticusd = { enable = true; environmentFile = ./module-checks.nix; }; }
-    ];
-    pathLiteral = evalNixos pathLiteralModules;
-    # How a path reaches a unit is up to the user's nixpkgs, so check both inputs.
-    pathLiteralStable = evalNixosWith inputs.nixpkgs-stable pathLiteralModules;
+  pathLiteralWarning = "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store.";
 
-    pathLiteralCredentialsFile = evalNixos [
-      self.nixosModules.atticusd
-      { services.atticd = { enable = true; credentialsFile = ./module-checks.nix; }; }
-    ];
+  environmentFileWarnings = config:
+    lib.filter (lib.hasPrefix "services.atticusd.environmentFile ") config.warnings;
 
-    storePathString = evalNixos [
-      self.nixosModules.atticusd
-      {
-        services.atticusd = {
-          enable = true;
-          environmentFile = "/nix/store/00000000000000000000000000000000-atticusd.env";
-        };
-      }
-    ];
+  # Some messages throw unless their assertion fails, so test the assertion first.
+  passesEnvironmentFileAssertions = config: lib.all
+    (a: a.assertion || !lib.hasInfix "services.atticusd.environmentFile" a.message)
+    config.assertions;
 
-    s3Storage = credentials: evalNixos [
-      self.nixosModules.atticusd
-      {
-        services.atticusd = {
-          enable = true;
-          environmentFile = "/run/atticd.env";
-          settings.storage = {
-            type = "s3";
-            region = "us-east-1";
-            bucket = "atticus";
-          } // lib.optionalAttrs credentials {
-            credentials = {
-              access_key_id = "AKIA";
-              secret_access_key = "secret";
-            };
+  hasUnitEnvironmentFile = config: path:
+    lib.hasInfix "\nEnvironmentFile=${path}\n" config.systemd.units."atticd.service".text;
+
+  pathLiteralModules = [
+    self.nixosModules.atticusd
+    { services.atticusd = { enable = true; environmentFile = ./module-checks.nix; }; }
+  ];
+  pathLiteral = evalNixos pathLiteralModules;
+  # How a path reaches a unit is up to the user's nixpkgs, so check both inputs.
+  pathLiteralStable = evalNixosWith nixpkgs-stable pathLiteralModules;
+
+  pathLiteralCredentialsFile = evalNixos [
+    self.nixosModules.atticusd
+    { services.atticd = { enable = true; credentialsFile = ./module-checks.nix; }; }
+  ];
+
+  storePathString = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/nix/store/00000000000000000000000000000000-atticusd.env";
+      };
+    }
+  ];
+
+  s3Storage = credentials: evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/run/atticd.env";
+        settings.storage = {
+          type = "s3";
+          region = "us-east-1";
+          bucket = "atticus";
+        } // lib.optionalAttrs credentials {
+          credentials = {
+            access_key_id = "AKIA";
+            secret_access_key = "secret";
           };
         };
-      }
-    ];
+      };
+    }
+  ];
 
-    s3CredentialsWarnings = config:
-      lib.filter (lib.hasPrefix "services.atticusd.settings.storage.credentials ") config.warnings;
+  s3CredentialsWarnings = config:
+    lib.filter (lib.hasPrefix "services.atticusd.settings.storage.credentials ") config.warnings;
 
-    results = {
-      "services.atticd.enable warns" = hasRenameWarning oldOptions "enable";
-      "services.atticd.mode warns" = hasRenameWarning oldOptions "mode";
-      "services.atticd.settings warns" = hasRenameWarning oldOptions "settings";
-      "services.atticd.credentialsFile warns" = hasCredentialsFileWarning oldOptions;
-      "services.atticd.enable lands in services.atticusd" = oldOptions.services.atticusd.enable;
-      "services.atticd.credentialsFile lands in services.atticusd.environmentFile" =
-        oldOptions.services.atticusd.environmentFile == "/run/atticd.env";
-      "services.atticd.mode lands in services.atticusd" = oldOptions.services.atticusd.mode == "api-server";
-      "services.atticd.settings lands in services.atticusd" =
-        oldOptions.services.atticusd.settings.listen == "[::]:8081";
+  results = {
+    "services.atticd.enable warns" = hasRenameWarning oldOptions "enable";
+    "services.atticd.mode warns" = hasRenameWarning oldOptions "mode";
+    "services.atticd.settings warns" = hasRenameWarning oldOptions "settings";
+    "services.atticd.credentialsFile warns" = hasCredentialsFileWarning oldOptions;
+    "services.atticd.enable lands in services.atticusd" = oldOptions.services.atticusd.enable;
+    "services.atticd.credentialsFile lands in services.atticusd.environmentFile" =
+      oldOptions.services.atticusd.environmentFile == "/run/atticd.env";
+    "services.atticd.mode lands in services.atticusd" = oldOptions.services.atticusd.mode == "api-server";
+    "services.atticd.settings lands in services.atticusd" =
+      oldOptions.services.atticusd.settings.listen == "[::]:8081";
 
-      "both modules: one nixosModules.atticd warning" = countDeprecatedModuleWarnings bothModules == 1;
-      "both modules: one overlay" = lib.length bothModules.nixpkgs.overlays == 1;
-      "atticusd only: no nixosModules.atticd warning" = countDeprecatedModuleWarnings oldOptions == 0;
+    "both modules: one nixosModules.atticd warning" = countDeprecatedModuleWarnings bothModules == 1;
+    "both modules: one overlay" = lib.length bothModules.nixpkgs.overlays == 1;
+    "atticusd only: no nixosModules.atticd warning" = countDeprecatedModuleWarnings oldOptions == 0;
 
-      "unit is atticd.service" = bothModules.systemd.units ? "atticd.service";
-      "no atticusd.service" = !(bothModules.systemd.units ? "atticusd.service");
-      "StateDirectory is atticd" = bothModules.systemd.services.atticd.serviceConfig.StateDirectory == "atticd";
-      "atticusadm unit has StateDirectory atticd" =
-        lib.elem "StateDirectory=atticd" bothModules.services.atticusd.adminUnitProperties;
-      "atticusadm unit has Group" = lib.elem "Group=atticd" bothModules.services.atticusd.adminUnitProperties;
+    "unit is atticd.service" = bothModules.systemd.units ? "atticd.service";
+    "no atticusd.service" = !(bothModules.systemd.units ? "atticusd.service");
+    "StateDirectory is atticd" = bothModules.systemd.services.atticd.serviceConfig.StateDirectory == "atticd";
+    "atticusadm unit has StateDirectory atticd" =
+      lib.elem "StateDirectory=atticd" bothModules.services.atticusd.adminUnitProperties;
+    "atticusadm unit has Group" = lib.elem "Group=atticd" bothModules.services.atticusd.adminUnitProperties;
 
-      "environmentFile: absolute string passes the assertions" = passesEnvironmentFileAssertions bothModules;
-      "environmentFile: absolute string does not warn" =
-        environmentFileWarnings bothModules == [ ] && environmentFileWarnings oldOptions == [ ];
-      "environmentFile: absolute string is the unit's EnvironmentFile" =
-        hasUnitEnvironmentFile bothModules "/run/atticd.env";
-      "environmentFile: path literal warns" = environmentFileWarnings pathLiteral == [ pathLiteralWarning ];
-      "environmentFile: path literal passes the assertions" = passesEnvironmentFileAssertions pathLiteral;
-      "environmentFile: path literal is the unit's EnvironmentFile" =
-        hasUnitEnvironmentFile pathLiteral (toString ./module-checks.nix);
-      "environmentFile: path literal is the unit's EnvironmentFile on nixpkgs-stable" =
-        hasUnitEnvironmentFile pathLiteralStable (toString ./module-checks.nix);
-      "services.atticd.credentialsFile: path literal warns" =
-        environmentFileWarnings pathLiteralCredentialsFile == [ pathLiteralWarning ];
-      "services.atticd.credentialsFile: path literal passes the assertions" =
-        passesEnvironmentFileAssertions pathLiteralCredentialsFile;
-      "environmentFile: store path string fails the assertion" = lib.any
-        (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
-        storePathString.assertions;
+    "environmentFile: absolute string passes the assertions" = passesEnvironmentFileAssertions bothModules;
+    "environmentFile: absolute string does not warn" =
+      environmentFileWarnings bothModules == [ ] && environmentFileWarnings oldOptions == [ ];
+    "environmentFile: absolute string is the unit's EnvironmentFile" =
+      hasUnitEnvironmentFile bothModules "/run/atticd.env";
+    "environmentFile: path literal warns" = environmentFileWarnings pathLiteral == [ pathLiteralWarning ];
+    "environmentFile: path literal passes the assertions" = passesEnvironmentFileAssertions pathLiteral;
+    "environmentFile: path literal is the unit's EnvironmentFile" =
+      hasUnitEnvironmentFile pathLiteral (toString ./module-checks.nix);
+    "environmentFile: path literal is the unit's EnvironmentFile on nixpkgs-stable" =
+      hasUnitEnvironmentFile pathLiteralStable (toString ./module-checks.nix);
+    "services.atticd.credentialsFile: path literal warns" =
+      environmentFileWarnings pathLiteralCredentialsFile == [ pathLiteralWarning ];
+    "services.atticd.credentialsFile: path literal passes the assertions" =
+      passesEnvironmentFileAssertions pathLiteralCredentialsFile;
+    "environmentFile: store path string fails the assertion" = lib.any
+      (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
+      storePathString.assertions;
 
-      "settings.storage.credentials warns" = lib.length (s3CredentialsWarnings (s3Storage true)) == 1;
-      "S3 without settings.storage.credentials does not warn" = s3CredentialsWarnings (s3Storage false) == [ ];
-      "local storage does not warn about S3 credentials" = s3CredentialsWarnings bothModules == [ ];
-    };
-
-    # A check that throws counts as failed, so the report lists it by name.
-    failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
-  in {
-    checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-      module-aliases = pkgs.runCommand "module-aliases" {
-        failed = lib.concatMapStrings (name: "FAIL: ${name}\n") failed;
-        warnings = lib.concatStringsSep "\n" (oldOptions.warnings ++ bothModules.warnings);
-      } ''
-        if [ -n "$failed" ]; then
-          printf '%s' "$failed" >&2
-          printf 'Warnings:\n%s\n' "$warnings" >&2
-          exit 1
-        fi
-        touch $out
-      '';
-    };
+    "settings.storage.credentials warns" = lib.length (s3CredentialsWarnings (s3Storage true)) == 1;
+    "S3 without settings.storage.credentials does not warn" = s3CredentialsWarnings (s3Storage false) == [ ];
+    "local storage does not warn about S3 credentials" = s3CredentialsWarnings bothModules == [ ];
   };
+
+  # A check that throws counts as failed, so the report lists it by name.
+  failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
+in {
+  module-aliases = pkgs.runCommand "module-aliases" {
+    failed = lib.concatMapStrings (name: "FAIL: ${name}\n") failed;
+    warnings = lib.concatStringsSep "\n" (oldOptions.warnings ++ bothModules.warnings);
+  } ''
+    if [ -n "$failed" ]; then
+      printf '%s' "$failed" >&2
+      printf 'Warnings:\n%s\n' "$warnings" >&2
+      exit 1
+    fi
+    touch $out
+  '';
 }
