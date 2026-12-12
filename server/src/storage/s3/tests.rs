@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::testing::eventually;
+
 /// Set on the re-executed test binary to the name of the child test that should run for real.
 const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
 
@@ -387,7 +389,7 @@ struct FakeS3Log {
 /// How [`FakeS3`] answers `UploadPart`.
 #[derive(Clone, Copy)]
 struct PartBehaviour {
-    /// How long a successful part takes.
+    /// How long a successful part takes, unless its client hangs up first.
     delay: Duration,
     /// A part answered at once with `403 AccessDenied`.
     fail: Option<i32>,
@@ -503,7 +505,10 @@ impl FakeS3 {
                     "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".to_owned(),
                 ))
             } else {
-                std::thread::sleep(behaviour.delay);
+                let due = Instant::now() + behaviour.delay;
+                while Instant::now() < due && !Self::client_gone(&stream) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 if Self::client_gone(&stream) {
                     log.lock().unwrap().parts_cancelled.push(part);
                     None
@@ -651,7 +656,8 @@ async fn failed_part_ends_multipart_upload_early() {
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_multipart_upload_cancels_parts_before_abort() {
     let s3 = FakeS3::start(PartBehaviour {
-        delay: Duration::from_millis(500),
+        // Longer than any wait below: no part can be served before the drop.
+        delay: Duration::from_secs(60),
         fail: None,
     });
     let backend = s3.backend().await;
@@ -659,16 +665,22 @@ async fn dropped_multipart_upload_cancels_parts_before_abort() {
 
     let mut reader = data.as_slice();
     let upload = backend.upload_with_part_size("key".to_owned(), &mut reader, TEST_PART_SIZE);
-    tokio::time::timeout(Duration::from_millis(200), upload)
-        .await
-        .unwrap_err();
+    tokio::select! {
+        _ = upload => panic!("the upload finished"),
+        () = eventually("every part in flight to start", || async {
+            s3.log.lock().unwrap().parts_started.len() >= MAX_PARTS_IN_FLIGHT
+        }) => {}
+    }
 
     let aborted = s3.wait_for_abort().await;
-    // Lets every part that had started reach the point where it would be answered.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    eventually("every started part to be answered or cancelled", || async {
+        let log = s3.log.lock().unwrap();
+        log.parts_served.len() + log.parts_cancelled.len() == log.parts_started.len()
+    })
+    .await;
 
     let log = s3.log.lock().unwrap();
-    assert!(!log.parts_started.is_empty());
+    assert_eq!(log.parts_started.len(), MAX_PARTS_IN_FLIGHT);
     assert!(
         log.parts_started.iter().all(|(_, seq)| *seq < aborted),
         "parts connected after the abort: {:?}",
