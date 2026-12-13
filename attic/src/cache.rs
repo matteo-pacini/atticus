@@ -135,6 +135,19 @@ impl CacheNamePattern {
             None => self.pattern == name.as_str(),
         }
     }
+
+    /// Tests if the pattern matches every name that `other` matches.
+    ///
+    /// Every pattern contains itself.
+    pub fn contains(&self, other: &CacheNamePattern) -> bool {
+        // Matching `other` as a literal string is enough: `*` is the only
+        // wildcard a pattern may hold, and here it matches the `*`s of
+        // `other` as plain characters.
+        match &self.matcher {
+            Some(matcher) => matcher.matches(&other.pattern),
+            None => self.pattern == other.pattern,
+        }
+    }
 }
 
 impl FromStr for CacheNamePattern {
@@ -265,6 +278,31 @@ pub mod tests {
         let pattern2 = CacheNamePattern::new("same-pattern".to_string()).unwrap();
         assert_eq!(pattern1, pattern2);
         assert_ne!(pattern, pattern1);
+    }
+
+    #[test]
+    fn test_cache_name_pattern_contains() {
+        let pattern = |p: &str| CacheNamePattern::new(p.to_string()).unwrap();
+
+        for (outer, inner) in [
+            ("*", "prod"),
+            ("*", "team-*"),
+            ("team-*", "team-a*"),
+            ("team-*", "team-*"),
+            ("prod", "prod"),
+        ] {
+            assert!(pattern(outer).contains(&pattern(inner)), "{outer} {inner}");
+        }
+
+        for (outer, inner) in [
+            ("prod", "*"),
+            ("team-a*", "team-*"),
+            ("a*", "*b"),
+            ("*b", "a*"),
+            ("prod", "prod-*"),
+        ] {
+            assert!(!pattern(outer).contains(&pattern(inner)), "{outer} {inner}");
+        }
     }
 
     #[test]

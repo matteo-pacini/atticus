@@ -175,6 +175,7 @@ impl FromStr for NixKeypair {
         let (name, bytes) = decode_string(keypair, "keypair", KeyPair::BYTES, None)?;
 
         let keypair = KeyPair::from_slice(&bytes).map_err(Error::SignatureError)?;
+        keypair.validate().map_err(Error::SignatureError)?;
 
         Ok(Self {
             name: name.to_string(),

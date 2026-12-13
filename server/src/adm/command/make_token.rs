@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow};
@@ -115,11 +116,18 @@ pub struct MakeToken {
     destroy_cache_patterns: Vec<CacheNamePattern>,
 }
 
+/// Grants `$perm` on every pattern in `$patterns` that a pattern in `$list`
+/// contains.
+///
+/// The server applies only one entry to a cache, so a pattern also needs the
+/// grants of every broader pattern.
 macro_rules! grant_permissions {
-    ($token:ident, $list:expr, $perm:ident) => {
+    ($token:ident, $patterns:expr, $list:expr, $perm:ident) => {
         for pattern in $list {
-            let perm = $token.get_or_insert_permission_mut(pattern.to_owned());
-            perm.$perm = true;
+            for &granted in $patterns.iter().filter(|p| pattern.contains(p)) {
+                let perm = $token.get_or_insert_permission_mut(granted.to_owned());
+                perm.$perm = true;
+            }
         }
     };
 }
@@ -229,17 +237,44 @@ fn build_token(sub: &MakeToken) -> Result<Token> {
     let mut token = Token::new(sub.sub.to_owned(), &exp);
     token.set_jwt_id(Uuid::new_v4().to_string());
 
-    grant_permissions!(token, &sub.pull_patterns, pull);
-    grant_permissions!(token, &sub.push_patterns, push);
-    grant_permissions!(token, &sub.delete_patterns, delete);
-    grant_permissions!(token, &sub.create_cache_patterns, create_cache);
-    grant_permissions!(token, &sub.configure_cache_patterns, configure_cache);
+    let mut patterns: Vec<&CacheNamePattern> = [
+        &sub.pull_patterns,
+        &sub.push_patterns,
+        &sub.delete_patterns,
+        &sub.create_cache_patterns,
+        &sub.configure_cache_patterns,
+        &sub.configure_cache_retention_patterns,
+        &sub.destroy_cache_patterns,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // The server takes the first wildcard entry that matches a cache, in
+    // insertion order, so each pattern goes before the patterns that contain
+    // it: a pattern has more containers than any pattern strictly containing it.
+    let all = patterns.clone();
+    patterns.sort_by_cached_key(|p| Reverse(all.iter().filter(|q| q.contains(p)).count()));
+    for &pattern in &patterns {
+        token.get_or_insert_permission_mut(pattern.to_owned());
+    }
+
+    grant_permissions!(token, patterns, &sub.pull_patterns, pull);
+    grant_permissions!(token, patterns, &sub.push_patterns, push);
+    grant_permissions!(token, patterns, &sub.delete_patterns, delete);
+    grant_permissions!(token, patterns, &sub.create_cache_patterns, create_cache);
     grant_permissions!(
         token,
+        patterns,
+        &sub.configure_cache_patterns,
+        configure_cache
+    );
+    grant_permissions!(
+        token,
+        patterns,
         &sub.configure_cache_retention_patterns,
         configure_cache_retention
     );
-    grant_permissions!(token, &sub.destroy_cache_patterns, destroy_cache);
+    grant_permissions!(token, patterns, &sub.destroy_cache_patterns, destroy_cache);
 
     Ok(token)
 }
