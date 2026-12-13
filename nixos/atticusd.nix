@@ -127,14 +127,26 @@ let
   hasLocalPostgresDB =
     let
       url = cfg.settings.database.url or "";
+      # atticusd accepts both schemes.
+      hasPostgresScheme = lib.hasPrefix "postgresql://" url || lib.hasPrefix "postgres://" url;
+      queryParams = lib.splitString "&" (lib.last (lib.splitString "?" url));
+      hasQueryHost = lib.any (
+        param: lib.hasPrefix "host=" param || lib.hasPrefix "hostaddr=" param
+      ) queryParams;
+      # With no host in the authority, the query or PGHOST, the connection is local: a local
+      # socket, else localhost.
+      isHostless =
+        lib.hasPrefix "/" (lib.removePrefix "postgres://" (lib.removePrefix "postgresql://" url))
+        && !hasQueryHost;
       localStrings = [
         "localhost"
         "127.0.0.1"
+        "[::1]"
         "/run/postgresql"
       ];
       hasLocalStrings = lib.any (lib.flip lib.hasInfix url) localStrings;
     in
-    config.services.postgresql.enable && lib.hasPrefix "postgresql://" url && hasLocalStrings;
+    config.services.postgresql.enable && hasPostgresScheme && (isHostless || hasLocalStrings);
 in
 {
   imports =

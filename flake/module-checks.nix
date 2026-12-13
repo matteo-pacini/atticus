@@ -91,6 +91,41 @@ let
     }
   ];
 
+  # A server on a host with PostgreSQL enabled, whose database is at `url`.
+  withPostgres = url: evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.postgresql.enable = true;
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/run/atticd.env";
+        settings.database.url = url;
+      };
+    }
+  ];
+
+  # atticusd accepts both schemes. With no host, the connection is local: a
+  # local socket, else localhost.
+  localPostgresUrls = [
+    "postgresql:///attic?host=/run/postgresql"
+    "postgres:///attic?host=/run/postgresql"
+    "postgresql:///attic"
+    "postgresql://atticd@[::1]/attic"
+    "postgresql://atticd@localhost/attic"
+    "postgresql://atticd@127.0.0.1:5432/attic"
+  ];
+
+  # A host in the query overrides the missing one.
+  remotePostgresUrls = [
+    "postgresql://db.example/attic"
+    "postgresql:///attic?host=db.example"
+    "postgres:///attic?hostaddr=10.0.0.5"
+  ];
+
+  waitsForPostgres = config: let
+    unit = config.systemd.services.atticd;
+  in lib.elem "postgresql.target" unit.after && lib.elem "postgresql.target" unit.requires;
+
   s3Storage = credentials: evalNixos [
     self.nixosModules.atticusd
     {
@@ -172,7 +207,13 @@ let
     "settings.storage.credentials warns" = lib.length (s3CredentialsWarnings (s3Storage true)) == 1;
     "S3 without settings.storage.credentials does not warn" = s3CredentialsWarnings (s3Storage false) == [ ];
     "local storage does not warn about S3 credentials" = s3CredentialsWarnings bothModules == [ ];
-  };
+  } // lib.listToAttrs (map (url: lib.nameValuePair
+    "local PostgreSQL at ${url}: atticd waits for postgresql.target"
+    (waitsForPostgres (withPostgres url))
+  ) localPostgresUrls) // lib.listToAttrs (map (url: lib.nameValuePair
+    "remote PostgreSQL at ${url}: atticd does not wait for postgresql.target"
+    (!waitsForPostgres (withPostgres url))
+  ) remotePostgresUrls);
 
   # A check that throws counts as failed, so the report lists it by name.
   failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
