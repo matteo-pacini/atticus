@@ -16,7 +16,7 @@ use crate::command::SchemaError;
 use crate::command::tests::{TempDb, sqlite_connection};
 use attic::api::v1::upload_path::ATTIC_NAR_INFO;
 use attic::netrc::NETRC_TOKEN_LIMIT;
-use attic_server::access::Token;
+use attic_server::access::{CachePermission, Token};
 use attic_server::config::Config;
 use attic_server::database::migration::Migrator;
 use attic_server::database::registry;
@@ -428,4 +428,55 @@ fn short_token_or_dumped_claims_get_no_netrc_warning() {
     let claims = output(&sub, &dummy_config()).unwrap();
     assert!(claims.len() >= NETRC_TOKEN_LIMIT, "{}", claims.len());
     assert_eq!(netrc_warning(&sub, &claims), None);
+}
+
+/// Returns the permissions that the token minted with `args` grants on `cache`.
+fn permission_on(args: &[&str], cache: &str) -> CachePermission {
+    let base = ["--sub", "ci", "--validity", "1d"];
+    let sub = parse(&[&base[..], args].concat()).unwrap();
+    build_token(&sub)
+        .unwrap()
+        .get_permission_for_cache(&cache.parse().unwrap())
+}
+
+/// A flag grants its permission on each cache its pattern matches, even when
+/// another flag names a more specific pattern.
+#[test]
+fn overlapping_patterns_keep_every_grant() {
+    let args = ["--pull", "*", "--push", "prod"];
+    let prod = permission_on(&args, "prod");
+    assert!(prod.pull && prod.push, "{prod:?}");
+    let other = permission_on(&args, "other");
+    assert!(other.pull && !other.push, "{other:?}");
+}
+
+/// Of two nested wildcard patterns, the server applies the first that
+/// matches, so the narrower one must come first even when its flag comes
+/// later.
+#[test]
+fn nested_wildcard_patterns_keep_every_grant() {
+    for args in [
+        ["--pull", "team-*", "--push", "team-a*"],
+        ["--push", "team-a*", "--pull", "team-*"],
+    ] {
+        let narrow = permission_on(&args, "team-abc");
+        assert!(narrow.pull && narrow.push, "{args:?}: {narrow:?}");
+        let broad = permission_on(&args, "team-b");
+        assert!(broad.pull && !broad.push, "{args:?}: {broad:?}");
+    }
+}
+
+/// A narrower pattern's grants never reach the rest of a broader pattern.
+#[test]
+fn narrow_grants_do_not_widen_broad_patterns() {
+    let args = ["--push", "*", "--pull", "prod", "--destroy-cache", "team-*"];
+    let prod = permission_on(&args, "prod");
+    assert!(prod.pull && prod.push && !prod.destroy_cache, "{prod:?}");
+    let team = permission_on(&args, "team-a");
+    assert!(!team.pull && team.push && team.destroy_cache, "{team:?}");
+    let other = permission_on(&args, "other");
+    assert!(
+        !other.pull && other.push && !other.destroy_cache,
+        "{other:?}"
+    );
 }
