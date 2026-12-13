@@ -816,8 +816,14 @@ async fn debug_redacts_secret_access_key() {
     assert!(debug.contains("secret_access_key: <redacted>"), "{debug}");
 
     let backend = S3Backend::new(config).await.unwrap();
-    let debug = format!("{backend:?}");
-    assert!(!debug.contains("Wq8sEcReTk3yZp"), "{debug}");
+    for debug in [format!("{backend:?}"), format!("{backend:#?}")] {
+        assert!(!debug.contains("Wq8sEcReTk3yZp"), "{debug}");
+        assert!(debug.contains(r#"bucket: "configured-bucket""#), "{debug}");
+    }
+    assert_eq!(
+        format!("{backend:?}"),
+        format!("S3Backend {{ config: {:?}, .. }}", backend.config)
+    );
 }
 
 /// Answers every request with a modeled S3 `NoSuchKey` and records the request lines.

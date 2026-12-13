@@ -45,7 +45,9 @@ const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 const MAX_PARTS_IN_FLIGHT: usize = 4;
 
 /// The S3 remote file storage backend.
-#[derive(Debug)]
+///
+/// Its `Debug` output shows only the configuration, whose `Debug` redacts the
+/// secret access key. It leaves out the clients, which hold the credentials.
 pub struct S3Backend {
     client: Client,
 
@@ -56,6 +58,14 @@ pub struct S3Backend {
     region_clients: Mutex<HashMap<String, Client>>,
 
     config: S3StorageConfig,
+}
+
+impl fmt::Debug for S3Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Backend")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 /// S3 remote file storage configuration.
