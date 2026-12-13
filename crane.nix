@@ -84,12 +84,17 @@ let
   #   order (Nix's own Meson build links them inside --start-group). GNU ld
   #   scans each archive once and leaves symbols undefined; lld does not
   #   depend on the order.
+  # - rustc links musl targets with -nodefaultlibs, and Rust's
+  #   compiler_builtins stands in for libgcc but has no __clear_cache.
+  #   pcre2's JIT (via Nix's libgit2) calls it on targets whose instruction
+  #   cache must be flushed, such as aarch64. Link-args go after
+  #   compiler_builtins, so libgcc only supplies what is still undefined.
   #
   # Cargo merges CARGO_BUILD_RUSTFLAGS with `build.rustflags` and, with a
   # `--target`, applies it to target code only.
   staticNixStoreArgs = lib.optionalAttrs stdenv.hostPlatform.isStatic {
     nativeBuildInputs = nativeBuildInputs ++ [ buildPackages.lld ];
-    CARGO_BUILD_RUSTFLAGS = "-C relocation-model=static -C link-arg=-fuse-ld=lld";
+    CARGO_BUILD_RUSTFLAGS = "-C relocation-model=static -C link-arg=-fuse-ld=lld -C link-arg=-lgcc";
   };
 
   # pkgsStatic propagates buildInputs, so the package would record the static
