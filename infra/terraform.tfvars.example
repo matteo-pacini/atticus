@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (ignored by git) and fill in.
+cloudflare_account_id = "0123456789abcdef0123456789abcdef"
+route53_zone_id       = "Z0123456789ABCDEFGHIJ"
+aws_profile           = "atticus-dns"
+ssh_public_key        = "ssh-ed25519 AAAA...replace-me... installer"
+
+# dns_zone_name   = "matteopacini.me"
+# cache_hostname  = "atticus.matteopacini.me"
+# hcloud_location = "fsn1"
+# r2_location     = "weur"
