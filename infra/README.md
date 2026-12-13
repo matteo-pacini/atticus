@@ -425,7 +425,7 @@ Running servers apply a revocation within about 10 seconds. To revoke every toke
 
 ### The KEK and `atticusadm cache-keys`
 
-atticusd gets the KEK as the systemd credential `atticus-cache-kek`. `atticusd-atticusadm` runs atticusadm with atticd.service's settings, but not with that credential. So token commands work through it, but `atticusd-atticusadm cache-keys …` (status, encrypt, rewrap, decrypt: what a KEK rotation needs) doesn't see the KEK. Letting the NixOS module pass the credential is a follow-up. Until then, run those commands in a transient unit with the same settings plus `LoadCredential=atticus-cache-kek:/run/agenix/cache-kek`.
+atticusd gets the KEK as the systemd credential `atticus-cache-kek`. `atticusd-atticusadm` runs atticusadm with atticd.service's settings, but not with that credential. So token commands work through it, but `atticusd-atticusadm cache-keys …` (status, encrypt, rewrap, decrypt: what a KEK rotation needs) doesn't see the KEK. Pull request #103 adds `services.atticusd.cacheKekFile`, which passes the KEK as a credential to atticd.service and to the wrapper's transient unit; once it merges, `nixos/module/atticusd.nix` can set that option instead of its own `LoadCredential`. Until then, run those commands in a transient unit with the same settings plus `LoadCredential=atticus-cache-kek:/run/agenix/cache-kek`.
 
 ## Post-quantum keys
 
