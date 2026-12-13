@@ -5,7 +5,7 @@
 //! The implementation is based on the specifications at <https://github.com/fzakaria/nix-http-binary-cache-api-spec>.
 
 use std::collections::VecDeque;
-use std::io::Error as IoError;
+use std::io::{Error as IoError, ErrorKind as IoErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,13 +19,14 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use futures::TryStreamExt as _;
+use bytes::Bytes;
 use futures::future::Either;
 use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
-use tokio::io::BufReader;
-use tokio_util::io::ReaderStream;
+use tokio::io::AsyncRead;
+use tokio_util::io::{ReaderStream, StreamReader};
 use tracing::instrument;
 
 use crate::database::AtticDatabase;
@@ -253,7 +254,7 @@ async fn get_nar(
         match storage.download_file_db(remote_file, false).await? {
             Download::Url(url) => Ok(Redirect::temporary(&url).into_response()),
             Download::AsyncRead(stream) => {
-                let stream = ReaderStream::new(stream).map_err(|e| {
+                let stream = read_chunk_file(stream, chunk.file_size).map_err(|e| {
                     tracing::error!(%e, "Stream error");
                     e
                 });
@@ -276,24 +277,28 @@ async fn get_nar(
         }
 
         let decompress = serves_decompressed(&nar);
-        let streamer = move |chunk: Either<Download, ChunkModel>,
+        let streamer = move |chunk: Either<(Download, Option<i64>), ChunkModel>,
                              storage: Arc<StorageBackendImpl>| async move {
-            let download = match chunk {
-                Either::Left(download) => download,
-                Either::Right(chunk) => storage
-                    .download_file_db(&chunk.remote_file.0, true)
-                    .await
-                    .map_err(io_error)?,
+            let (download, file_size) = match chunk {
+                Either::Left(first) => first,
+                Either::Right(chunk) => (
+                    storage
+                        .download_file_db(&chunk.remote_file.0, true)
+                        .await
+                        .map_err(io_error)?,
+                    chunk.file_size,
+                ),
             };
             match download {
                 Download::Url(_) => Err(IoError::other("URLs not supported for NAR reassembly")),
                 Download::AsyncRead(stream) => {
+                    let stream = read_chunk_file(stream, file_size);
                     let stream: BoxStream<_> = if decompress {
-                        Box::pin(ReaderStream::new(BrotliDecoder::new(BufReader::new(
+                        Box::pin(ReaderStream::new(BrotliDecoder::new(StreamReader::new(
                             stream,
                         ))))
                     } else {
-                        Box::pin(ReaderStream::new(stream))
+                        stream
                     };
                     Ok(stream)
                 }
@@ -305,10 +310,9 @@ async fn get_nar(
 
         // Opened before the status is sent: once the 200 is out, a failure can
         // only truncate the body. A missing later chunk still aborts mid-stream.
-        let first = storage
-            .download_file_db(&chunks.next().unwrap().remote_file.0, true)
-            .await?;
-        let chunks: VecDeque<_> = std::iter::once(Either::Left(first))
+        let first = chunks.next().unwrap();
+        let first_download = storage.download_file_db(&first.remote_file.0, true).await?;
+        let chunks: VecDeque<_> = std::iter::once(Either::Left((first_download, first.file_size)))
             .chain(chunks.map(Either::Right))
             .collect();
 
@@ -329,6 +333,35 @@ async fn get_nar(
         )
             .into_response())
     }
+}
+
+/// Streams a chunk file as stored, failing with an IO error if it ends
+/// before `file_size` bytes.
+///
+/// Once the response status is sent, the only way to signal a short chunk
+/// file is to abort the body, so it isn't mistaken for a complete NAR.
+fn read_chunk_file(
+    file: impl AsyncRead + Send + Unpin + 'static,
+    file_size: Option<i64>,
+) -> BoxStream<'static, Result<Bytes, IoError>> {
+    let mut stream = ReaderStream::new(file);
+    async_stream::try_stream! {
+        let mut read: u64 = 0;
+        while let Some(bytes) = stream.next().await {
+            let bytes = bytes?;
+            read += bytes.len() as u64;
+            yield bytes;
+        }
+        if let Some(expected) = file_size.and_then(|size| u64::try_from(size).ok())
+            && read < expected
+        {
+            Err(IoError::new(
+                IoErrorKind::UnexpectedEof,
+                format!("Chunk file ended after {read} of {expected} bytes"),
+            ))?;
+        }
+    }
+    .boxed()
 }
 
 pub fn get_router() -> Router {
