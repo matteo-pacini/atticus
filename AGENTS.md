@@ -73,8 +73,8 @@ Slower checks, for changes that warrant them:
   of the `Run unit tests` step in `.github/workflows/ci.yml` with `NIX_KEY`
   set, e.g. `NIX_KEY=2.34`. It builds
   `.#internalMatrix.<system>."<key>".attic-tests` and runs every binary in its
-  `bin/`. On a cold Nix store this takes 10-20 min. It exits non-zero if any
-  test binary fails.
+  `bin/`. It is slow on a cold Nix store. It exits non-zero if any test binary
+  fails.
   Matrix keys are `default` and `2.34`.
 - If you touched `attic/src/nix_store/bindings/` (C++ version shims), also run
   the tests against Nix 2.34, the oldest version in the matrix, from the dev
@@ -96,7 +96,9 @@ Slower checks, for changes that warrant them:
     ML-DSA-44 server), `jwt-rotation` (RS256 to ML-DSA-44 key rotation with
     `[[jwt.also-verify]]`), and the evaluation-only `module-aliases` and
     `module-cache-kek`.
-  - They need Linux with KVM.
+  - They need Linux with KVM, and are much heavier than the unit tests (CPU,
+    memory, disk): run them one at a time, only those for the area you
+    changed.
   - Unit tests cover the areas above in-process, but only the VM tests
     exercise PostgreSQL, S3 (garage, versitygw), real Nix substitution and
     multi-process deployments.
@@ -112,7 +114,7 @@ It runs in one of two modes:
 - **Draft** (a draft PR): the light set. The aggregate check is named
   `ci-draft`, which is never required.
 - **Full** (a ready PR, or a push to `main` or a `v*` tag): everything. The
-  aggregate check is `ci-ok`. A full run takes about 40-60 min.
+  aggregate check is `ci-ok`.
 
 Marking a PR ready starts a full run on the same head SHA. A draft run never
 produces a check named `ci-ok`, so it can't satisfy the requirement before
@@ -175,8 +177,9 @@ races cargo.
 
 Runner limits:
 
-- The account runs at most 20 jobs at once, 5 of them on macOS. A full run
-  needs 10 to 13, so several ready PRs queue.
+- The account runs at most 20 jobs at once, 5 of them on macOS. A full PR run
+  needs 10 to 13 (a push to `main` or a tag starts 15), so several ready PRs
+  queue.
 - macOS arm64 capacity is intermittent. A job that fails with "not acquired by
   Runner of type hosted even after multiple attempts" never ran: re-run the
   failed jobs. A re-run joins the PR's concurrency group, so a new push cancels
