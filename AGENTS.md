@@ -16,8 +16,11 @@ built and packaged with Nix (a plain flake + crane).
   there): normally built from nixpkgs' `rust_1_XX`, or, when a
   Rust newer than nixpkgs is needed, from a `rust-toolchain.toml` through
   rust-overlay, which adds a flake input.
-- The MSRV is `rust-version` in the root `[workspace.package]`. It equals the
-  rustc of the flake's `nixpkgs-stable` input; raise both together.
+- The MSRV is `rust-version` in the root `[workspace.package]`. It must be <=
+  the rustc that CI builds and tests with, the only toolchain it uses: the
+  flake's `nixpkgs` rustc, or `toolchain` in `flake.nix` when set. Raise it
+  only when code needs a newer Rust. No older toolchain is tested, so the MSRV
+  is declared but not CI-verified.
 - `.cargo/config.toml` sets `--cfg tokio_unstable`. Do not export `RUSTFLAGS`:
   it replaces that setting and forces a full rebuild.
 - The `nix_store` unit tests use the real Nix store. They need `/nix/store` and
@@ -82,10 +85,9 @@ Slower checks, for changes that warrant them:
   headers are expected.
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
   - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`,
-    `basic-sqlite-versitygw` (nixpkgs only),
-    `basic-{sqlite,postgres}-local-encrypted` (cache key encryption), `https`,
-    `otel`, and the evaluation-only `module-aliases` and `module-cache-kek`,
-    plus `stable-*` built from nixpkgs-stable.
+    `basic-sqlite-versitygw`, `basic-{sqlite,postgres}-local-encrypted`
+    (cache key encryption), `https`, `otel`, and the evaluation-only
+    `module-aliases` and `module-cache-kek`.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
@@ -137,7 +139,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
 | `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
-| `vm-tests (nixpkgs)`, `vm-tests (nixpkgs-stable)` | every check in `checks.x86_64-linux`, read from the flake: names starting with `stable-` in the stable leg, all others in the nixpkgs leg | no | yes, unless docs-only |
+| `vm-tests` | every check in `checks.x86_64-linux`, read from the flake | no | yes, unless docs-only |
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
@@ -169,7 +171,7 @@ races cargo.
 Runner limits:
 
 - The account runs at most 20 jobs at once, 5 of them on macOS. A full run
-  needs about 15, so several ready PRs queue.
+  needs about 14, so several ready PRs queue.
 - macOS arm64 capacity is intermittent. A job that fails with "not acquired by
   Runner of type hosted even after multiple attempts" never ran: re-run the
   failed jobs. A re-run joins the PR's concurrency group, so a new push cancels
