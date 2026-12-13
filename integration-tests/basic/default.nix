@@ -196,7 +196,10 @@ let
         }' >$out
       '';
     in {
-      # The GCS backend reports a missing object as a storage error, not IncompleteNar.
+      # The backend maps only real GCS's "No such object" 404 to IncompleteNar (503),
+      # which the unit tests cover. The testbench words a missing object as
+      # "Live version of object ... does not exist.", which does not match, so it
+      # stays a storage error.
       missingChunkStatus = 500;
       server = {
         systemd.services.gcs-testbench = {

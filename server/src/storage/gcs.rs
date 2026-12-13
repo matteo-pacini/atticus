@@ -262,7 +262,14 @@ impl GcsBackend {
             .read_object(&bucket, &file.name)
             .send()
             .await
-            .map_err(ServerError::storage_error)?;
+            .map_err(|e| {
+                if is_no_such_object(&e) {
+                    tracing::error!(bucket = %file.bucket, name = %file.name, "Object is missing from storage");
+                    ErrorKind::IncompleteNar.into()
+                } else {
+                    ServerError::storage_error(e)
+                }
+            })?;
 
         let stream = async_stream::stream! {
             while let Some(chunk) = resp.next().await {
@@ -291,6 +298,22 @@ async fn read_service_account_key(path: &Path) -> ServerResult<serde_json::Value
         ))
         .into()
     })
+}
+
+/// Returns whether a `read_object` error says that the object does not exist.
+///
+/// False for a missing bucket, which is a misconfiguration rather than a missing
+/// object.
+fn is_no_such_object(e: &google_cloud_storage::Error) -> bool {
+    // GCS answers 404 with reason `notFound` for a missing bucket too, so only the
+    // message tells them apart. An unknown wording falls back to a storage error.
+    const NO_SUCH_OBJECT: &str = "No such object";
+    e.http_status_code() == Some(404)
+        && (e
+            .status()
+            .is_some_and(|s| s.message.starts_with(NO_SUCH_OBJECT))
+            || e.http_payload()
+                .is_some_and(|p| p.starts_with(NO_SUCH_OBJECT.as_bytes())))
 }
 
 /// Returns the bucket's resource name, as the API expects it.
