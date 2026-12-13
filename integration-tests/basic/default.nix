@@ -501,6 +501,12 @@ in {
       readonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-readonly' --validity '1 month' --pull 'test' --pull 'private-cache' </dev/null").strip()
       pushonly_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-push' --validity '1 month' --pull 'test' --push 'test' </dev/null").strip()
 
+      with subtest("Check that atticusd-atticusadm runs in a working directory whose name has a space"):
+          # Not under /root or /tmp: the unit's dynamic user can't enter /root, and has its own /tmp.
+          server.succeed("mkdir -p '/srv/with space'")
+          output = server.succeed("cd '/srv/with space' && ${cmd.atticusadm} list-tokens --json </dev/null 2>&1")
+          assert "Failed to change directory" not in output, f"atticusadm did not run in its caller's working directory:\n{output}"
+
       client.succeed(f"atticus login --set-default root http://server:8080 {root_token}")
       client.succeed(f"atticus login readonly http://server:8080 {readonly_token}")
       client.succeed(f"atticus login pushonly http://server:8080 {pushonly_token}")

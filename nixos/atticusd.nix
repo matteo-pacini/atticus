@@ -51,7 +51,7 @@ let
       --collect \
       --service-type=exec \
       ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") cfg.adminUnitProperties} \
-      --property=Environment=ATTICUSADM_PWD=$(pwd) \
+      --setenv=ATTICUSADM_PWD="$(pwd)" \
       --working-directory / \
       -- \
       ${atticadmShim} "$@"
@@ -127,14 +127,26 @@ let
   hasLocalPostgresDB =
     let
       url = cfg.settings.database.url or "";
+      # atticusd accepts both schemes.
+      hasPostgresScheme = lib.hasPrefix "postgresql://" url || lib.hasPrefix "postgres://" url;
+      queryParams = lib.splitString "&" (lib.last (lib.splitString "?" url));
+      hasQueryHost = lib.any (
+        param: lib.hasPrefix "host=" param || lib.hasPrefix "hostaddr=" param
+      ) queryParams;
+      # With no host in the authority, the query or PGHOST, the connection is local: a local
+      # socket, else localhost.
+      isHostless =
+        lib.hasPrefix "/" (lib.removePrefix "postgres://" (lib.removePrefix "postgresql://" url))
+        && !hasQueryHost;
       localStrings = [
         "localhost"
         "127.0.0.1"
+        "[::1]"
         "/run/postgresql"
       ];
       hasLocalStrings = lib.any (lib.flip lib.hasInfix url) localStrings;
     in
-    config.services.postgresql.enable && lib.hasPrefix "postgresql://" url && hasLocalStrings;
+    config.services.postgresql.enable && hasPostgresScheme && (isHostless || hasLocalStrings);
 in
 {
   imports =
@@ -293,7 +305,13 @@ in
         '';
       }
       {
-        assertion = !lib.isStorePath cfg.environmentFile;
+        # The prefix check is for strings only: a path literal into a flake's own store copy is
+        # deprecated, and only warns.
+        assertion =
+          !(
+            lib.isStorePath cfg.environmentFile
+            || (lib.isString cfg.environmentFile && lib.hasPrefix "${builtins.storeDir}/" cfg.environmentFile)
+          );
         message = ''
           <option>services.atticusd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
