@@ -133,6 +133,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # gh release create
+      id-token: write # Sigstore signing certificate for the attestation
+      attestations: write # store the attestation
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -147,6 +149,11 @@ jobs:
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
         run: .ci/release-checksums.sh dist "$TAG" x86_64-linux aarch64-linux
+      # SLSA build provenance for each tarball, signed through Sigstore and
+      # verifiable with `gh attestation verify`.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/atticus-*.tar.gz
       # --verify-tag refuses to create the tag; the ls-remote check refuses a
       # tag that was moved after preflight.
       - name: Create the release

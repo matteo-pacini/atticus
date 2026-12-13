@@ -239,7 +239,8 @@ builds the static client and server on x86_64-linux and aarch64-linux, checks
 them with `.ci/check-static.sh`, packages each system with
 `.ci/release-package.sh` into `atticus-<tag>-<system>.tar.gz` (`atticus`,
 `atticusd`, `atticusadm` and `LICENSE`), writes `SHA256SUMS` with
-`.ci/release-checksums.sh`, and publishes the release with the notes file as
+`.ci/release-checksums.sh`, attests each tarball's build provenance (Sigstore,
+`gh attestation verify`), and publishes the release with the notes file as
 its body. It uses only `GITHUB_TOKEN`, and only the release job can write.
 
 A manual run (`workflow_dispatch`, with a `tag` input) is a dry run: it does
