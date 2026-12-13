@@ -1164,3 +1164,21 @@ async fn test_rejects_store_path_outside_cache_store_dir() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     assert_eq!(count::<Object>(&server).await, 0);
 }
+
+/// `max-nar-info-size` bounds the upload info wherever it is sent, so upload
+/// info in the `X-Attic-Nar-Info` header larger than it is refused, as it is
+/// in a preamble.
+#[tokio::test]
+async fn test_max_nar_info_size_bounds_header_upload_info() {
+    let server = TestServer::with_config("max-nar-info-size = 512\n").await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let mut info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    info.deriver = Some(format!("{}-x.drv", "a".repeat(2048)));
+    assert!(serde_json::to_vec(&info).unwrap().len() > 512);
+
+    let (status, response) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(response.contains("Upload info is too large"), "{response}");
+    assert_eq!(count::<Object>(&server).await, 0);
+}

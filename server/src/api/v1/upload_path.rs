@@ -189,6 +189,10 @@ pub(crate) async fn upload_path(
             serde_json::from_slice(&preamble).map_err(ServerError::request_error)?
         } else if let Some(nar_info_bytes) = headers.get(ATTIC_NAR_INFO) {
             // Read from X-Attic-Nar-Info header
+            if nar_info_bytes.len() > state.config.max_nar_info_size {
+                return Err(ErrorKind::RequestError(anyhow!("Upload info is too large")).into());
+            }
+
             serde_json::from_slice(nar_info_bytes.as_bytes()).map_err(ServerError::request_error)?
         } else {
             return Err(ErrorKind::RequestError(anyhow!("{} must be set", ATTIC_NAR_INFO)).into());
