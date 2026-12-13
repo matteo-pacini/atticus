@@ -98,7 +98,12 @@ pub struct Model {
     /// there are no existing NAR references.
     pub holders_count: i32,
 
-    /// Timestamp when the chunk is created.
+    /// Timestamp when the chunk was created, or when its upload last
+    /// refreshed it.
+    ///
+    /// While the chunk is `PendingUpload`, its upload refreshes this
+    /// periodically, and garbage collection deletes the row once it is too
+    /// old. The value is kept when the chunk becomes `Valid`.
     pub created_at: ChronoDateTimeUtc,
 }
 

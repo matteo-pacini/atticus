@@ -82,7 +82,12 @@ pub struct Model {
     /// there are no existing object references.
     pub holders_count: i32,
 
-    /// Timestamp when the NAR is created.
+    /// Timestamp when the NAR was created, or when its upload last
+    /// refreshed it.
+    ///
+    /// While the NAR is `PendingUpload`, its upload refreshes this
+    /// periodically, and garbage collection deletes the row once it is too
+    /// old. The value is kept when the NAR becomes `Valid`.
     pub created_at: ChronoDateTimeUtc,
 }
 

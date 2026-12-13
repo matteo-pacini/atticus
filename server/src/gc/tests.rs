@@ -10,9 +10,9 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    delete_expired_objects, reap_deleted_chunks, run_garbage_collection,
+    PENDING_UPLOAD_TIMEOUT, delete_expired_objects, reap_deleted_chunks, run_garbage_collection,
     run_garbage_collection_once, run_prune_token_revocations, run_reap_orphan_chunks,
-    run_reap_orphan_nars, run_time_based_garbage_collection,
+    run_reap_orphan_nars, run_reap_stale_pending_uploads, run_time_based_garbage_collection,
 };
 use crate::database::AtticDatabase;
 use crate::database::entity::Json as DbJson;
@@ -748,11 +748,11 @@ async fn locked_chunk_is_reaped_only_after_release() {
     assert_eq!(server.storage_files(), Vec::<String>::new());
 }
 
-/// Starts a chunked upload of a 1 MiB NAR in small chunks whose body is
-/// `body`, and returns the request's task.
+/// Starts an upload of a 1 MiB NAR whose body is `body`, and returns the
+/// request's task.
 ///
 /// The NAR info claims the whole NAR, so `body` must end early to fail it.
-fn start_chunked_upload(
+fn start_upload(
     server: &TestServer,
     body: axum::body::Body,
 ) -> tokio::task::JoinHandle<axum::http::StatusCode> {
@@ -776,7 +776,7 @@ fn start_chunked_upload(
     tokio::spawn(async move { router.oneshot(req).await.unwrap().status() })
 }
 
-/// Server configuration for [`start_chunked_upload`].
+/// Server configuration for a chunked [`start_upload`] in small chunks.
 const SMALL_CHUNKS: &str = r#"
 [compression]
 type = "none"
@@ -812,7 +812,7 @@ async fn chunked_upload_with_a_body_error_is_reaped() {
         Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])),
         Err(std::io::Error::other("connection reset")),
     ]);
-    let status = start_chunked_upload(&server, axum::body::Body::from_stream(body))
+    let status = start_upload(&server, axum::body::Body::from_stream(body))
         .await
         .unwrap();
     assert!(status.is_client_error(), "{status}");
@@ -830,7 +830,7 @@ async fn cancelled_chunked_upload_is_reaped() {
     let body = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    let upload = start_chunked_upload(&server, axum::body::Body::from_stream(body));
+    let upload = start_upload(&server, axum::body::Body::from_stream(body));
     tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
         .await
         .unwrap();
@@ -1149,4 +1149,463 @@ async fn prune_without_expired_revocations_keeps_the_version() {
         revocation::load_version(server.db()).await.unwrap(),
         version
     );
+}
+
+/// Returns the time `hours` hours ago.
+fn hours_ago(hours: i64) -> DateTime<Utc> {
+    Utc::now() - ChronoDuration::hours(hours)
+}
+
+/// Returns the state of NAR `id`, or `None` if its row is gone.
+async fn nar_state(server: &TestServer, id: i64) -> Option<NarState> {
+    Nar::find_by_id(id)
+        .select_only()
+        .column(nar::Column::State)
+        .into_tuple()
+        .one(server.db())
+        .await
+        .unwrap()
+}
+
+/// Seeds a pending NAR created at `created_at`, then applies `f` before
+/// insertion.
+async fn seed_pending_nar(
+    server: &TestServer,
+    created_at: DateTime<Utc>,
+    f: impl FnOnce(&mut nar::ActiveModel),
+) -> nar::Model {
+    server
+        .seed_nar(|n| {
+            n.state = Set(NarState::PendingUpload);
+            n.created_at = Set(created_at);
+            f(n);
+        })
+        .await
+}
+
+/// Seeds a pending chunk backed by storage file `name`, created at
+/// `created_at`, then applies `f` before insertion.
+async fn seed_pending_chunk_with_file(
+    server: &TestServer,
+    name: &str,
+    created_at: DateTime<Utc>,
+    f: impl FnOnce(&mut chunk::ActiveModel),
+) -> chunk::Model {
+    seed_chunk_with_file(server, name, |c| {
+        c.state = Set(ChunkState::PendingUpload);
+        c.created_at = Set(created_at);
+        f(c);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_unheld_pending_nar_and_chunk_are_reaped() {
+    let server = TestServer::new().await;
+    let stale_nar = seed_pending_nar(&server, hours_ago(25), |_| {}).await;
+    let stale_chunk = seed_pending_chunk_with_file(&server, "stale", hours_ago(25), |_| {}).await;
+    // As old, but Valid and in use.
+    let cache = server.seed_cache("test", |_| {}).await;
+    let used_nar = server.seed_nar(|n| n.created_at = Set(hours_ago(25))).await;
+    let used_chunk =
+        seed_chunk_with_file(&server, "used", |c| c.created_at = Set(hours_ago(25))).await;
+    server
+        .seed_chunkref(used_nar.id, 0, Some(used_chunk.id))
+        .await;
+    server
+        .seed_object(cache.id, used_nar.id, "used", |_| {})
+        .await;
+
+    run_garbage_collection_once(server.state()).await.unwrap();
+
+    assert_eq!(nar_state(&server, stale_nar.id).await, None);
+    assert_eq!(chunk_state(&server, stale_chunk.id).await, None);
+    assert_eq!(nar_ids(&server).await, [used_nar.id]);
+    assert_eq!(
+        chunk_state(&server, used_chunk.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(server.storage_files(), ["used"]);
+}
+
+#[tokio::test]
+async fn pending_uploads_younger_than_the_timeout_are_kept() {
+    let server = TestServer::new().await;
+    let now = Utc::now();
+    let at_cutoff = now - PENDING_UPLOAD_TIMEOUT;
+    let young = now - ChronoDuration::hours(23);
+    let young_nar = seed_pending_nar(&server, young, |_| {}).await;
+    let cutoff_nar = seed_pending_nar(&server, at_cutoff, |_| {}).await;
+    let young_chunk = seed_pending_chunk_with_file(&server, "young", young, |_| {}).await;
+    let cutoff_chunk = seed_pending_chunk_with_file(&server, "cutoff", at_cutoff, |_| {}).await;
+
+    run_reap_stale_pending_uploads(server.state(), now)
+        .await
+        .unwrap();
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    for nar in [young_nar, cutoff_nar] {
+        assert_eq!(
+            nar_state(&server, nar.id).await,
+            Some(NarState::PendingUpload)
+        );
+    }
+    for chunk in [young_chunk, cutoff_chunk] {
+        assert_eq!(
+            chunk_state(&server, chunk.id).await,
+            Some(ChunkState::PendingUpload)
+        );
+    }
+    assert_eq!(server.storage_files(), ["cutoff", "young"]);
+}
+
+#[tokio::test]
+async fn held_pending_uploads_are_kept_however_old() {
+    let server = TestServer::new().await;
+    let nar = seed_pending_nar(&server, hours_ago(30 * 24), |n| n.holders_count = Set(1)).await;
+    let chunk = seed_pending_chunk_with_file(&server, "held", hours_ago(30 * 24), |c| {
+        c.holders_count = Set(1)
+    })
+    .await;
+
+    run_garbage_collection_once(server.state()).await.unwrap();
+
+    assert_eq!(
+        nar_state(&server, nar.id).await,
+        Some(NarState::PendingUpload)
+    );
+    assert_eq!(
+        chunk_state(&server, chunk.id).await,
+        Some(ChunkState::PendingUpload)
+    );
+    assert_eq!(server.storage_files(), ["held"]);
+}
+
+#[tokio::test]
+async fn stale_pending_chunk_without_a_file_is_removed() {
+    let server = TestServer::new().await;
+    // The upload never wrote the file.
+    let chunk = server
+        .seed_chunk(|c| {
+            c.state = Set(ChunkState::PendingUpload);
+            c.created_at = Set(hours_ago(25));
+        })
+        .await;
+
+    run_garbage_collection_once(server.state()).await.unwrap();
+
+    assert_eq!(chunk_state(&server, chunk.id).await, None);
+}
+
+#[tokio::test]
+async fn stale_pending_chunks_are_reaped_within_the_batch_cap() {
+    let server = TestServer::new().await;
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let chunk = server
+            .seed_chunk(|c| {
+                c.state = Set(ChunkState::PendingUpload);
+                c.created_at = Set(hours_ago(25));
+            })
+            .await;
+        ids.push(chunk.id);
+    }
+
+    run_reap_stale_pending_uploads(server.state(), Utc::now())
+        .await
+        .unwrap();
+    for &id in &ids {
+        assert_eq!(chunk_state(&server, id).await, Some(ChunkState::Deleted));
+    }
+
+    // One batch of two.
+    let storage = server.state().storage().await.unwrap();
+    let deleted = reap_deleted_chunks(server.db(), storage, 2, 1)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2);
+    for &id in &ids[..2] {
+        assert_eq!(chunk_state(&server, id).await, None);
+    }
+    for &id in &ids[2..] {
+        assert_eq!(chunk_state(&server, id).await, Some(ChunkState::Deleted));
+    }
+}
+
+#[tokio::test]
+async fn stale_pending_pass_ignores_other_states() {
+    let server = TestServer::new().await;
+    let mut nars = Vec::new();
+    for state in [
+        NarState::Valid,
+        NarState::ConfirmedDeduplicated,
+        NarState::Deleted,
+    ] {
+        let nar = server
+            .seed_nar(|n| {
+                n.state = Set(state.clone());
+                n.created_at = Set(hours_ago(25));
+            })
+            .await;
+        nars.push((nar.id, state));
+    }
+    let mut chunks = Vec::new();
+    for state in [ChunkState::Valid, ChunkState::ConfirmedDeduplicated] {
+        let chunk = server
+            .seed_chunk(|c| {
+                c.state = Set(state.clone());
+                c.created_at = Set(hours_ago(25));
+            })
+            .await;
+        chunks.push((chunk.id, state));
+    }
+
+    run_reap_stale_pending_uploads(server.state(), Utc::now())
+        .await
+        .unwrap();
+
+    for (id, state) in nars {
+        assert_eq!(nar_state(&server, id).await, Some(state));
+    }
+    for (id, state) in chunks {
+        assert_eq!(chunk_state(&server, id).await, Some(state));
+    }
+}
+
+/// Returns a request body that yields what is sent on the returned sender,
+/// and ends when it is dropped.
+fn channel_body() -> (
+    axum::body::Body,
+    tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(1);
+    let body = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (axum::body::Body::from_stream(body), tx)
+}
+
+/// Waits until a pending chunk exists, and returns its ID.
+async fn wait_for_pending_chunk(server: &TestServer) -> i64 {
+    let pending = || {
+        Chunk::find()
+            .filter(chunk::Column::State.eq(ChunkState::PendingUpload))
+            .one(server.db())
+    };
+    eventually("a pending chunk to be inserted", || async {
+        pending().await.unwrap().is_some()
+    })
+    .await;
+    pending().await.unwrap().unwrap().id
+}
+
+/// Waits until a pending NAR exists, and returns its ID.
+async fn wait_for_pending_nar(server: &TestServer) -> i64 {
+    let pending = || {
+        Nar::find()
+            .filter(nar::Column::State.eq(NarState::PendingUpload))
+            .one(server.db())
+    };
+    eventually("a pending NAR to be inserted", || async {
+        pending().await.unwrap().is_some()
+    })
+    .await;
+    pending().await.unwrap().unwrap().id
+}
+
+/// Waits until a failed upload has released its holds and removed its NAR,
+/// and checks that it created no object or chunkref.
+async fn wait_failed_upload_cleanup(server: &TestServer) {
+    server.wait_holders_zero().await;
+    eventually("the failed upload to remove its NAR", || async {
+        nar_ids(server).await.is_empty()
+    })
+    .await;
+    assert_eq!(Object::find().count(server.db()).await.unwrap(), 0);
+    assert_eq!(ChunkRef::find().count(server.db()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unchunked_upload_fails_if_its_pending_chunk_is_reaped() {
+    let server = TestServer::with_config(
+        r#"
+        [chunking]
+        nar-size-threshold = 0
+        "#,
+    )
+    .await;
+    server.create_cache("demo", false).await;
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (body, tx) = channel_body();
+    let upload = start_upload(&server, body);
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    let chunk_id = wait_for_pending_chunk(&server).await;
+
+    run_reap_stale_pending_uploads(server.state(), Utc::now() + ChronoDuration::hours(25))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_state(&server, chunk_id).await,
+        Some(ChunkState::Deleted)
+    );
+
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+    let status = upload.await.unwrap();
+    assert!(status.is_server_error(), "{status}");
+
+    wait_failed_upload_cleanup(&server).await;
+    assert_ne!(
+        chunk_state(&server, chunk_id).await,
+        Some(ChunkState::Valid)
+    );
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+    assert_eq!(Chunk::find().count(server.db()).await.unwrap(), 0);
+    assert_eq!(server.storage_files(), Vec::<String>::new());
+}
+
+/// Checks the cleanup after the pending NAR is reaped mid-upload. The
+/// conditional transition itself is covered by
+/// `chunked_upload_fails_if_its_nar_is_no_longer_pending`.
+#[tokio::test]
+async fn chunked_upload_fails_if_its_pending_nar_is_reaped() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (body, tx) = channel_body();
+    let upload = start_upload(&server, body);
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    let nar_id = wait_for_pending_nar(&server).await;
+
+    run_reap_stale_pending_uploads(server.state(), Utc::now() + ChronoDuration::hours(25))
+        .await
+        .unwrap();
+    assert_eq!(nar_state(&server, nar_id).await, None);
+
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+    let status = upload.await.unwrap();
+    assert!(status.is_server_error(), "{status}");
+
+    wait_failed_upload_cleanup(&server).await;
+    assert_failed_upload_is_reaped(&server).await;
+}
+
+#[tokio::test]
+async fn chunked_upload_fails_if_its_nar_is_no_longer_pending() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (body, tx) = channel_body();
+    let upload = start_upload(&server, body);
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    let nar_id = wait_for_pending_nar(&server).await;
+
+    Nar::update_many()
+        .col_expr(
+            nar::Column::State,
+            sea_orm::sea_query::Expr::value(NarState::Deleted),
+        )
+        .filter(nar::Column::Id.eq(nar_id))
+        .exec(server.db())
+        .await
+        .unwrap();
+
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+    let status = upload.await.unwrap();
+    assert!(status.is_server_error(), "{status}");
+
+    wait_failed_upload_cleanup(&server).await;
+}
+
+/// Returns a time at which the stale pass would reap a row created at
+/// `inserted` but keeps one last refreshed at `refreshed`.
+fn between_cutoffs(inserted: DateTime<Utc>, refreshed: DateTime<Utc>) -> DateTime<Utc> {
+    assert!(refreshed > inserted);
+    inserted + (refreshed - inserted) / 2 + PENDING_UPLOAD_TIMEOUT
+}
+
+#[tokio::test]
+async fn live_unchunked_upload_refreshes_its_pending_chunk() {
+    let server = TestServer::with_config(
+        r#"
+        [chunking]
+        nar-size-threshold = 0
+        "#,
+    )
+    .await;
+    server.create_cache("demo", false).await;
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (body, tx) = channel_body();
+    let upload = start_upload(&server, body);
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    let chunk_id = wait_for_pending_chunk(&server).await;
+    let inserted = server.chunk_created_at(chunk_id).await;
+
+    eventually("the heartbeat to refresh the pending chunk", || async {
+        server.chunk_created_at(chunk_id).await > inserted
+    })
+    .await;
+    let refreshed = server.chunk_created_at(chunk_id).await;
+    run_reap_stale_pending_uploads(server.state(), between_cutoffs(inserted, refreshed))
+        .await
+        .unwrap();
+    assert_eq!(
+        chunk_state(&server, chunk_id).await,
+        Some(ChunkState::PendingUpload)
+    );
+
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+    assert_eq!(upload.await.unwrap(), axum::http::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn live_chunked_upload_refreshes_its_pending_nar() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+    let nar = attic::testing::get_fake_data(1024 * 1024);
+    let (body, tx) = channel_body();
+    let upload = start_upload(&server, body);
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+        .await
+        .unwrap();
+    let nar_id = wait_for_pending_nar(&server).await;
+    let inserted = server.nar_created_at(nar_id).await;
+
+    eventually("the heartbeat to refresh the pending NAR", || async {
+        server.nar_created_at(nar_id).await > inserted
+    })
+    .await;
+    let refreshed = server.nar_created_at(nar_id).await;
+    run_reap_stale_pending_uploads(server.state(), between_cutoffs(inserted, refreshed))
+        .await
+        .unwrap();
+    assert_eq!(
+        nar_state(&server, nar_id).await,
+        Some(NarState::PendingUpload)
+    );
+
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+        .await
+        .unwrap();
+    drop(tx);
+    assert_eq!(upload.await.unwrap(), axum::http::StatusCode::OK);
 }

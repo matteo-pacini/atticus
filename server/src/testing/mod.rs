@@ -671,6 +671,26 @@ impl TestServer {
         model.insert(self.db()).await.expect("failed to seed chunk")
     }
 
+    /// Returns the `created_at` of NAR `id`, which must exist.
+    pub async fn nar_created_at(&self, id: i64) -> DateTime<Utc> {
+        Nar::find_by_id(id)
+            .one(self.db())
+            .await
+            .unwrap()
+            .expect("no such NAR")
+            .created_at
+    }
+
+    /// Returns the `created_at` of chunk `id`, which must exist.
+    pub async fn chunk_created_at(&self, id: i64) -> DateTime<Utc> {
+        Chunk::find_by_id(id)
+            .one(self.db())
+            .await
+            .unwrap()
+            .expect("no such chunk")
+            .created_at
+    }
+
     /// Inserts a chunkref linking chunk `chunk_id` (or a missing chunk, if
     /// `None`) to NAR `nar_id` at position `seq`.
     pub async fn seed_chunkref(

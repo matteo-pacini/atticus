@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::io::Cursor;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::{StreamExt, TryStreamExt};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
@@ -15,12 +16,15 @@ use sea_orm::{
 use tokio::sync::Barrier;
 use tower::ServiceExt;
 
-use super::upload_path_new_chunked;
-use crate::database::entity::chunk::Entity as Chunk;
+use super::{PENDING_UPLOAD_HEARTBEAT, PendingRow, refresh_pending_row, upload_path_new_chunked};
+use crate::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::Entity as Object;
-use crate::testing::{TestServer, body_bytes, body_string, eventually, fake_nar_info};
+use crate::gc::{PENDING_UPLOAD_TIMEOUT, run_reap_stale_pending_uploads};
+use crate::testing::{
+    TestServer, body_bytes, body_string, connect_test_database, eventually, fake_nar_info,
+};
 use attic::api::v1::upload_path::{
     ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
     UploadPathResultKind,
@@ -1032,4 +1036,115 @@ async fn test_deduplication_reads_only_nar_size() {
         "the body was read past nar_size"
     );
     server.wait_holders_zero().await;
+}
+
+#[test]
+fn heartbeat_is_well_below_the_pending_upload_timeout() {
+    assert!(PENDING_UPLOAD_HEARTBEAT * 4 < PENDING_UPLOAD_TIMEOUT.to_std().unwrap());
+}
+
+#[tokio::test]
+async fn heartbeat_refreshes_only_pending_rows() {
+    let server = TestServer::new().await;
+    let old = Utc::now() - ChronoDuration::hours(25);
+    let pending_nar = server
+        .seed_nar(|n| {
+            n.state = Set(NarState::PendingUpload);
+            n.created_at = Set(old);
+        })
+        .await;
+    let pending_chunk = server
+        .seed_chunk(|c| {
+            c.state = Set(ChunkState::PendingUpload);
+            c.created_at = Set(old);
+        })
+        .await;
+    let valid_nar = server.seed_nar(|n| n.created_at = Set(old)).await;
+    let valid_chunk = server.seed_chunk(|c| c.created_at = Set(old)).await;
+
+    let before = Utc::now();
+    for row in [
+        PendingRow::Nar(pending_nar.id),
+        PendingRow::Chunk(pending_chunk.id),
+        PendingRow::Nar(valid_nar.id),
+        PendingRow::Chunk(valid_chunk.id),
+    ] {
+        refresh_pending_row(server.db().clone(), row, futures::stream::iter([()])).await;
+    }
+
+    assert!(server.nar_created_at(pending_nar.id).await >= before);
+    assert!(server.chunk_created_at(pending_chunk.id).await >= before);
+    assert_eq!(
+        server.nar_created_at(valid_nar.id).await,
+        valid_nar.created_at
+    );
+    assert_eq!(
+        server.chunk_created_at(valid_chunk.id).await,
+        valid_chunk.created_at
+    );
+
+    run_reap_stale_pending_uploads(server.state(), Utc::now())
+        .await
+        .unwrap();
+    let pending_nars = Nar::find()
+        .filter(nar::Column::Id.eq(pending_nar.id))
+        .filter(nar::Column::State.eq(NarState::PendingUpload))
+        .count(server.db())
+        .await
+        .unwrap();
+    assert_eq!(pending_nars, 1);
+    let pending_chunks = Chunk::find()
+        .filter(chunk::Column::Id.eq(pending_chunk.id))
+        .filter(chunk::Column::State.eq(ChunkState::PendingUpload))
+        .count(server.db())
+        .await
+        .unwrap();
+    assert_eq!(pending_chunks, 1);
+}
+
+/// A writer into a shared buffer.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_heartbeat_is_logged_and_retried() {
+    // A database without tables: every refresh fails.
+    let database = connect_test_database("sqlite::memory:").await;
+    let buffer = LogBuffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+
+    {
+        let _default = tracing::subscriber::set_default(subscriber);
+        refresh_pending_row(
+            database,
+            PendingRow::Nar(1),
+            futures::stream::iter([(), ()]),
+        )
+        .await;
+    }
+
+    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("Failed to refresh pending upload Nar(1)"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{output}");
+    assert!(
+        warnings.iter().all(|line| line.contains("WARN")),
+        "{output}"
+    );
 }
