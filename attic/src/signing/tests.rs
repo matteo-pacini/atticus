@@ -220,3 +220,21 @@ fn test_keypair_config_debug_redacts_secret() {
     config.keypair = Some(KeypairConfig::Keypair(KEYPAIR.parse().unwrap()));
     assert_debug_redacted(&format!("{config:?}"));
 }
+
+/// A keypair whose public half doesn't belong to its secret half is refused:
+/// it would export one public key and sign with another.
+#[test]
+fn test_import_keypair_with_foreign_public_key() {
+    let ours = BASE64_STANDARD
+        .decode(KEYPAIR.split_once(':').unwrap().1)
+        .unwrap();
+    let theirs = NixKeypair::generate("attic-test").unwrap();
+    let mut spliced = ours[..32].to_vec();
+    spliced.extend_from_slice(&theirs.keypair.pk[..]);
+    let spliced = format!("attic-test:{}", BASE64_STANDARD.encode(&spliced));
+
+    assert!(matches!(
+        signing_error(spliced.parse::<NixKeypair>()),
+        Error::SignatureError(_)
+    ));
+}
