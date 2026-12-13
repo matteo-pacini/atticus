@@ -10,6 +10,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use crate::database::entity::Json as DbJson;
+use crate::database::entity::chunk::Entity as Chunk;
 use crate::database::entity::nar::Entity as Nar;
 use crate::database::entity::object::Entity as Object;
 use crate::narinfo::{Compression, NarInfo};
@@ -649,4 +650,44 @@ async fn test_nar_with_missing_file_is_unavailable() {
         body_string(res).await,
         r#"{"code":503,"error":"IncompleteNar","message":"The requested NAR has missing chunks and needs to be repaired."}"#
     );
+}
+
+/// A chunk file that is shorter than recorded aborts the body of a 200, for a
+/// single-chunk or a reassembled NAR, instead of ending it as if the NAR were
+/// complete.
+#[tokio::test]
+async fn test_truncated_chunk_file_fails_the_download() {
+    for (label, nar, chunked) in [
+        ("single chunk", random_bytes(4096, 1), false),
+        ("reassembled", multi_chunk_nar(), true),
+    ] {
+        let server = TestServer::with_config("[compression]\ntype = \"none\"\n").await;
+        server.create_cache("demo", false).await;
+        server.upload("demo", &nar, PRESENT).await;
+
+        let chunks = Chunk::find().all(server.db()).await.unwrap();
+        assert_eq!(chunks.len() > 1, chunked, "{label}");
+        let name = server.storage_files().pop().unwrap();
+        let path = server
+            .storage_path()
+            .join(&name[..1])
+            .join(&name[..2])
+            .join(&name);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+
+        let res = server
+            .get(
+                &format!("/demo/nar/{PRESENT}.nar"),
+                Some(&server.admin_token()),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{label}");
+        assert!(
+            axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .is_err(),
+            "{label}: a truncated NAR was served as a complete response"
+        );
+    }
 }
