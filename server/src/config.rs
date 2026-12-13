@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_compression::Level as CompressionLevel;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use sea_orm::ConnectOptions;
@@ -908,8 +908,8 @@ fn resolve_config_path(
 /// Empty variables count as unset. Fails if either variable is not valid Unicode.
 fn read_non_empty_var(key: &str, deprecated_key: &str) -> Result<Option<String>> {
     for k in [key, deprecated_key] {
-        if let Err(e @ env::VarError::NotUnicode(_)) = env::var(k) {
-            return Err(e.into());
+        if let Err(env::VarError::NotUnicode(_)) = env::var(k) {
+            bail!("the environment variable {k} is not valid Unicode");
         }
     }
 
@@ -1402,7 +1402,9 @@ fn read_token_var(key: &str) -> Result<Option<String>> {
         Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("{key} cannot be read")),
+        Err(env::VarError::NotUnicode(_)) => {
+            bail!("the environment variable {key} is not valid Unicode")
+        }
     }
 }
 
@@ -1737,11 +1739,57 @@ fn load_config_from_str(s: &str) -> Result<Config> {
 ///
 /// `source` names where the configuration came from, for the warnings.
 fn parse_config(s: &str, source: &str) -> Result<Config> {
-    let config: Config = toml::from_str(s)?;
+    let config: Config = toml::from_str(s).map_err(|e| parse_error(s, &e))?;
     for key in config.unknown_keys() {
         eprintln!("{}", unknown_key_warning(&key, source));
     }
     Ok(config)
+}
+
+/// Describes the error `e` from parsing the configuration `s` by its position and message.
+///
+/// It leaves out the excerpt of `s` that the error's `Display` shows, as that line may
+/// hold a credential, and the string values that serde quotes in the message.
+fn parse_error(s: &str, e: &toml::de::Error) -> anyhow::Error {
+    let message = redact_quoted_strings(e.message());
+    let Some(before) = e.span().and_then(|span| s.get(..span.start)) else {
+        return anyhow!("invalid configuration: {message}");
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    anyhow!("invalid configuration at line {line}, column {column}: {message}")
+}
+
+/// Replaces each string value that serde quotes in `message`, as in
+/// `invalid type: string "value", expected a boolean`, with `a string`.
+fn redact_quoted_strings(message: &str) -> String {
+    const QUOTED: &str = "string \"";
+
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find(QUOTED) {
+        redacted.push_str(&rest[..start]);
+        redacted.push_str("a string");
+        // The value is escaped as by `Debug`, so a quote in it is preceded by a backslash.
+        let mut escaped = false;
+        let end = rest[start + QUOTED.len()..].find(|c| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        });
+        rest = match end {
+            Some(end) => &rest[start + QUOTED.len() + end + 1..],
+            None => "",
+        };
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 fn unknown_key_warning(key: &str, source: &str) -> String {

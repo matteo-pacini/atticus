@@ -259,8 +259,7 @@ impl AzureStorageConfig {
 ///
 /// Trailing slashes are removed from the path, except from a root path.
 fn parse_endpoint(endpoint: &str) -> Result<Url, String> {
-    let mut url =
-        Url::parse(endpoint).map_err(|e| format!("invalid Azure endpoint `{endpoint}`: {e}"))?;
+    let mut url = Url::parse(endpoint).map_err(|e| format!("invalid Azure endpoint: {e}"))?;
     if url.scheme() != "https"
         || url.host().is_none()
         || !url.username().is_empty()
@@ -268,10 +267,9 @@ fn parse_endpoint(endpoint: &str) -> Result<Url, String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(format!(
-            "invalid Azure endpoint `{endpoint}`: it must be an https:// URL \
+        return Err("invalid Azure endpoint: it must be an https:// URL \
             without credentials, query or fragment"
-        ));
+            .to_owned());
     }
     let path = url.path().trim_end_matches('/').to_owned();
     url.set_path(&path);

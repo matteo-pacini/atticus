@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -183,6 +185,12 @@ fn is_child(test: &str) -> bool {
 /// Re-executes this test binary to run only `test`, with every server environment
 /// variable removed and `vars` set, and asserts that it passed.
 fn run_child(test: &str, vars: &[(&str, &str)]) -> Output {
+    let vars: Vec<(&str, &OsStr)> = vars.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
+    run_child_os(test, &vars)
+}
+
+/// Like [`run_child`], with values that need not be valid Unicode.
+fn run_child_os(test: &str, vars: &[(&str, &OsStr)]) -> Output {
     let mut child = std::process::Command::new(env::current_exe().unwrap());
     child
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
@@ -418,7 +426,7 @@ fn test_invalid_nested_values_are_rejected() {
             &local,
             "interval = \"12 hours\"",
             "interval = \"often\"",
-            "often",
+            "invalid value: a string, expected a duration",
         ),
         (
             &local,
@@ -854,7 +862,11 @@ fn test_invalid_database_pool_settings_are_rejected() {
             "acquire-timeout = \"0s\"",
             "acquire-timeout must be greater than zero",
         ),
-        ("postgresql:///attic", "acquire-timeout = \"soon\"", "soon"),
+        (
+            "postgresql:///attic",
+            "acquire-timeout = \"soon\"",
+            "invalid value: a string, expected a duration",
+        ),
         (
             "postgresql:///attic",
             "acquire-timeout = 30",
@@ -1037,7 +1049,7 @@ async fn test_load_config_from_path() {
     let invalid = write_file(dir.path(), "invalid.toml", "[database\n");
     let error = load_config(Some(&invalid), false).await.unwrap_err();
     assert!(
-        format!("{error:#}").contains("TOML parse error"),
+        format!("{error:#}").contains("invalid configuration at line 1, column 10"),
         "{error:#}"
     );
 
@@ -3117,4 +3129,144 @@ token-pubkey-base64 = "pubkey""#;
         ml_dsa_signing,
         "[jwt]\nalso-verify = \"secret\""
     )));
+}
+
+/// No error from loading a configuration repeats a credential in it, in the form
+/// `atticusd` prints it: neither in the message nor in the excerpt of the file.
+#[test]
+fn test_config_errors_do_not_echo_secrets() {
+    const SECRET: &str = "hunter2";
+    let secret_base64 = base64(SECRET);
+    let local = config_with_storage(LOCAL_STORAGE);
+    let without_storage = local.replacen("[storage]", "[unused]", 1);
+    let signing = "[jwt.signing]\n    token-hs256-secret-base64 = \"dmVyeSBzZWN1cmUgc2VjcmV0\"";
+    let database = "[database]\n    url = \"sqlite::memory:\"\n    heartbeat = false";
+    assert!(local.contains(signing) && local.contains(database));
+
+    let cases = [
+        // The standard form of an endpoint with a password.
+        config_with_storage(&S3_STORAGE.replacen("http://", "http://user:hunter2@", 1)),
+        config_with_storage(&format!(
+            "{AZURE_STORAGE}\n    endpoint = \"https://user:hunter2@account.blob.core.windows.net\""
+        )),
+        // An inline `storage` table: toml points at the whole table.
+        format!(
+            "storage = {{ type = \"s3\", region = \"r\", bucket = \"b\", \
+            endpoint = \"http://user:hunter2@127.0.0.1:9000\" }}\n{without_storage}"
+        ),
+        format!(
+            "storage = {{ type = \"gcs\", bucket = \"b\", \
+            endpoint = \"http://user:hunter2@127.0.0.1\" }}\n{without_storage}"
+        ),
+        format!(
+            "storage = {{ type = \"s3\", region = \"r\", bucket = \"b\", \
+            credentials = {{ access_key_id = 5, secret_access_key = \"hunter2\" }} }}\n{without_storage}"
+        ),
+        // An error elsewhere on a line that holds a secret.
+        local.replacen(
+            database,
+            "database = { url = \"postgres://user:hunter2@host/db\", heartbeat = \"no\" }",
+            1,
+        ),
+        local.replacen(
+            signing,
+            &format!("signing = {{ token-algorithm = \"nope\", token-secret-base64 = \"{secret_base64}\" }}"),
+            1,
+        ),
+        // A secret where serde expects something other than a string: serde quotes it.
+        local.replacen(
+            database,
+            "database = \"postgres://user:hunter2@host/db\"",
+            1,
+        ),
+        config_with_storage(&S3_STORAGE.replacen(
+            "credentials = { access_key_id = \"id\", secret_access_key = \"secret\" }",
+            "credentials = \"hunter2\"",
+            1,
+        )),
+        // A syntax error on a line that holds a secret.
+        local.replacen(
+            signing,
+            &format!("[jwt.signing]\n    token-hs256-secret-base64 = \"{secret_base64}\" x"),
+            1,
+        ),
+        local.replacen(
+            signing,
+            &format!("[cache-key-encryption]\n    kek-base64 = \"{secret_base64}\", kek-file = 3\n    {signing}"),
+            1,
+        ),
+    ];
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = TempDir::new();
+    let mut leaks = Vec::new();
+    for toml in cases {
+        let path = write_file(dir.path(), "server.toml", &toml);
+        for result in [
+            runtime.block_on(check_config(Some(&path))),
+            runtime.block_on(load_config(Some(&path), false)),
+        ] {
+            let Err(e) = result else {
+                panic!("config was accepted:\n{toml}");
+            };
+            let printed = format!("Error: {e:?}");
+            if printed.contains(SECRET) || printed.contains(&secret_base64) {
+                leaks.push(printed);
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "these errors repeat the secret:\n\n{}",
+        leaks.join("\n\n")
+    );
+}
+
+/// A JWT secret in the environment that is not valid Unicode is refused without
+/// repeating its value.
+#[test]
+fn test_env_secret_errors_do_not_echo_secrets() {
+    const TEST: &str = "config::tests::test_env_secret_errors_do_not_echo_secrets";
+    if !is_child(TEST) {
+        let secret = OsStr::from_bytes(b"hunter2\xff");
+        for key in [ENV_TOKEN_SECRET_BASE64, ENV_TOKEN_HS256_SECRET_BASE64] {
+            run_child_os(TEST, &[(key, secret)]);
+        }
+        return;
+    }
+
+    let dir = TempDir::new();
+    let path = write_file(dir.path(), "server.toml", &config_without_jwt());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for result in [
+        runtime.block_on(check_config(Some(&path))),
+        runtime.block_on(load_config(Some(&path), false)),
+    ] {
+        let Err(e) = result else {
+            panic!("a secret that is not valid Unicode was accepted");
+        };
+        let printed = format!("Error: {e:?}");
+        assert!(printed.contains("Unicode"), "{printed}");
+        assert!(
+            !printed.contains("hunter2"),
+            "the error repeats the secret:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn test_redact_quoted_strings() {
+    assert_eq!(
+        redact_quoted_strings(r#"invalid type: string "a \"b\" \\", expected a boolean"#),
+        "invalid type: a string, expected a boolean"
+    );
+    assert_eq!(
+        redact_quoted_strings(r#"invalid value: string "x", expected one of "y""#),
+        r#"invalid value: a string, expected one of "y""#
+    );
+    assert_eq!(
+        redact_quoted_strings("unknown variant `lz4`"),
+        "unknown variant `lz4`"
+    );
+    assert_eq!(redact_quoted_strings(r#"string "unclosed"#), "a string");
 }
