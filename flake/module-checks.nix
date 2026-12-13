@@ -1,12 +1,13 @@
 { lib, pkgs, system, nixpkgs, nixpkgs-stable, self }:
 
 let
-  evalNixosWith = nixpkgs: modules: (import (nixpkgs + "/nixos/lib/eval-config.nix") {
+  evalNixosFullWith = nixpkgs: modules: import (nixpkgs + "/nixos/lib/eval-config.nix") {
     inherit system;
     modules = modules ++ [
       { system.stateVersion = nixpkgs.lib.trivial.release; }
     ];
-  }).config;
+  };
+  evalNixosWith = nixpkgs: modules: (evalNixosFullWith nixpkgs modules).config;
   evalNixos = evalNixosWith nixpkgs;
 
   countDeprecatedModuleWarnings = config:
@@ -232,6 +233,69 @@ let
 
   # A check that throws counts as failed, so the report lists it by name.
   failed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) results);
+
+  # Each full NixOS evaluation stays resident in CI's single `nix build` process, so the
+  # path checks below reuse withKek's options instead of evaluating once per value.
+  evalAtticusdFull = extraConfig: evalNixosFullWith nixpkgs [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/run/atticd.env";
+      } // extraConfig;
+    }
+  ];
+  evalAtticusd = extraConfig: (evalAtticusdFull extraConfig).config;
+
+  noKek = evalAtticusd { };
+  withKekFull = evalAtticusdFull {
+    cacheKekFile = "/run/agenix/atticus-cache-kek";
+    previousCacheKekFiles = [ "/run/agenix/old-1" "/run/agenix/old-2" ];
+  };
+  withKek = withKekFull.config;
+  plaintext = evalAtticusd { allowPlaintextKeys = true; };
+  kekInSettings = evalAtticusd { settings.cache-key-encryption.kek-file = "/run/kek"; };
+
+  # Merges one definition the way the module system merges a definition of the option, so
+  # whatever enforces the option's type (its check, a list's per-element checks) applies.
+  rejects = option: value: let
+    merged = lib.modules.mergeDefinitions option.loc option.type [ { file = "module-checks.nix"; inherit value; } ];
+  in !(builtins.tryEval (builtins.deepSeq merged.mergedValue true)).success;
+  inherit (withKekFull.options.services.atticusd) cacheKekFile previousCacheKekFiles;
+
+  hasPlaintextWarning = config: lib.any (lib.hasInfix "allowPlaintextKeys") config.warnings;
+
+  kekResults = {
+    "cacheKekFile rejects a path literal" = rejects cacheKekFile ./kek;
+    "cacheKekFile rejects a store path" = rejects cacheKekFile "${builtins.storeDir}/${lib.fixedWidthString 32 "0" ""}-kek";
+    "cacheKekFile rejects a relative path" = rejects cacheKekFile "kek";
+    "previousCacheKekFiles rejects a path literal" = rejects previousCacheKekFiles [ ./kek ];
+    "cacheKekFile accepts /run/agenix/x" = !(rejects cacheKekFile "/run/agenix/x");
+
+    "no KEK: no LoadCredential" = !(noKek.systemd.services.atticd.serviceConfig ? LoadCredential);
+    "no KEK: warns" = hasPlaintextWarning noKek;
+    "no KEK: server.toml unchanged" = !(noKek.services.atticusd.settings ? cache-key-encryption);
+
+    "KEK: LoadCredential on atticd.service" = withKek.systemd.services.atticd.serviceConfig.LoadCredential or null == [
+      "atticus-cache-kek:/run/agenix/atticus-cache-kek"
+      "atticus-cache-kek-previous-0:/run/agenix/old-1"
+      "atticus-cache-kek-previous-1:/run/agenix/old-2"
+    ];
+    "KEK: LoadCredential on the atticusadm unit" = lib.all (p: lib.elem p withKek.services.atticusd.adminUnitProperties) [
+      "LoadCredential=atticus-cache-kek:/run/agenix/atticus-cache-kek"
+      "LoadCredential=atticus-cache-kek-previous-0:/run/agenix/old-1"
+      "LoadCredential=atticus-cache-kek-previous-1:/run/agenix/old-2"
+    ];
+    "KEK: no warning" = !(hasPlaintextWarning withKek);
+    "KEK: server.toml unchanged" = !(withKek.services.atticusd.settings ? cache-key-encryption);
+
+    "allowPlaintextKeys: sets allow-plaintext" =
+      plaintext.services.atticusd.settings.cache-key-encryption or null == { allow-plaintext = true; };
+    "allowPlaintextKeys: no warning" = !(hasPlaintextWarning plaintext);
+    "KEK in settings: no warning" = !(hasPlaintextWarning kekInSettings);
+  };
+
+  kekFailed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) kekResults);
 in {
   module-aliases = pkgs.runCommand "module-aliases" {
     failed = lib.concatMapStrings (name: "FAIL: ${name}\n") failed;
@@ -240,6 +304,16 @@ in {
     if [ -n "$failed" ]; then
       printf '%s' "$failed" >&2
       printf 'Warnings:\n%s\n' "$warnings" >&2
+      exit 1
+    fi
+    touch $out
+  '';
+
+  module-cache-kek = pkgs.runCommand "module-cache-kek" {
+    failed = lib.concatMapStrings (name: "FAIL: ${name}\n") kekFailed;
+  } ''
+    if [ -n "$failed" ]; then
+      printf '%s' "$failed" >&2
       exit 1
     fi
     touch $out
