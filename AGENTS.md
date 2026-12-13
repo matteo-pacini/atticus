@@ -155,7 +155,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
-| `infra` | in the `infra` dev shell: `tofu fmt -check`, `tofu init -backend=false` + `tofu validate`, `tflint`, `check-secrets.sh` (every `infra/secrets/*.age` is post-quantum); then evaluates `nixosConfigurations.cache` (no build) | yes, if infra inputs changed, unless docs-only | yes, if infra inputs changed, unless docs-only |
+| `infra` | in the `infra` dev shell: `tofu fmt -check`, `tofu init -backend=false` + `tofu validate`, `tflint`, `check-secrets.sh` (every tracked `*.age` is post-quantum only, and `infra/recipients.nix` evaluates); then evaluates `nixosConfigurations.cache` (no build) | yes, if infra inputs changed, unless docs-only | yes, if infra inputs changed, unless docs-only |
 
 | System | Coverage |
 |---|---|
