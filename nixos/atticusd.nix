@@ -191,11 +191,16 @@ in
           verify-only server with its public key in settings needs no
           environmentFile for it.
 
+          `atticusadm generate-jwt-key --algorithm <hs256|ml-dsa-44> --secret-file <path>`
+          writes such a file, with mode 0600, and prints the public key of an
+          `ml-dsa-44` key. Without atticusadm, `openssl rand -base64 32` makes
+          a secret for either: any 32 random bytes are an HS256 secret or an
+          ML-DSA-44 seed.
+
           The older variables still work, but not together with the ones above:
 
           - ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64 (recommended): The base64-encoded
-            HS256 JWT secret, at least 32 random bytes. Generate it with
-            `openssl rand -base64 32`.
+            HS256 JWT secret, at least 32 random bytes.
           - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 (deprecated): The base64-encoded RSA
             PEM of the RS256 JWT secret. RS256 prints a warning at startup and will be
             refused in a future version; switch to `ml-dsa-44` or `hs256`.

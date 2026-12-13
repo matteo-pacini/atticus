@@ -284,9 +284,10 @@ interval = "12 hours"
 # You can also set it via the `ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64`
 # environment variable.
 #
-# Use at least 32 random bytes, e.g. `openssl rand -base64 32`. Shorter
-# secrets print a warning; trailing zero bytes do not count. Secrets shorter
-# than 12 bytes are refused.
+# Generate one with `atticusadm generate-jwt-key --algorithm hs256
+# --secret-file <path>`, or use at least 32 random bytes, e.g.
+# `openssl rand -base64 32`. Shorter secrets print a warning; trailing zero
+# bytes do not count. Secrets shorter than 12 bytes are refused.
 token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 
 # JWT algorithm and key
@@ -298,8 +299,11 @@ token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 # - "hs256": the HMAC secret, as above. It has no public key.
 # - "ml-dsa-44": post-quantum signatures (RFC 9964). Use it if a separate
 #   party must verify tokens without being able to mint them: that party is
-#   given only the public key. The secret is a raw 32-byte seed, e.g.
-#   `openssl rand -base64 32`; the public key is the raw 1312-byte key.
+#   given only the public key. The secret is a raw 32-byte seed and the
+#   public key the raw 1312-byte key. Generate both with
+#   `atticusadm generate-jwt-key --algorithm ml-dsa-44 --secret-file <path>`.
+#   Any 32 random bytes are also a seed, e.g. `openssl rand -base64 32`;
+#   `atticusadm show-jwt-public-key` then prints its public key.
 # - "rs256": deprecated, and refused in a future version; it prints a
 #   warning at startup. It takes RSA keys in PEM, 2048 to 4096 bits with
 #   public exponent 65537, as `token-rs256-secret-base64` and

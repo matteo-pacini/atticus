@@ -123,9 +123,9 @@ const RS256_DEPRECATION_WARNING: &str = concat!(
     "RS256 JWT keys are deprecated and will be refused in a future version: [jwt.signing].\n",
     "  Tokens signed with RS256 will then stop working. Switch to `ml-dsa-44` (post-quantum, ",
     "verify-only servers)\n",
-    "  or `hs256` (symmetric): generate a key with `openssl rand -base64 32`, make it ",
-    "[jwt.signing] and reissue\n",
-    "  every token.",
+    "  or `hs256` (symmetric): generate a key with `atticusadm generate-jwt-key`, make it ",
+    "[jwt.signing] and\n",
+    "  reissue every token.",
 );
 
 /// Unrecognized keys of a configuration table, collected with `#[serde(flatten)]`.
