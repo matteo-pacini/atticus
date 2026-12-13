@@ -78,7 +78,7 @@ type ChildVars = fn(&Path) -> Vec<(&'static str, String)>;
 
 /// Like [`run_child`], with the variables that `vars` returns also set. `vars` is given
 /// the child's home directory, which is removed after the child exits.
-fn run_child_with(test: &str, imds: &str, vars: impl FnOnce(&Path) -> Vec<(&'static str, String)>) {
+fn run_child_with(test: &str, imds: &str, vars: ChildVars) {
     let scratch = ScratchDir::new();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
@@ -481,7 +481,10 @@ async fn child_ambient_endpoint_with_userinfo() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("username or password"), "{err}");
+    assert!(
+        err.contains("the S3 endpoint from the AWS environment or config file"),
+        "{err}"
+    );
     assert!(!err.contains("proxysecret"), "{err}");
 
     // `endpoint` replaces the ambient one, which is then never used.
@@ -491,12 +494,17 @@ async fn child_ambient_endpoint_with_userinfo() {
 
 /// An endpoint with a username or password that the AWS SDK picks up from the
 /// environment or the shared config file is refused when `endpoint` is not set:
-/// presigned download URLs are built on it, as on `endpoint`.
+/// presigned download URLs are built on it, as on `endpoint`. So is one that is not
+/// a valid URL, which the SDK would repeat in its errors.
 #[test]
 fn ambient_endpoint_with_userinfo_is_rejected() {
     const URL: &str = "http://proxyuser:proxysecret@127.0.0.1:9";
-    let cases: [ChildVars; 4] = [
+    let cases: [ChildVars; 5] = [
         |_| vec![("AWS_ENDPOINT_URL", URL.to_owned())],
+        |_| {
+            let invalid_port = "http://proxyuser:proxysecret@127.0.0.1:99999";
+            vec![("AWS_ENDPOINT_URL", invalid_port.to_owned())]
+        },
         |_| vec![("AWS_ENDPOINT_URL_S3", URL.to_owned())],
         |home| {
             let path = home.join("config");

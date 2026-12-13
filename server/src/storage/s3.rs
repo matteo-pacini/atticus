@@ -169,9 +169,9 @@ impl fmt::Debug for S3CredentialsConfig {
 /// The S3 configuration has no getter for it, so this follows
 /// `aws_sdk_s3::config::Builder::from(&SdkConfig)`. Its service configuration lookup
 /// reads `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then `endpoint_url` in the
-/// profile's `services` section for S3, then the profile's `endpoint_url`. Only if the
-/// `SdkConfig` has no service configuration does the global endpoint, from
-/// `AWS_ENDPOINT_URL` or the profile's `endpoint_url`, apply.
+/// profile's `services` section for S3, then the profile's `endpoint_url`, and does not
+/// honour `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`. If that yields nothing, the
+/// `SdkConfig`'s own endpoint applies.
 fn ambient_endpoint(shared_config: &SdkConfig) -> Option<String> {
     let key = ServiceConfigKey::builder()
         .service_id("S3")
@@ -248,15 +248,21 @@ impl S3Backend {
 
         if let Some(endpoint) = &config.endpoint {
             builder = builder.endpoint_url(endpoint).force_path_style(true);
-        } else if ambient_endpoint(&shared_config)
-            .and_then(|endpoint| Url::parse(&endpoint).ok())
-            .is_some_and(|url| super::has_userinfo(&url))
-        {
-            return Err(ErrorKind::StorageError(anyhow::anyhow!(
-                "the S3 endpoint from the AWS environment or config file must not contain \
-                a username or password"
-            ))
-            .into());
+        } else if let Some(endpoint) = ambient_endpoint(&shared_config) {
+            // Neither message repeats the endpoint: it may hold a password.
+            let problem = match Url::parse(&endpoint) {
+                Err(_) => Some("is not a valid URL"),
+                Ok(url) if super::has_userinfo(&url) => {
+                    Some("must not contain a username or password")
+                }
+                Ok(_) => None,
+            };
+            if let Some(problem) = problem {
+                return Err(ErrorKind::StorageError(anyhow::anyhow!(
+                    "the S3 endpoint from the AWS environment or config file {problem}"
+                ))
+                .into());
+            }
         }
 
         Ok(builder)
