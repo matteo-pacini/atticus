@@ -341,6 +341,16 @@ test for what unit tests can't reach.
 - **Commit subjects.** Prefix them with the area, e.g. `server: …`,
   `attic/nix_store: …`, `.github: …`.
 
+## Tracking issues
+
+Two pinned issues track long-running areas: #112 cryptography and #165 storage
+backends. Each has a 2-3 sentence summary, a grouped checklist with one short
+outcome and its PR per line, and short Decisions and Open questions lists. No
+code, function names, file paths, version tables or advisory IDs: it should
+read in a minute or two. A PR that changes crypto or storage adds a short
+`## Crypto tracking` or `## Storage tracking` section to its description, in
+the same style, and the issue is updated from it after merge.
+
 ## Lockstep changes and pitfalls
 
 - **Migrations.**
