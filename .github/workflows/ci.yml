@@ -403,6 +403,57 @@ jobs:
           witness-carnage: "true"
       - name: Check KVM
         run: test -w /dev/kvm
+      # Writes $RUNNER_TEMP/diag-run.sh <minutes> <command...>. It runs the
+      # command under timeout. Meanwhile it appends a resource sample to
+      # resources.log every 30 s and prints a one-line summary every 60 s.
+      # The sampler runs inside the build step, not in a step of its own:
+      # when a step's shell exits, the runner waits at most 5 s for its
+      # output to close, then kills the processes still holding it, so a
+      # sampler started in an earlier step can't write to the build step's
+      # log. On a timeout
+      # it prints the runner state before failing; any other failure keeps
+      # the command's exit code.
+      - &diag-script
+        name: Write diagnostics script
+        run: |
+          cat >"$RUNNER_TEMP/diag-run.sh" <<'EOF'
+          set -u
+          limit=$1
+          shift
+          log=$RUNNER_TEMP/resources.log
+          while :; do
+            {
+              echo "=== $(date -u +%FT%TZ)"
+              free -m
+              df -h / /nix /tmp
+              uptime
+              ps aux --sort=-rss --cols 200 | head -9
+            } >>"$log" 2>&1
+            sleep 30
+          done </dev/null >/dev/null 2>&1 &
+          sampler=$!
+          while :; do
+            sleep 60 >/dev/null
+            read -r _ _ mem_used mem_free _ _ mem_avail < <(free -m | sed -n 2p)
+            read -r _ swap_total swap_used _ < <(free -m | sed -n 3p)
+            read -r nix_used nix_size nix_pct < <(df -h --output=used,size,pcent /nix 2>/dev/null | tail -n 1)
+            echo "[resources $(date -u +%T)] mem used=${mem_used}M free=${mem_free}M avail=${mem_avail}M swap=${swap_used}/${swap_total}M /nix=${nix_used:-?}/${nix_size:-?} (${nix_pct:-?}) load=$(cut -d' ' -f1-3 /proc/loadavg)"
+          done </dev/null &
+          ticker=$!
+          trap 'kill "$sampler" "$ticker" 2>/dev/null' EXIT
+          status=0
+          timeout --kill-after=2m "${limit}m" "$@" || status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::error::timed out after ${limit} min: $*"
+            ps aux --sort=-rss --cols 200 | head -20
+            free -m
+            df -h
+            { dmesg 2>/dev/null || sudo -n dmesg 2>/dev/null || echo "(dmesg not readable)"; } | tail -n 50
+            ls -la /nix/build /nix/var/nix/builds 2>&1
+            ls -d "${TMPDIR:-/tmp}"/nix-build-* 2>&1
+          fi
+          exit "$status"
+          EOF
       # Every flake check runs in exactly one set, chosen by name: a name
       # starting with stable- goes to nixpkgs-stable, any other name to
       # nixpkgs. attrNames evaluates no derivation.
@@ -425,7 +476,17 @@ jobs:
             exit 1
           fi
           printf '%s\n' "${attrs[@]}"
-          nix build -L --no-link "${attrs[@]}"
+          # Healthy runs took 29-58 min; 100 leaves the job's 150 for the dump
+          # and the upload.
+          bash "$RUNNER_TEMP/diag-run.sh" 100 nix build -L --no-link "${attrs[@]}"
+      - name: Upload resource samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-resources-${{ matrix.set }}
+          path: ${{ runner.temp }}/resources.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   vm-draft:
     name: vm-draft (basic-sqlite-local)
@@ -442,8 +503,19 @@ jobs:
           witness-carnage: "true"
       - name: Check KVM
         run: test -w /dev/kvm
+      - *diag-script
+      # Healthy runs took 27-45 min; 75 leaves the job's 90 for the dump and
+      # the upload.
       - name: nix build checks
-        run: nix build -L --no-link .#checks.x86_64-linux.basic-sqlite-local
+        run: bash "$RUNNER_TEMP/diag-run.sh" 75 nix build -L --no-link .#checks.x86_64-linux.basic-sqlite-local
+      - name: Upload resource samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-resources-draft
+          path: ${{ runner.temp }}/resources.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Runs in both modes, only when changes saw a dependency file change.
   deny:
