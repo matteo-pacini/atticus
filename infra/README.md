@@ -383,23 +383,15 @@ The server's default retention is 6 months, for any cache without its own. Reten
 
 ### CI configuration
 
-CI uses these repository variables and secrets:
+CI reads two secrets and three variables. Mint the tokens first (below), then set them in this order:
 
-| Name | Kind | Value |
-|---|---|---|
-| `ATTICUS_CACHE_URL` | variable | `https://atticus.matteopacini.me/` |
-| `ATTICUS_CACHE_PUBKEY` | variable | `atticus`'s public key, from `atticus cache info atticus` |
-| `ATTICUS_PR_CACHE_PUBKEY` | variable | `atticus-pr`'s public key, from `atticus cache info atticus-pr`. CI trusts it; it is never published elsewhere. |
-| `ATTICUS_PUSH_TOKEN` | environment secret | a token that pushes to `atticus` only |
-| `ATTICUS_PR_PUSH_TOKEN` | repository secret | a token that pushes to `atticus-pr` only |
+1. Create the GitHub environment `atticus-main`, with a deployment branch rule that allows `main` only and no required reviewers. Store `ATTICUS_PUSH_TOKEN` as a secret of that environment: a token that pushes to `atticus` only.
+2. Store `ATTICUS_PR_PUSH_TOKEN` as a repository secret: a token that pushes to `atticus-pr` only.
+3. Set the repository variable `ATTICUS_CACHE_PUBKEY`: `atticus`'s public key, from `atticus cache info atticus`.
+4. Set the repository variable `ATTICUS_PR_CACHE_PUBKEY`: `atticus-pr`'s public key, from `atticus cache info atticus-pr`. CI trusts it; it is never published elsewhere.
+5. Last, set the repository variable `ATTICUS_CACHE_URL` to `https://atticus.matteopacini.me/`. Setting it switches CI's use of the cache on, so set it only when the others are in place.
 
-GitHub gives every repository secret to workflow runs for pull requests from branches of this repository. So `ATTICUS_PUSH_TOKEN` must not be a repository secret:
-
-1. In the repository's settings, create the environment `cache-push`, with deployment branches limited to `main`.
-2. Store `ATTICUS_PUSH_TOKEN` as a secret of that environment.
-3. Read it only from a job that declares `environment: cache-push`.
-
-A pull request that edits the workflow then can't read it. `ATTICUS_PR_PUSH_TOKEN` can stay a repository secret: it can push only to `atticus-pr`.
+GitHub gives every repository secret to workflow runs for pull requests from branches of this repository. That is why `ATTICUS_PUSH_TOKEN` is an environment secret: only a job that declares `environment: atticus-main` and runs on `main` can read it, so a pull request that edits the workflow can't. `ATTICUS_PR_PUSH_TOKEN` can stay a repository secret: it can push only to `atticus-pr`.
 
 Mint the two tokens on the server:
 
@@ -422,6 +414,15 @@ ssh root@atticus.matteopacini.me atticusd-atticusadm revoke-token --jti <id pref
 ```
 
 Running servers apply a revocation within about 10 seconds. To revoke every token of a subject at once, use `revoke-token --sub <subject>`.
+
+### The KEK
+
+The cache's signing keys are sealed in the database with AES-256-GCM, under a key derived from the KEK with HKDF-SHA256. The KEK is 32 random bytes. A 256-bit symmetric key stays post-quantum safe: Grover's algorithm leaves about 128 bits of security. So the KEK is post-quantum as long as it is delivered post-quantum:
+
+- it is generated as 32 bytes from the system's random number generator: `openssl rand -base64 32` in step 5, or `head -c 32 /dev/urandom | base64`;
+- it reaches the host only through agenix, encrypted to post-quantum age recipients only, never to a classical one;
+- it never enters the Nix store: atticusd reads it as a systemd credential from `/run/agenix/cache-kek`;
+- backups contain the database, with the sealed signing keys, but never the KEK. A restore takes the KEK from agenix, not from the backup.
 
 ### The KEK and `atticusadm cache-keys`
 
