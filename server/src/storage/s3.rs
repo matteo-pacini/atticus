@@ -6,7 +6,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use aws_config::{BehaviorVersion, retry::RetryConfig};
+use aws_config::{BehaviorVersion, SdkConfig, retry::RetryConfig};
 use aws_sdk_s3::{
     Client,
     config::Builder as S3ConfigBuilder,
@@ -17,6 +17,7 @@ use aws_sdk_s3::{
     presigning::PresigningConfig,
     types::{CompletedMultipartUpload, CompletedPart},
 };
+use aws_types::service_config::ServiceConfigKey;
 use bytes::BytesMut;
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ use tokio::io::AsyncRead;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::io::StreamReader;
+use url::Url;
 
 use super::{Download, RemoteFile, StorageBackend};
 use crate::config::{Redacted, UnknownKeys, keys};
@@ -161,6 +163,28 @@ impl fmt::Debug for S3CredentialsConfig {
     }
 }
 
+/// Returns the endpoint that an S3 client built from `shared_config` uses when
+/// `endpoint` is not set, if any.
+///
+/// The S3 configuration has no getter for it, so this follows
+/// `aws_sdk_s3::config::Builder::from(&SdkConfig)`. Its service configuration lookup
+/// reads `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then `endpoint_url` in the
+/// profile's `services` section for S3, then the profile's `endpoint_url`. Only if the
+/// `SdkConfig` has no service configuration does the global endpoint, from
+/// `AWS_ENDPOINT_URL` or the profile's `endpoint_url`, apply.
+fn ambient_endpoint(shared_config: &SdkConfig) -> Option<String> {
+    let key = ServiceConfigKey::builder()
+        .service_id("S3")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .expect("every field of the key is set");
+    shared_config
+        .service_config()
+        .and_then(|service_config| service_config.load_config(key))
+        .or_else(|| shared_config.endpoint_url().map(str::to_owned))
+}
+
 /// Reference to a file in an S3-compatible storage bucket.
 ///
 /// We store the region and bucket to facilitate migration.
@@ -224,6 +248,15 @@ impl S3Backend {
 
         if let Some(endpoint) = &config.endpoint {
             builder = builder.endpoint_url(endpoint).force_path_style(true);
+        } else if ambient_endpoint(&shared_config)
+            .and_then(|endpoint| Url::parse(&endpoint).ok())
+            .is_some_and(|url| super::has_userinfo(&url))
+        {
+            return Err(ErrorKind::StorageError(anyhow::anyhow!(
+                "the S3 endpoint from the AWS environment or config file must not contain \
+                a username or password"
+            ))
+            .into());
         }
 
         Ok(builder)

@@ -2,7 +2,7 @@ use super::*;
 
 use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,15 @@ impl Drop for ScratchDir {
 /// Re-executes this test binary to run only `test`, with no ambient AWS configuration
 /// and `imds` as the EC2 instance metadata endpoint, and asserts that it passed.
 fn run_child(test: &str, imds: &str) {
+    run_child_with(test, imds, |_| Vec::new());
+}
+
+/// Returns the variables to set on a child, given its home directory.
+type ChildVars = fn(&Path) -> Vec<(&'static str, String)>;
+
+/// Like [`run_child`], with the variables that `vars` returns also set. `vars` is given
+/// the child's home directory, which is removed after the child exits.
+fn run_child_with(test: &str, imds: &str, vars: impl FnOnce(&Path) -> Vec<(&'static str, String)>) {
     let scratch = ScratchDir::new();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child
@@ -90,7 +99,8 @@ fn run_child(test: &str, imds: &str) {
         .env(
             "AWS_SHARED_CREDENTIALS_FILE",
             scratch.0.join("no-credentials"),
-        );
+        )
+        .envs(vars(&scratch.0));
 
     let output = child.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -454,6 +464,63 @@ fn endpoint_with_userinfo_is_rejected() {
         .unwrap_err()
         .to_string();
         assert!(err.contains("username or password"), "{err}");
+    }
+}
+
+/// Runs in a re-executed copy of the test binary with a controlled environment;
+/// does nothing in a normal test run.
+#[tokio::test]
+async fn child_ambient_endpoint_with_userinfo() {
+    if !is_child("storage::s3::tests::child_ambient_endpoint_with_userinfo") {
+        return;
+    }
+
+    let mut config = backend_config();
+    config.endpoint = None;
+    let err = S3Backend::new(config.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("username or password"), "{err}");
+    assert!(!err.contains("proxysecret"), "{err}");
+
+    // `endpoint` replaces the ambient one, which is then never used.
+    config.endpoint = Some("http://127.0.0.1:9".to_owned());
+    S3Backend::new(config).await.unwrap();
+}
+
+/// An endpoint with a username or password that the AWS SDK picks up from the
+/// environment or the shared config file is refused when `endpoint` is not set:
+/// presigned download URLs are built on it, as on `endpoint`.
+#[test]
+fn ambient_endpoint_with_userinfo_is_rejected() {
+    const URL: &str = "http://proxyuser:proxysecret@127.0.0.1:9";
+    let cases: [ChildVars; 4] = [
+        |_| vec![("AWS_ENDPOINT_URL", URL.to_owned())],
+        |_| vec![("AWS_ENDPOINT_URL_S3", URL.to_owned())],
+        |home| {
+            let path = home.join("config");
+            std::fs::write(&path, format!("[default]\nendpoint_url = {URL}\n")).unwrap();
+            vec![("AWS_CONFIG_FILE", path.to_str().unwrap().to_owned())]
+        },
+        |home| {
+            let path = home.join("config");
+            std::fs::write(
+                &path,
+                format!(
+                    "[default]\nservices = local\n\n[services local]\ns3 =\n  endpoint_url = {URL}\n"
+                ),
+            )
+            .unwrap();
+            vec![("AWS_CONFIG_FILE", path.to_str().unwrap().to_owned())]
+        },
+    ];
+    for vars in cases {
+        run_child_with(
+            "storage::s3::tests::child_ambient_endpoint_with_userinfo",
+            "127.0.0.1:9",
+            vars,
+        );
     }
 }
 

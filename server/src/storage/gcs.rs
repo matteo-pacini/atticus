@@ -77,8 +77,13 @@ pub struct GcsStorageConfig {
     /// Custom endpoint for the gRPC API, which deletes objects.
     ///
     /// Defaults to `endpoint`. Set this if the gRPC API is served elsewhere, as
-    /// with an emulator that uses a separate gRPC port.
-    #[serde(rename = "grpc-endpoint")]
+    /// with an emulator that uses a separate gRPC port. It must be a URL without a
+    /// username or password.
+    #[serde(
+        rename = "grpc-endpoint",
+        default,
+        deserialize_with = "super::deserialize_endpoint"
+    )]
     grpc_endpoint: Option<String>,
 
     /// Unrecognized keys.

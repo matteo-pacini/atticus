@@ -33,6 +33,7 @@ aws-lc-rs = { version = "1.17.0", default-features = false, features = ["aws-lc-
 # rustls 0.21 connector. Behavior versions from v2026_01_12 on use
 # `default-https-client` (rustls 0.23 with aws-lc-rs) instead.
 aws-sdk-s3 = { version = "1.135.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+aws-types = "1.3.16"
 axum = "0.8.9"
 axum-macros = "0.5.1"
 base64 = "0.22.1"
