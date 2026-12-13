@@ -90,8 +90,9 @@ impl NixNetrc {
     ///
     /// The new contents are written to a temporary file next to the netrc,
     /// which then replaces it, so a failed write leaves the old file intact.
-    /// If the netrc is a symlink, the file it points to is replaced. The
-    /// directory is created if it doesn't exist.
+    /// A netrc that can't be written in place is refused. If the netrc is a
+    /// symlink, the file it points to is replaced. The directory is created
+    /// if it doesn't exist.
     pub async fn save(&self) -> Result<()> {
         let path = self
             .path
@@ -99,6 +100,7 @@ impl NixNetrc {
             .ok_or_else(|| anyhow!("Don't know how to save the netrc"))?;
 
         let target = replacement_target(path).await?;
+        check_writable(&target)?;
 
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir).await?;
@@ -226,6 +228,17 @@ pub(crate) async fn replacement_target(path: &Path) -> std::io::Result<PathBuf> 
     match fs::canonicalize(path).await {
         Ok(target) => Ok(target),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Fails as a write in place to `path` would, as for a read-only file or one
+/// in a read-only Nix store, so that a save doesn't replace it through a
+/// writable directory. A missing file is not an error.
+pub(crate) fn check_writable(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -920,5 +933,38 @@ mod tests {
             std::fs::read_to_string(&path).unwrap()
         );
         assert_eq!(0o640, mode(&path));
+    }
+
+    /// A netrc that can't be written in place is left alone, even in a
+    /// writable directory and through a symlink.
+    #[tokio::test]
+    async fn test_netrc_save_refuses_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        let old = "machine a.example password old\n";
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+
+        // Permissions don't stop root: there is no read-only file to test.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        for netrc_path in [&path, &link] {
+            let mut netrc = NixNetrc {
+                path: Some(netrc_path.clone()),
+                text: old.to_string(),
+            };
+            netrc
+                .add_token("a.example".to_string(), "new".to_string(), false)
+                .unwrap();
+            assert!(netrc.save().await.is_err());
+            assert_eq!(old, std::fs::read_to_string(&path).unwrap());
+        }
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(0o400, mode(&path));
     }
 }

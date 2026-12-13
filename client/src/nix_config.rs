@@ -4,7 +4,6 @@
 //! binary caches while trying to keep the formatting intact.
 
 use std::fmt;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
@@ -13,7 +12,7 @@ use regex::Regex;
 use tokio::fs;
 use xdg::BaseDirectories;
 
-use crate::nix_netrc::{replacement_target, write_replacing};
+use crate::nix_netrc::{check_writable, replacement_target, write_replacing};
 
 lazy_static! {
     static ref COMMENT_LINE: Regex = {
@@ -91,15 +90,7 @@ impl NixConfig {
     pub async fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let target = replacement_target(path).await?;
-
-            // Refuse what a write in place would refuse, such as a read-only
-            // file or one in a read-only Nix store, rather than replacing it
-            // through a writable directory.
-            match fs::OpenOptions::new().write(true).open(&target).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            check_writable(&target)?;
 
             if let Some(dir) = target.parent() {
                 fs::create_dir_all(dir).await?;
