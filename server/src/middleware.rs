@@ -63,7 +63,7 @@ pub async fn restrict_host(
     let host = host_header(&req)?;
     let allowed_hosts = &state.config.allowed_hosts;
 
-    if !allowed_hosts.is_empty() && !allowed_hosts.iter().any(|h| h.as_str() == host) {
+    if !allowed_hosts.is_empty() && !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(ErrorKind::RequestError(anyhow!("Bad Host")).into());
     }
 
