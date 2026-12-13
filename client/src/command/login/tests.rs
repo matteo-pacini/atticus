@@ -210,6 +210,26 @@ fn test_login_token_errors() {
     }
 }
 
+/// A login whose configuration cannot be saved fails, rather than reporting
+/// success with nothing saved.
+#[test]
+fn test_login_unsaved_config_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    // The configuration's directory cannot be created: a file is in the way.
+    let blocker = dir.path().join("atticus");
+    fs::write(&blocker, "").unwrap();
+    let path = blocker.join("config.toml");
+
+    let result = try_login(&path, &["one", "https://one.example/", "secret"], "", &[]);
+
+    let error = result.expect_err("login succeeded but saved nothing");
+    assert!(
+        error.to_string().contains("Could not save"),
+        "unexpected error: {error:#}"
+    );
+    assert!(!path.exists());
+}
+
 /// At most one token source, and --ephemeral saves no default server.
 #[test]
 fn test_login_conflicting_options() {
@@ -302,6 +322,34 @@ fn test_login_ephemeral() {
     )
     .unwrap();
     assert_eq!(2, fs::read_dir(&parent).unwrap().count());
+}
+
+/// For an IPv6 endpoint, the session's netrc names the address without
+/// brackets.
+#[test]
+fn test_login_ephemeral_ipv6() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    fs::create_dir(&runtime).unwrap();
+
+    try_login(
+        &dir.path().join("config.toml"),
+        &["ci", "http://[::1]:8080/", "--ephemeral", "secret"],
+        "",
+        &[("XDG_RUNTIME_DIR", runtime.as_os_str())],
+    )
+    .unwrap();
+
+    let session = fs::read_dir(runtime.join("atticus"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        "machine ::1 password secret\n",
+        fs::read_to_string(session.join("netrc")).unwrap()
+    );
 }
 
 /// Without a usable `XDG_RUNTIME_DIR`, the session goes under `$TMPDIR`.

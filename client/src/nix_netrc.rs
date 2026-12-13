@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use reqwest::Url;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use xdg::BaseDirectories;
@@ -210,6 +211,17 @@ impl NixNetrc {
         insert.push_str(&block);
         (end..end, insert)
     }
+}
+
+/// Returns the netrc machine name for `url`'s host, if it has one: the name
+/// curl looks up, which for an IPv6 address has no brackets.
+pub fn machine_name(url: &Url) -> Option<&str> {
+    let host = url.host_str()?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host),
+    )
 }
 
 /// Writes `text` to a new file next to `path` and renames it over `path`.
