@@ -176,19 +176,22 @@ jobs:
       - name: rustdoc
         run: nix develop -c cargo doc --workspace --no-deps --config 'build.rustdocflags=["-D","warnings"]'
 
-  # Builds the packages the VM tests use and pushes them to the Atticus
-  # cache, so that vm-tests and vm-draft substitute them instead of compiling
-  # them on their 16 GB runners. A push to main pushes to the public cache
-  # atticus; a pull request from a branch of this repository pushes to the
-  # CI-only cache atticus-pr. Skipped without vars.ATTICUS_CACHE_URL, for
-  # forks (no secrets) and for tags (main's run of the same commit pushed
-  # it). The jobs that need it run unless the run is cancelled: when it is
-  # skipped or fails, they build as before. Not in the aggregate: a broken
-  # build fails build (x86_64-linux) too.
-  cache-push:
-    name: push (atticus cache)
+  # The two cache jobs build the packages the VM tests use and push them to
+  # the Atticus cache, so that vm-tests and vm-draft substitute them instead
+  # of compiling them on their 16 GB runners. Both are skipped without
+  # vars.ATTICUS_CACHE_URL. The jobs that need them run unless the run is
+  # cancelled: when both are skipped or fail, they build as before. Neither
+  # is in the aggregate: a broken build fails build (x86_64-linux) too.
+  #
+  # cache-push-main pushes to the public cache atticus, on a push to main
+  # only. Its token is a secret of the environment atticus-main, whose
+  # deployment-branch rule allows main only, so GitHub withholds it from
+  # every other ref whatever the workflow file says. Tags push nothing.
+  cache-push-main:
+    name: push (atticus)
     needs: changes
-    if: vars.ATTICUS_CACHE_URL != '' && needs.changes.outputs.docs_only != 'true' && (github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: vars.ATTICUS_CACHE_URL != '' && needs.changes.outputs.docs_only != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: atticus-main
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -197,54 +200,100 @@ jobs:
           persist-credentials: false
       # Writes the nix.conf lines that add the Atticus cache as a substituter
       # to the output conf, for setup-nix's extra-nix-conf. Without
-      # vars.ATTICUS_CACHE_URL the step is skipped and conf is empty. A pull
-      # request that gets ATTICUS_PR_PUSH_TOKEN (a branch of this repository:
-      # forks and Dependabot get no secrets) also trusts the private, CI-only
-      # cache atticus-pr, which Nix reads with that token from a netrc file.
-      # With connect-timeout and fallback, a cache outage only slows CI down:
-      # Nix builds whatever it can't fetch.
+      # vars.ATTICUS_CACHE_URL the step is skipped and conf is empty.
+      # A pull request that gets ATTICUS_PR_PUSH_TOKEN (a branch of this
+      # repository: forks and Dependabot get no secrets) also trusts the
+      # private, CI-only cache atticus-pr, read with that token from the
+      # netrc that the atticus-netrc step writes. Any other run must never
+      # trust atticus-pr: any branch can push to it, and a main build that
+      # substituted from it would launder that into atticus. The step fails
+      # if it would. With connect-timeout, stalled-download-timeout and
+      # fallback, a cache outage only slows CI down: Nix builds whatever it
+      # can't fetch.
       - &atticus-cache
         name: Configure the Atticus cache
         id: atticus-cache
         if: vars.ATTICUS_CACHE_URL != ''
         shell: bash
         env:
+          EVENT: ${{ github.event_name }}
           CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
           PUBKEY: ${{ vars.ATTICUS_CACHE_PUBKEY }}
           PR_PUBKEY: ${{ vars.ATTICUS_PR_CACHE_PUBKEY }}
-          PR_TOKEN: ${{ github.event_name == 'pull_request' && secrets.ATTICUS_PR_PUSH_TOKEN || '' }}
+          HAS_PR_TOKEN: ${{ github.event_name == 'pull_request' && secrets.ATTICUS_PR_PUSH_TOKEN != '' }}
         run: |
           set -eu
+          base=${CACHE_URL%/}
+          substituters=
+          keys=
+          netrc=
           if [ -z "${PUBKEY:-}" ]; then
             echo "::warning::ATTICUS_CACHE_URL is set but ATTICUS_CACHE_PUBKEY is not: not using the cache"
-            exit 0
+          else
+            substituters="$base/atticus"
+            keys=$PUBKEY
+            if [ "$EVENT" = pull_request ] && [ "$HAS_PR_TOKEN" = true ] && [ -n "${PR_PUBKEY:-}" ]; then
+              substituters="$substituters $base/atticus-pr"
+              keys="$keys $PR_PUBKEY"
+              netrc=$RUNNER_TEMP/atticus-netrc
+            fi
           fi
-          base=${CACHE_URL%/}
-          substituters="$base/atticus"
-          keys=$PUBKEY
-          netrc=
-          if [ -n "${PR_TOKEN:-}" ] && [ -n "${PR_PUBKEY:-}" ]; then
-            host=${base#*://}
-            host=${host%%/*}
-            host=${host%%:*}
-            netrc=$RUNNER_TEMP/atticus-netrc
-            (umask 077 && printf 'machine %s\npassword %s\n' "$host" "$PR_TOKEN" >"$netrc")
-            substituters="$substituters $base/atticus-pr"
-            keys="$keys $PR_PUBKEY"
+          conf=
+          if [ -n "$substituters" ]; then
+            conf="extra-substituters = $substituters"$'\n'"extra-trusted-public-keys = $keys"$'\n'
+            if [ -n "$netrc" ]; then conf+="netrc-file = $netrc"$'\n'; fi
+            conf+=$'connect-timeout = 5\nstalled-download-timeout = 30\nfallback = true\n'
+          fi
+          if [ "$EVENT" != pull_request ]; then
+            bad=
+            case "$conf" in *"/atticus-pr"* | *netrc-file*) bad=1 ;; esac
+            if [ -n "${PR_PUBKEY:-}" ]; then
+              case "$conf" in *"$PR_PUBKEY"*) bad=1 ;; esac
+            fi
+            if [ -n "$bad" ]; then
+              echo "::error::a $EVENT run would trust atticus-pr"
+              exit 1
+            fi
           fi
           {
             echo 'conf<<EOF'
-            echo "extra-substituters = $substituters"
-            echo "extra-trusted-public-keys = $keys"
-            if [ -n "$netrc" ]; then echo "netrc-file = $netrc"; fi
-            echo 'connect-timeout = 5'
-            echo 'fallback = true'
+            printf '%s' "$conf"
             echo EOF
+            echo "netrc=${netrc:+true}"
           } | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-nix
         with:
           extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
-      - name: nix build
+      # Checks the effective configuration, whatever wrote it: a run that is
+      # not a pull request fails here if Nix would read atticus-pr or trust
+      # its key. Never continue-on-error.
+      - &atticus-assert
+        name: Check that atticus-pr is not trusted
+        if: vars.ATTICUS_CACHE_URL != '' && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          PR_PUBKEY: ${{ vars.ATTICUS_PR_CACHE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          substituters=$(nix config show substituters)
+          keys=$(nix config show trusted-public-keys)
+          netrc=$(nix config show netrc-file)
+          echo "substituters = $substituters"
+          echo "trusted-public-keys = $keys"
+          echo "netrc-file = $netrc"
+          bad=
+          case "$substituters" in *"/atticus-pr"*) bad=1 ;; esac
+          case "$keys" in *"atticus-pr:"*) bad=1 ;; esac
+          if [ -n "${PR_PUBKEY:-}" ]; then
+            case "$keys" in *"$PR_PUBKEY"*) bad=1 ;; esac
+          fi
+          if [ "$netrc" = "$RUNNER_TEMP/atticus-netrc" ] || [ -e "$RUNNER_TEMP/atticus-netrc" ]; then bad=1; fi
+          if [ -n "$bad" ]; then
+            echo "::error::this run would trust atticus-pr"
+            exit 1
+          fi
+      - &cache-build
+        name: nix build
         run: |
           nix build -L --no-link --print-out-paths .#atticus .#atticus-client .#atticus-server >"$RUNNER_TEMP/paths"
           nix build --no-link --print-out-paths .#atticus-client >"$RUNNER_TEMP/client"
@@ -255,9 +304,9 @@ jobs:
         shell: bash
         env:
           CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
-          CACHE: ${{ github.event_name == 'push' && 'atticus' || 'atticus-pr' }}
-          TOKEN: ${{ github.event_name == 'push' && secrets.ATTICUS_PUSH_TOKEN || secrets.ATTICUS_PR_PUSH_TOKEN }}
-        run: |
+          CACHE: atticus
+          TOKEN: ${{ secrets.ATTICUS_PUSH_TOKEN }}
+        run: &push-script |
           set -euo pipefail
           if [ -z "${TOKEN:-}" ]; then
             echo "::notice::No push token for $CACHE in this run: not pushing"
@@ -267,9 +316,54 @@ jobs:
           client=$(<"$RUNNER_TEMP/client")
           ATTICUS_ENDPOINT="${CACHE_URL%/}/" ATTICUS_TOKEN=$TOKEN "$client/bin/atticus" push "$CACHE" "${paths[@]}"
 
+  # cache-push-pr pushes to the CI-only cache atticus-pr, from a pull
+  # request on a branch of this repository. Skipped for forks and for
+  # Dependabot, which get no Actions secrets: it would build and push
+  # nothing while the other jobs wait for it. github.actor is what decides
+  # Dependabot's secrets, on re-runs too.
+  cache-push-pr:
+    name: push (atticus-pr)
+    needs: changes
+    if: vars.ATTICUS_CACHE_URL != '' && needs.changes.outputs.docs_only != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - *atticus-cache
+      - uses: ./.github/actions/setup-nix
+        with:
+          extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
+      # After setup-nix, so its third-party actions never see the token. The
+      # conf already names the file; Nix reads it only when it downloads.
+      - &atticus-netrc
+        name: Write the atticus-pr netrc
+        if: github.event_name == 'pull_request' && steps.atticus-cache.outputs.netrc == 'true'
+        shell: bash
+        env:
+          CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
+          PR_TOKEN: ${{ secrets.ATTICUS_PR_PUSH_TOKEN }}
+        run: |
+          set -eu
+          host=${CACHE_URL#*://}
+          host=${host%%/*}
+          host=${host%%:*}
+          (umask 077 && printf 'machine %s\npassword %s\n' "$host" "$PR_TOKEN" >"$RUNNER_TEMP/atticus-netrc")
+      - *atticus-assert
+      - *cache-build
+      - name: Push
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
+          CACHE: atticus-pr
+          TOKEN: ${{ secrets.ATTICUS_PR_PUSH_TOKEN }}
+        run: *push-script
+
   build-x86_64-linux:
     name: build (x86_64-linux)
-    needs: [changes, cache-push]
+    needs: [changes, cache-push-main, cache-push-pr]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -281,6 +375,8 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
+      - *atticus-netrc
+      - *atticus-assert
       - name: nix build
         run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server
 
@@ -480,7 +576,7 @@ jobs:
 
   vm-tests:
     name: vm-tests (${{ matrix.set }})
-    needs: [changes, cache-push]
+    needs: [changes, cache-push-main, cache-push-pr]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -497,6 +593,8 @@ jobs:
         with:
           witness-carnage: "true"
           extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
+      - *atticus-netrc
+      - *atticus-assert
       - name: Check KVM
         run: test -w /dev/kvm
       # Writes $RUNNER_TEMP/diag-run.sh <minutes> <command...>. It runs the
@@ -621,7 +719,7 @@ jobs:
 
   vm-draft:
     name: vm-draft (basic-sqlite-local)
-    needs: [changes, cache-push]
+    needs: [changes, cache-push-main, cache-push-pr]
     if: ${{ !cancelled() && needs.changes.result == 'success' && !(github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -634,6 +732,8 @@ jobs:
         with:
           witness-carnage: "true"
           extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
+      - *atticus-netrc
+      - *atticus-assert
       - name: Check KVM
         run: test -w /dev/kvm
       - *diag-script

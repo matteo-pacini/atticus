@@ -130,8 +130,9 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `changes` | docs-only, macOS-path and dependency-change detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes, unless docs-only | yes, unless docs-only |
-| `push (atticus cache)` | builds the x86_64-linux packages and pushes them to the Atticus cache (`atticus` from `main`, `atticus-pr` from a branch of this repo); skipped without the `ATTICUS_CACHE_URL` variable, for forks and for tags | yes, unless docs-only | yes, unless docs-only; not in `ci-ok`'s `needs` |
-| `build (x86_64-linux)` | the packages; after `push (atticus cache)` | yes, unless docs-only | yes, unless docs-only |
+| `push (atticus)` | builds the x86_64-linux packages and pushes them to the public Atticus cache `atticus`, in environment `atticus-main` (deployment branch `main` only); skipped without the `ATTICUS_CACHE_URL` variable | no | on a push to `main` only; not in `ci-ok`'s `needs` |
+| `push (atticus-pr)` | the same, to the CI-only cache `atticus-pr`; skipped without `ATTICUS_CACHE_URL`, for forks and for Dependabot | yes, from a branch of this repo, unless docs-only | the same |
+| `build (x86_64-linux)` | the packages; after the `push` jobs | yes, unless docs-only | yes, unless docs-only |
 | `build (<system>)` | the packages on aarch64-linux and riscv64-linux | no | yes, unless docs-only |
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
@@ -150,11 +151,13 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 
 x86_64-darwin is not supported.
 
-`build (x86_64-linux)`, `vm-tests` and `vm-draft` need `push (atticus cache)`
-and run unless the run is cancelled, so a skipped or failed push only makes them
-build instead of substituting. With `ATTICUS_CACHE_URL` set they use the cache as
-a substituter, with `fallback`; a pull request from a branch of this repo also
-reads `atticus-pr` with `ATTICUS_PR_PUSH_TOKEN`.
+`build (x86_64-linux)`, `vm-tests` and `vm-draft` need both `push` jobs and run
+unless the run is cancelled, so a skipped or failed push only makes them build
+instead of substituting. With `ATTICUS_CACHE_URL` set they use the cache as a
+substituter, with `fallback`. Only a pull request from a branch of this repo
+also reads `atticus-pr`, with `ATTICUS_PR_PUSH_TOKEN`; any other run fails if
+its Nix configuration would trust `atticus-pr`. `ATTICUS_PUSH_TOKEN` is a
+secret of the environment `atticus-main`, never a repository secret.
 
 The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
 succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,
