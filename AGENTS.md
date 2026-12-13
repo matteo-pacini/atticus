@@ -83,7 +83,13 @@ Slower checks, for changes that warrant them:
   The subshell keeps the hook's variables out of your shell, and the separate
   target dir avoids rebuilding the default one. C++ warnings from its older Nix
   headers are expected.
-- NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
+- NixOS VM tests: `nix build -L .#checks.x86_64-linux.<name>`, e.g.
+  `basic-sqlite-local`. CI doesn't run them, so they **must be run locally**
+  when a change touches server API handlers, the database or migrations,
+  storage, GC, `client` push/pull, the NixOS module (`nixos/atticusd.nix`) or
+  the VM test harness (`integration-tests/`). Record which checks ran, with
+  PASS or FAIL, in the PR's Test plan. Pure docs changes, CI-only changes and
+  client changes covered by unit tests don't need them.
   - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`,
     `basic-sqlite-versitygw`, `basic-{sqlite,postgres}-local-encrypted`
     (cache key encryption), `https`, `otel`, `jwt-ml-dsa-44` (a verify-only
@@ -91,10 +97,9 @@ Slower checks, for changes that warrant them:
     `[[jwt.also-verify]]`), and the evaluation-only `module-aliases` and
     `module-cache-kek`.
   - They need Linux with KVM.
-  - Run them when changing server API handlers, the database, storage, GC,
-    `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
-    in-process, but only the VM tests exercise PostgreSQL, S3 (garage,
-    versitygw), real Nix substitution and multi-process deployments.
+  - Unit tests cover the areas above in-process, but only the VM tests
+    exercise PostgreSQL, S3 (garage, versitygw), real Nix substitution and
+    multi-process deployments.
 
 ## CI
 
@@ -141,27 +146,25 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
 | `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
-| `vm-tests` | every check in `checks.x86_64-linux`, read from the flake | no | yes, unless docs-only |
-| `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
 
 | System | Coverage |
 |---|---|
-| x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.34 and `default` (nixpkgs' `nix`), all VM tests |
-| aarch64-linux | build, unit tests for Nix 2.34. No VM tests: the arm runners have no KVM. |
+| x86_64-linux | everything: lint, rust, build, unit tests for Nix 2.34 and `default` (nixpkgs' `nix`) |
+| aarch64-linux | build, unit tests for Nix 2.34 |
 | aarch64-darwin | build, unit tests for Nix 2.34. Informational: on every push to `main` or a tag, and in a full PR only for macOS paths. |
 | riscv64-linux | cross build only, of `legacyPackages.x86_64-linux.cross.riscv64-linux.*` |
 
 x86_64-darwin is not supported.
 
 The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
-succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,
-`unit-tests` and `vm-tests` succeeded (or were skipped because the change is
-docs-only), `deny` succeeded (or was skipped because no dependency file
-changed), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
-set. Any other result fails it, including a matrix cell that was cancelled or
-never got a runner. The macOS jobs are not in either aggregate.
+succeeded, `rust`, `build (x86_64-linux)`, `build` on every system and
+`unit-tests` succeeded (or were skipped because the change is docs-only),
+and `deny` succeeded (or was skipped because no dependency file changed).
+`ci-draft` mirrors this for the draft set. Any other result fails it,
+including a matrix cell that was cancelled or never got a runner. The macOS
+jobs are not in either aggregate.
 
 Every Nix job sets up Nix with `.github/actions/setup-nix`: nothing-but-nix
 frees disk for `/nix`, then nix-quick-install-action installs single-user Nix,
@@ -173,14 +176,14 @@ races cargo.
 Runner limits:
 
 - The account runs at most 20 jobs at once, 5 of them on macOS. A full run
-  needs about 14, so several ready PRs queue.
+  needs 10 to 13, so several ready PRs queue.
 - macOS arm64 capacity is intermittent. A job that fails with "not acquired by
   Runner of type hosted even after multiple attempts" never ran: re-run the
   failed jobs. A re-run joins the PR's concurrency group, so a new push cancels
   it.
 
-Locally, run steps 1-5 plus at most one VM test for the area you changed, and
-leave the other systems, Nix versions and VM variants to CI.
+Locally, run steps 1-5 plus the VM tests for the area you changed (see
+**Verifying a change**), and leave the other systems and Nix versions to CI.
 
 Lockstep changes:
 
@@ -320,7 +323,7 @@ nix shell --inputs-from . nixpkgs#cargo-llvm-cov "nixpkgs#llvmPackages_${LLVM_MA
 ```
 
 When you change behaviour, add or extend a unit test, and run the relevant VM
-test for what unit tests can't reach.
+tests locally for what unit tests can't reach.
 
 ## Conventions
 
