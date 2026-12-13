@@ -2446,3 +2446,68 @@ fn test_compression_deprecation_warning() {
         assert_eq!(warning(r#type), None);
     }
 }
+
+/// While chunking is enabled, a zero chunk size, sizes not ordered
+/// min <= avg <= max, or a min equal to the max (on which the chunker never
+/// makes progress) are refused when the configuration is loaded, so that
+/// `--mode check-config` catches them instead of chunked uploads failing or
+/// hanging. With chunking disabled the sizes are unused and not checked.
+#[test]
+fn test_invalid_chunk_sizes_are_rejected() {
+    let local = config_with_storage(LOCAL_STORAGE);
+    load_config_from_str(&local).unwrap();
+    load_config_from_str(&local.replacen("avg-size = 65536", "avg-size = 16384", 1)).unwrap();
+
+    let cases = [
+        ("min-size = 16384", "min-size = 0"),
+        ("avg-size = 65536", "avg-size = 0"),
+        ("max-size = 262144", "max-size = 0"),
+        ("min-size = 16384", "min-size = 1048576"),
+        ("avg-size = 65536", "avg-size = 8192"),
+        ("avg-size = 65536", "avg-size = 524288"),
+    ];
+
+    for (from, to) in cases {
+        assert!(local.contains(from), "{from:?} is not in the base config");
+        let toml = local.replacen(from, to, 1);
+        assert!(
+            load_config_from_str(&toml).is_err(),
+            "chunking with {to:?} was accepted"
+        );
+    }
+
+    let equal = local
+        .replacen("avg-size = 65536", "avg-size = 16384", 1)
+        .replacen("max-size = 262144", "max-size = 16384", 1);
+    assert!(
+        load_config_from_str(&equal).is_err(),
+        "chunking with min-size == max-size was accepted"
+    );
+
+    let disabled = local
+        .replacen("nar-size-threshold = 65536", "nar-size-threshold = 0", 1)
+        .replacen("min-size = 16384", "min-size = 0", 1)
+        .replacen("max-size = 262144", "max-size = 0", 1);
+    assert!(disabled.contains("nar-size-threshold = 0"));
+    load_config_from_str(&disabled).unwrap();
+}
+
+/// An S3 or GCS endpoint with a username or password is refused when the
+/// configuration is loaded, so that `--mode check-config` catches it.
+#[test]
+fn test_storage_endpoint_with_userinfo_is_rejected() {
+    let cases = [
+        (S3_STORAGE, "http://127.0.0.1:9000"),
+        (GCS_STORAGE, "endpoint = \"http://127.0.0.1\""),
+    ];
+    for (storage, endpoint) in cases {
+        assert!(
+            storage.contains(endpoint),
+            "{endpoint:?} is not in {storage}"
+        );
+        let with_userinfo = endpoint.replacen("http://", "http://user:secret@", 1);
+        let toml = config_with_storage(&storage.replacen(endpoint, &with_userinfo, 1));
+        let err = format!("{:#}", load_config_from_str(&toml).unwrap_err());
+        assert!(err.contains("username or password"), "{err}");
+    }
+}

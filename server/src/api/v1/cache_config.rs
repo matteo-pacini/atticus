@@ -126,6 +126,7 @@ pub(crate) async fn configure_cache(
     }
 
     if let Some(store_dir) = payload.store_dir {
+        check_store_dir(&store_dir)?;
         update.store_dir = Set(store_dir);
         modified = true;
     }
@@ -228,6 +229,7 @@ pub(crate) async fn create_cache(
 ) -> ServerResult<()> {
     let permission = req_state.auth.get_permission_for_cache(&cache_name, false);
     permission.require_create_cache()?;
+    check_store_dir(&payload.store_dir)?;
 
     let database = state.database().await?;
 
@@ -265,6 +267,20 @@ pub(crate) async fn create_cache(
     } else {
         Ok(())
     }
+}
+
+/// Refuses a store directory with a control character.
+///
+/// `nix-cache-info` and every narinfo carry the store directory, and their
+/// format cannot encode a line break.
+fn check_store_dir(store_dir: &str) -> ServerResult<()> {
+    if store_dir.chars().any(char::is_control) {
+        return Err(ErrorKind::RequestError(anyhow!(
+            "The store directory must not contain control characters"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

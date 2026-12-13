@@ -69,7 +69,9 @@ pub struct GcsStorageConfig {
     /// Custom Google Cloud Storage endpoint.
     ///
     /// Set this if you are using an emulator or a private endpoint. Signed download
-    /// URLs point at it too, so clients must be able to reach it.
+    /// URLs point at it too, so clients must be able to reach it. It must be a URL
+    /// without a username or password.
+    #[serde(default, deserialize_with = "super::deserialize_endpoint")]
     endpoint: Option<String>,
 
     /// Custom endpoint for the gRPC API, which deletes objects.

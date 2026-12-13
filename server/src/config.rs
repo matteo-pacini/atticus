@@ -215,6 +215,7 @@ pub struct Config {
     pub storage: StorageConfig,
 
     /// Data chunking.
+    #[serde(deserialize_with = "deserialize_chunking")]
     pub chunking: ChunkingConfig,
 
     /// Compression.
@@ -1308,6 +1309,32 @@ where
         }
         endpoint
     }))
+}
+
+/// Deserializes `[chunking]`, refusing sizes that are zero, out of order, or
+/// on which the chunker cannot make progress.
+///
+/// The sizes are not checked while chunking is disabled
+/// (`nar-size-threshold = 0`), as nothing reads them then.
+fn deserialize_chunking<'de, D>(deserializer: D) -> Result<ChunkingConfig, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    use de::Error;
+
+    let chunking = ChunkingConfig::deserialize(deserializer)?;
+    let (min, avg, max) = (chunking.min_size, chunking.avg_size, chunking.max_size);
+
+    // The chunker emits no chunk from a full buffer of `max` bytes unless
+    // `min < max`, and the upload then spins forever.
+    if chunking.nar_size_threshold != 0 && (min == 0 || min > avg || avg > max || min == max) {
+        return Err(Error::custom(format!(
+            "chunking sizes must be non-zero, with min-size <= avg-size <= max-size \
+            and min-size < max-size, but they are {min}, {avg} and {max}"
+        )));
+    }
+
+    Ok(chunking)
 }
 
 fn default_listen_address() -> SocketAddr {

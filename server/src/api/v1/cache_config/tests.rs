@@ -504,3 +504,46 @@ async fn list_shows_only_discoverable_caches() {
         ["private", "public", "team-a", "team-b"]
     );
 }
+
+/// A store directory with a control character is refused when the cache is
+/// created: `nix-cache-info` and every narinfo carry it, and the manifest
+/// format has no way to encode a line break.
+#[tokio::test]
+async fn create_rejects_store_dir_with_control_character() {
+    let server = TestServer::new().await;
+    let mut body = create_body(true);
+    body["store_dir"] = json!("/nix/store\nPriority: 1");
+
+    let status = create(&server, "demo", Some(&server.admin_token()), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let status = get_config_status(&server, "demo", Some(&server.admin_token())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A store directory with a control character is refused when the cache is
+/// reconfigured, and the cache keeps its store directory.
+#[tokio::test]
+async fn configure_rejects_store_dir_with_control_character() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", true).await;
+    let token = server.token("demo", |p| {
+        p.pull = true;
+        p.configure_cache = true;
+    });
+    let before = get_config(&server, "demo").await;
+
+    let res = configure(
+        &server,
+        "demo",
+        Some(&token),
+        json!({ "store_dir": "/nix/store\r" }),
+    )
+    .await;
+    assert_error(res, StatusCode::BAD_REQUEST, "RequestError").await;
+    assert_eq!(
+        get_config(&server, "demo").await["store_dir"],
+        before["store_dir"]
+    );
+    let info = server.get("/demo/nix-cache-info", None).await.status();
+    assert_eq!(info, StatusCode::OK);
+}

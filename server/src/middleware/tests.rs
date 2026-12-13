@@ -245,3 +245,16 @@ fn forwarded_proto_scheme_is_case_insensitive() {
     assert!(!claims_https(Some(&not_utf8)));
     assert!(!claims_https(None));
 }
+
+/// Host names are case-insensitive (RFC 9110, section 4.2.3), so a Host header
+/// that differs from an allowed host only in case is allowed, whichever side
+/// has the capitals.
+#[tokio::test]
+async fn allowed_hosts_ignores_case() {
+    for (allowed, host) in [("cache.test", "Cache.Test"), ("CACHE.test", "cache.TEST")] {
+        let server = TestServer::with_config(&format!(r#"allowed-hosts = ["{allowed}"]"#)).await;
+
+        let res = get_with_host(&server, "/", Some(HeaderValue::from_static(host)), None).await;
+        assert_eq!(res.status(), StatusCode::OK, "{host} for {allowed}");
+    }
+}

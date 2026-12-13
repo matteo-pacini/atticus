@@ -82,14 +82,20 @@ pub struct S3StorageConfig {
     /// Custom S3 endpoint.
     ///
     /// Set this if you are using an S3-compatible object storage (e.g., Minio).
+    /// It must be a URL without a username or password.
+    #[serde(default, deserialize_with = "super::deserialize_endpoint")]
     endpoint: Option<String>,
 
     /// Public S3 endpoint for client-facing presigned download URLs.
     ///
     /// If set, this is only used for generating presigned download URLs.
     /// Internal reads/writes still use `endpoint`. Like `endpoint`, it is
-    /// addressed path-style.
-    #[serde(rename = "public-endpoint")]
+    /// addressed path-style. It must be a URL without a username or password.
+    #[serde(
+        rename = "public-endpoint",
+        default,
+        deserialize_with = "super::deserialize_endpoint"
+    )]
     public_endpoint: Option<String>,
 
     /// S3 credentials.

@@ -435,6 +435,49 @@ async fn public_endpoint_without_endpoint_is_path_style() {
     assert_eq!(base, "http://public.example:9000/configured-bucket/k");
 }
 
+/// An endpoint with a username or password is refused when the configuration is
+/// loaded: the SDK copies it into the presigned URLs that the server redirects
+/// every downloading client to.
+#[test]
+fn endpoint_with_userinfo_is_rejected() {
+    for endpoint in [
+        "http://proxyuser:proxysecret@127.0.0.1:9",
+        "http://proxyuser@127.0.0.1:9",
+    ] {
+        let err = toml::from_str::<S3StorageConfig>(&format!(
+            r#"
+            region = "eu-west-1"
+            bucket = "configured-bucket"
+            endpoint = "{endpoint}"
+            "#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("username or password"), "{err}");
+    }
+}
+
+/// A `public-endpoint` with a username or password is refused when the
+/// configuration is loaded: presigned download URLs are built on it.
+#[test]
+fn public_endpoint_with_userinfo_is_rejected() {
+    for public_endpoint in [
+        "http://proxyuser:proxysecret@public.example:9000",
+        "http://proxyuser@public.example:9000",
+    ] {
+        let err = toml::from_str::<S3StorageConfig>(&format!(
+            r#"
+            region = "eu-west-1"
+            bucket = "configured-bucket"
+            public-endpoint = "{public_endpoint}"
+            "#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("username or password"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn foreign_remote_files_are_rejected() {
     let backend = S3Backend::new(backend_config()).await.unwrap();
