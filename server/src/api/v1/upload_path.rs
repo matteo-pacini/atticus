@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::marker::Unpin;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use async_compression::Level as CompressionLevel;
@@ -15,15 +16,17 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
-use futures::StreamExt;
 use futures::future::join_all;
+use futures::{Stream, StreamExt};
 use sea_orm::ActiveValue::Set;
 use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::Expr;
 use sea_orm::{QuerySelect, TransactionTrait};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 use tokio::sync::Semaphore;
-use tokio::task::spawn;
+use tokio::task::{JoinHandle, spawn};
+use tokio::time;
 use tokio_util::io::StreamReader;
 use tracing::instrument;
 use uuid::Uuid;
@@ -65,6 +68,39 @@ const CONCURRENT_CHUNK_UPLOADS: usize = 10;
 /// Each row binds 3 variables, and SQLite before 3.32 binds at most 999 in a
 /// statement.
 const CHUNKREF_BATCH_SIZE: usize = 300;
+
+/// How often a live upload refreshes the `created_at` of its pending rows.
+///
+/// Garbage collection deletes pending rows older than
+/// [`crate::gc::PENDING_UPLOAD_TIMEOUT`], so this must stay well below it.
+const PENDING_UPLOAD_HEARTBEAT: Duration = Duration::from_secs(60 * 60);
+
+/// The heartbeat interval of live uploads: [`PENDING_UPLOAD_HEARTBEAT`], or a
+/// fraction of a second in unit tests, so that a test can watch a live upload
+/// refresh its rows.
+#[cfg(not(test))]
+const HEARTBEAT_INTERVAL: Duration = PENDING_UPLOAD_HEARTBEAT;
+#[cfg(test)]
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A `PendingUpload` row of a live upload.
+#[derive(Clone, Copy, Debug)]
+enum PendingRow {
+    /// The `nar` row with this ID.
+    Nar(i64),
+
+    /// The `chunk` row with this ID.
+    Chunk(i64),
+}
+
+/// A task that is aborted when this is dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Data of a chunk.
 enum ChunkData {
@@ -393,6 +429,7 @@ async fn upload_path_new_chunked(
             }
         }
     });
+    let _heartbeat = spawn_heartbeat(database.clone(), PendingRow::Nar(nar_id));
 
     let stream = stream.take(upload_info.nar_size as u64);
     let (stream, nar_compute) = HashReader::new(stream, Sha256::new());
@@ -478,13 +515,17 @@ async fn upload_path_new_chunked(
         .await
         .map_err(ServerError::database_error)?;
 
-    // Set num_chunks and mark the NAR as Valid
+    // Set num_chunks and mark the NAR as Valid, unless garbage collection
+    // has taken it
     Nar::update(nar::ActiveModel {
         id: Set(nar_id),
         state: Set(NarState::Valid),
         num_chunks: Set(chunks.ids().len() as i32),
         ..Default::default()
     })
+    .validate()
+    .map_err(ServerError::database_error)?
+    .filter(nar::Column::State.eq(NarState::PendingUpload))
     .exec(&txn)
     .await
     .map_err(ServerError::database_error)?;
@@ -733,6 +774,7 @@ async fn upload_chunk(
             }
         }
     });
+    let _heartbeat = spawn_heartbeat(database.clone(), PendingRow::Chunk(chunk_id));
 
     // Compress and stream to the storage backend
     let compressor = get_compressor_fn(compression_type, compression_level);
@@ -756,7 +798,8 @@ async fn upload_chunk(
 
     // Finally...
 
-    // Update the file hash and size, and set the chunk to valid
+    // Update the file hash and size, and set the chunk to valid, unless
+    // garbage collection has taken it
     let file_size_db = i64::try_from(*file_size).map_err(ServerError::request_error)?;
     let chunk = Chunk::update(chunk::ActiveModel {
         id: Set(chunk_id),
@@ -766,6 +809,9 @@ async fn upload_chunk(
         holders_count: Set(1),
         ..Default::default()
     })
+    .validate()
+    .map_err(ServerError::database_error)?
+    .filter(chunk::Column::State.eq(ChunkState::PendingUpload))
     .exec(&database)
     .await
     .map_err(ServerError::database_error)?;
@@ -778,6 +824,55 @@ async fn upload_chunk(
         guard,
         deduplicated: false,
     })
+}
+
+/// Refreshes the `created_at` of `row` every [`HEARTBEAT_INTERVAL`] while it
+/// is pending, until the returned value is dropped.
+fn spawn_heartbeat(database: DatabaseConnection, row: PendingRow) -> AbortOnDrop {
+    let start = time::Instant::now() + HEARTBEAT_INTERVAL;
+    let interval = time::interval_at(start, HEARTBEAT_INTERVAL);
+    let ticks = futures::stream::unfold(interval, |mut interval| async move {
+        interval.tick().await;
+        Some(((), interval))
+    });
+    AbortOnDrop(spawn(refresh_pending_row(database, row, ticks)))
+}
+
+/// Sets the `created_at` of `row` to the current time on every item of
+/// `ticks`, if the row is still pending, until `ticks` ends.
+///
+/// A failed refresh is logged and the next tick tries again.
+async fn refresh_pending_row(
+    database: DatabaseConnection,
+    row: PendingRow,
+    ticks: impl Stream<Item = ()>,
+) {
+    let mut ticks = std::pin::pin!(ticks);
+    while ticks.next().await.is_some() {
+        let now = Utc::now();
+        let result = match row {
+            PendingRow::Nar(id) => {
+                Nar::update_many()
+                    .col_expr(nar::Column::CreatedAt, Expr::value(now))
+                    .filter(nar::Column::Id.eq(id))
+                    .filter(nar::Column::State.eq(NarState::PendingUpload))
+                    .exec(&database)
+                    .await
+            }
+            PendingRow::Chunk(id) => {
+                Chunk::update_many()
+                    .col_expr(chunk::Column::CreatedAt, Expr::value(now))
+                    .filter(chunk::Column::Id.eq(id))
+                    .filter(chunk::Column::State.eq(ChunkState::PendingUpload))
+                    .exec(&database)
+                    .await
+            }
+        };
+
+        if let Err(e) = result {
+            tracing::warn!("Failed to refresh pending upload {:?}: {}", row, e);
+        }
+    }
 }
 
 /// Returns a compressor function that takes some stream as input.

@@ -31,6 +31,14 @@ use crate::storage::{StorageBackend, StorageBackendImpl};
 /// rest is reaped by the next run.
 const MAX_ORPHAN_CHUNK_BATCHES_PER_RUN: usize = 1000;
 
+/// How long a `PendingUpload` NAR or chunk may go without a sign of life
+/// before garbage collection deletes it.
+///
+/// A live upload refreshes the `created_at` of its pending rows far more often
+/// than this, so only uploads that ended without cleaning up, such as when
+/// the server crashed, are collected.
+pub(crate) const PENDING_UPLOAD_TIMEOUT: ChronoDuration = ChronoDuration::hours(24);
+
 #[derive(Debug, FromQueryResult)]
 struct CacheIdAndRetentionPeriod {
     id: i64,
@@ -79,6 +87,7 @@ pub async fn run_garbage_collection_once(state: &State) -> Result<()> {
     let now = Utc::now();
     run_time_based_garbage_collection(state, now).await?;
     run_reap_orphan_nars(state).await?;
+    run_reap_stale_pending_uploads(state, now).await?;
     run_reap_orphan_chunks(state).await?;
     run_prune_token_revocations(state, now).await?;
 
@@ -226,6 +235,64 @@ async fn run_reap_orphan_nars(state: &State) -> Result<()> {
         .await?;
 
     tracing::info!("Deleted {} orphan NARs", deletion.rows_affected,);
+
+    Ok(())
+}
+
+/// Deletes the unheld `PendingUpload` NARs and marks the unheld
+/// `PendingUpload` chunks Deleted that have shown no sign of life for
+/// [`PENDING_UPLOAD_TIMEOUT`] before `now`.
+///
+/// A pending NAR has no storage object and no chunkrefs, so only its row is
+/// deleted. The chunks' files and rows are deleted by the orphan chunk pass.
+#[instrument(skip_all)]
+pub(crate) async fn run_reap_stale_pending_uploads(
+    state: &State,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let db = state.database().await?;
+    let Some(cutoff) = now.checked_sub_signed(PENDING_UPLOAD_TIMEOUT) else {
+        return Ok(());
+    };
+
+    let stale_nar_ids = Query::select()
+        .from(Nar)
+        .expr(nar::Column::Id.into_expr())
+        .and_where(nar::Column::State.eq(NarState::PendingUpload))
+        .and_where(nar::Column::HoldersCount.eq(0))
+        .and_where(nar::Column::CreatedAt.lt(cutoff))
+        .lock_with_tables_behavior(LockType::Update, [Nar], LockBehavior::SkipLocked)
+        .to_owned();
+
+    let deletion = Nar::delete_many()
+        .filter(nar::Column::Id.in_subquery(stale_nar_ids))
+        .exec(db)
+        .await?;
+
+    tracing::info!("Deleted {} stale pending NARs", deletion.rows_affected);
+
+    let stale_chunk_ids = Query::select()
+        .from(Chunk)
+        .expr(chunk::Column::Id.into_expr())
+        .and_where(chunk::Column::State.eq(ChunkState::PendingUpload))
+        .and_where(chunk::Column::HoldersCount.eq(0))
+        .and_where(chunk::Column::CreatedAt.lt(cutoff))
+        .lock_with_tables_behavior(LockType::Update, [Chunk], LockBehavior::SkipLocked)
+        .to_owned();
+
+    // The upload only makes a chunk Valid while it is still pending, so a
+    // chunk marked Deleted here is never revived.
+    let transition = Query::update()
+        .table(Chunk)
+        .value(chunk::Column::State, ChunkState::Deleted)
+        .and_where(chunk::Column::Id.in_subquery(stale_chunk_ids))
+        .to_owned();
+    let result = db.execute(&transition).await?;
+
+    tracing::info!(
+        "Marked {} stale pending chunks for deletion",
+        result.rows_affected()
+    );
 
     Ok(())
 }
