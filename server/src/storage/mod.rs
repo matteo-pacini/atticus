@@ -35,12 +35,17 @@ where
         return Ok(None);
     };
     let url = Url::parse(&endpoint).map_err(|e| Error::custom(format!("invalid endpoint: {e}")))?;
-    if !url.username().is_empty() || url.password().is_some() {
+    if has_userinfo(&url) {
         return Err(Error::custom(
             "the endpoint must not contain a username or password",
         ));
     }
     Ok(Some(endpoint))
+}
+
+/// Returns whether `url` has a username or password.
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 /// Reference to a location where a NAR is stored.

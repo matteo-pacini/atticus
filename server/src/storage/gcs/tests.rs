@@ -244,6 +244,26 @@ fn endpoint_with_userinfo_is_rejected() {
     }
 }
 
+/// A `grpc-endpoint` with a username or password is refused when the
+/// configuration is loaded, like `endpoint`.
+#[test]
+fn grpc_endpoint_with_userinfo_is_rejected() {
+    for grpc_endpoint in [
+        "http://proxyuser:proxysecret@127.0.0.1:8888",
+        "http://proxyuser@127.0.0.1:8888",
+    ] {
+        let err = toml::from_str::<GcsStorageConfig>(&format!(
+            r#"
+            bucket = "configured-bucket"
+            grpc-endpoint = "{grpc_endpoint}"
+            "#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("username or password"), "{err}");
+    }
+}
+
 /// A signer whose every signature fails, as when the account lacks `signBlob`.
 #[derive(Debug)]
 struct FailingSigner;
