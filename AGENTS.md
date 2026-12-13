@@ -159,11 +159,12 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 x86_64-darwin is not supported.
 
 The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
-succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,
-and `unit-tests` succeeded (or were skipped because the change is
-docs-only), and `deny` succeeded (or was skipped because no dependency file
-changed). `ci-draft` mirrors this for the draft set. Any other result fails
-it, including a matrix cell that was cancelled or never got a runner. The macOS jobs are not in either aggregate.
+succeeded, `rust`, `build (x86_64-linux)`, `build` on every system and
+`unit-tests` succeeded (or were skipped because the change is docs-only),
+and `deny` succeeded (or was skipped because no dependency file changed).
+`ci-draft` mirrors this for the draft set. Any other result fails it,
+including a matrix cell that was cancelled or never got a runner. The macOS
+jobs are not in either aggregate.
 
 Every Nix job sets up Nix with `.github/actions/setup-nix`: nothing-but-nix
 frees disk for `/nix`, then nix-quick-install-action installs single-user Nix,
