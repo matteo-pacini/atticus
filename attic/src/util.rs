@@ -1,7 +1,6 @@
 //! Misc utilities.
 
 use std::future::Future;
-use std::mem;
 
 use tokio::task;
 
@@ -28,8 +27,9 @@ where
         Self { f: Some(f) }
     }
 
-    pub fn cancel(self) {
-        mem::forget(self);
+    /// Drops the cleanup future without running it.
+    pub fn cancel(mut self) {
+        self.f = None;
     }
 }
 
@@ -38,6 +38,8 @@ where
     F::Output: Send + 'static,
 {
     fn drop(&mut self) {
-        task::spawn(self.f.take().unwrap());
+        if let Some(f) = self.f.take() {
+            task::spawn(f);
+        }
     }
 }
