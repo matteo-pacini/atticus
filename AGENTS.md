@@ -86,8 +86,10 @@ Slower checks, for changes that warrant them:
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
   - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`,
     `basic-sqlite-versitygw`, `basic-{sqlite,postgres}-local-encrypted`
-    (cache key encryption), `https`, `otel`, and the evaluation-only
-    `module-aliases` and `module-cache-kek`.
+    (cache key encryption), `https`, `otel`, `jwt-ml-dsa-44` (a verify-only
+    ML-DSA-44 server), `jwt-rotation` (RS256 to ML-DSA-44 key rotation with
+    `[[jwt.also-verify]]`), and the evaluation-only `module-aliases` and
+    `module-cache-kek`.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
