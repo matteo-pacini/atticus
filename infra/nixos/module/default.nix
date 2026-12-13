@@ -9,9 +9,6 @@
     ./atticusd.nix
     ./caddy.nix
     ./backup.nix
+    ./agenix.nix
   ];
-
-  # A string, so it is never copied into the Nix store, and no fallback to
-  # the SSH host keys.
-  age.identityPaths = [ "/etc/agenix/host-pq.key" ];
 }

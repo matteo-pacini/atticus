@@ -15,25 +15,11 @@ resource "hcloud_firewall" "cache" {
   }
 
   rule {
-    description = "HTTP, for ACME and the redirect to HTTPS"
-    direction   = "in"
-    protocol    = "tcp"
-    port        = "80"
-    source_ips  = ["0.0.0.0/0", "::/0"]
-  }
-
-  rule {
+    # HTTPS, and ACME by TLS-ALPN-01. No port 80 and no HTTP/3: see
+    # infra/nixos/module/caddy.nix.
     description = "HTTPS"
     direction   = "in"
     protocol    = "tcp"
-    port        = "443"
-    source_ips  = ["0.0.0.0/0", "::/0"]
-  }
-
-  rule {
-    description = "HTTP/3 (QUIC)"
-    direction   = "in"
-    protocol    = "udp"
     port        = "443"
     source_ips  = ["0.0.0.0/0", "::/0"]
   }
@@ -106,13 +92,14 @@ resource "aws_route53_record" "cache_aaaa" {
 }
 
 # Only Let's Encrypt may issue for this name, the one CA Caddy is set to use
-# (infra/nixos/module/caddy.nix). It applies to this name only, not to the zone.
+# (infra/nixos/module/caddy.nix), and no CA may issue a wildcard. It applies
+# to this name only, not to the zone.
 resource "aws_route53_record" "cache_caa" {
   zone_id         = data.aws_route53_zone.main.zone_id
   name            = var.cache_hostname
   type            = "CAA"
   ttl             = 300
-  records         = ["0 issue \"letsencrypt.org\""]
+  records         = ["0 issue \"letsencrypt.org\"", "0 issuewild \";\""]
   allow_overwrite = false
 }
 
@@ -132,6 +119,27 @@ resource "cloudflare_r2_bucket" "backups" {
   account_id = var.cloudflare_account_id
   name       = "atticus-backups"
   location   = var.r2_location
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# Objects in the backups bucket can't be deleted or overwritten for 30 days,
+# even with the host's Object Read & Write token. Only an account-wide R2
+# token, like OpenTofu's, can remove the rule.
+resource "cloudflare_r2_bucket_lock" "backups" {
+  account_id  = var.cloudflare_account_id
+  bucket_name = cloudflare_r2_bucket.backups.name
+  rules = [{
+    id      = "keep-backups-30-days"
+    enabled = true
+    prefix  = ""
+    condition = {
+      type            = "Age"
+      max_age_seconds = 30 * 24 * 60 * 60
+    }
+  }]
 
   lifecycle {
     prevent_destroy = true

@@ -16,41 +16,53 @@ in
   services.caddy = {
     enable = true;
     package = caddy;
-    # Let's Encrypt only, with no fallback to ZeroSSL: the CAA record
-    # (infra/main.tf) allows no other CA. HTTP-01 and TLS-ALPN-01 only; the
-    # host has no DNS credentials. No ACME contact address.
+
+    # - HTTP/1.1 and HTTP/2 only. HTTP/3's 0-RTT requests have no client
+    #   address yet, so the rate limiter would put them all in one bucket.
+    # - No listener on port 80: no redirect, and ACME by TLS-ALPN-01 only, so
+    #   a client configured with http:// fails instead of sending its token
+    #   in clear. The host has no DNS credentials (no DNS-01).
     globalConfig = ''
-      cert_issuer acme https://acme-v02.api.letsencrypt.org/directory
+      servers {
+        protocols h1 h2
+      }
+      auto_https disable_redirects
+      cert_issuer ${cfg.certIssuer}
       key_type p384
     '';
 
     virtualHosts.${cfg.domain}.extraConfig = ''
       tls {
-        # X25519MLKEM768 is also Caddy's default; listing it keeps it if the
-        # default changes. secp384r1 is a classical fallback.
+        # X25519MLKEM768 is preferred whenever the client offers it (Go puts
+        # post-quantum groups first whatever this order). The classical
+        # groups and TLS 1.2 are still accepted, for clients without it.
         curves x25519mlkem768 secp384r1 x25519 secp256r1
       }
 
+      header Strict-Transport-Security "max-age=31536000"
+
       # Keyed by client address, with IPv6 clients grouped by /64. A request
       # counts in every zone it matches. Over the limit: 429 with Retry-After.
+      # The limiter keeps one timestamp per allowed event for every client
+      # (24 bytes each), so the windows are short: 600 events, about 14 KB
+      # per client, at the same sustained rates as 1200 and 6000 a minute.
       rate_limit {
-        # A NAR download makes atticusd presign an R2 URL, and each fetch of
-        # that URL is a billed R2 read.
+        # NAR requests, each of which makes atticusd presign an R2 URL.
         zone nar {
           match {
             path_regexp ^/[^/]+/nar/
           }
           key {remote_host}
           ipv6_prefix 64
-          events 1200
-          window 1m
+          events 100
+          window 5s
         }
         # Everything, narinfo lookups and pushes (one PUT per NAR) included.
         zone all {
           key {remote_host}
           ipv6_prefix 64
-          events 6000
-          window 1m
+          events 500
+          window 5s
         }
       }
 
@@ -61,9 +73,13 @@ in
     '';
   };
 
-  networking.firewall = {
-    allowedTCPPorts = [ 80 443 ];
-    # HTTP/3
-    allowedUDPPorts = [ 443 ];
+  # The limiter's memory grows with the number of distinct clients: keep it
+  # from starving atticusd, and let the kernel pick Caddy first.
+  systemd.services.caddy.serviceConfig = {
+    MemoryHigh = "768M";
+    MemoryMax = "1G";
+    OOMScoreAdjust = 500;
   };
+
+  networking.firewall.allowedTCPPorts = [ 443 ];
 }

@@ -1,9 +1,10 @@
 # A NixOS VM test of the cache host's Caddy, agenix and backup modules:
 #
-# - Caddy negotiates X25519MLKEM768 over TLS 1.3, proxies to the upstream,
-#   passes a large streamed request body, and rate-limits NAR requests;
-# - agenix decrypts a secret at boot with only a post-quantum identity that
-#   was on disk before the boot;
+# - Caddy prefers X25519MLKEM768 over TLS 1.3, serves no HTTP/3 and nothing
+#   on port 80, proxies to the upstream, passes a large streamed request
+#   body, and rate-limits NAR requests;
+# - agenix decrypts a secret at boot, in post-quantum-only mode, with only a
+#   post-quantum identity that was on disk before the boot;
 # - the backup job uploads an encrypted copy of the database to S3, which an
 #   operator key decrypts and restores.
 #
@@ -87,25 +88,21 @@ pkgs.testers.runNixOSTest {
       agenix.nixosModules.default
       ./module/caddy.nix
       ./module/backup.nix
+      ./module/agenix.nix
       # Disabled; backup.nix reads its user and group options.
       ../../nixos/atticusd.nix
     ];
 
     services.atticusCache = {
       inherit domain;
+      # Caddy's internal CA instead of Let's Encrypt.
+      certIssuer = "internal";
       cloudflareAccountId = "unused";
       backupsBucket = "backups";
     };
 
     virtualisation.memorySize = 2048;
 
-    # Certificates from Caddy's internal CA instead of Let's Encrypt.
-    services.caddy.globalConfig = lib.mkForce ''
-      local_certs
-      key_type p384
-    '';
-
-    age.identityPaths = [ "/etc/agenix/host-pq.key" ];
     age.secrets.backup-r2-env.file = lib.mkForce "${testKeys}/backup-r2.env.age";
 
     # Consumes the secret at boot, as atticd.service does on the host.
@@ -144,6 +141,7 @@ pkgs.testers.runNixOSTest {
 
     environment.systemPackages = [
       pkgs.age
+      pkgs.iproute2
       pkgs.sqlite
       pkgs.zstd
     ];
@@ -173,21 +171,33 @@ pkgs.testers.runNixOSTest {
         server.succeed("grep -qx 'AWS_ACCESS_KEY_ID=${s3AccessKey}' /run/agenix/backup-r2-env")
         server.succeed("test \"$(stat -c %a:%U /run/agenix/backup-r2-env)\" = 400:root")
         server.succeed("systemctl is-active uses-secret.service")
+        # Decrypted by the post-quantum-only age wrapper.
+        server.succeed("grep -q age-pqc-required /run/current-system/activate")
 
-    with subtest("Caddy negotiates X25519MLKEM768 over TLS 1.3"):
+    with subtest("Caddy prefers X25519MLKEM768 over TLS 1.3"):
         server.wait_for_unit("caddy.service")
         server.wait_for_unit("upstream.service")
         server.wait_for_open_port(443)
         server.wait_for_open_port(8080)
         client.wait_for_unit("multi-user.target")
         client.wait_until_succeeds("curl -sfk https://${domain}/ >&2", timeout=60)
-        out = client.succeed(
-            "openssl s_client -connect ${domain}:443 -servername ${domain}"
-            " -groups X25519MLKEM768 </dev/null 2>&1"
-        )
-        print(out)
-        assert "Negotiated TLS1.3 group: X25519MLKEM768" in out, "group not negotiated"
-        assert "New, TLSv1.3," in out, "not TLS 1.3"
+        for groups in ["", " -groups X25519MLKEM768"]:
+            out = client.succeed(
+                "openssl s_client -connect ${domain}:443 -servername ${domain}"
+                f"{groups} </dev/null 2>&1"
+            )
+            print(out)
+            assert "Negotiated TLS1.3 group: X25519MLKEM768" in out, f"group not negotiated ({groups or 'default groups'})"
+            assert "New, TLSv1.3," in out, "not TLS 1.3"
+
+    with subtest("Caddy serves no HTTP/3 and nothing on port 80, and sends HSTS"):
+        server.fail("ss -Hlun 'sport = :443' | grep -q .")
+        server.fail("ss -Hltn 'sport = :80' | grep -q .")
+        client.fail("curl -s --max-time 5 http://${domain}/")
+        headers = client.succeed("curl -sfk -D - -o /dev/null https://${domain}/").lower()
+        print(headers)
+        assert "alt-svc" not in headers, "HTTP/3 advertised"
+        assert "strict-transport-security: max-age=31536000" in headers, "no HSTS"
 
     with subtest("Caddy proxies to the upstream with the Host header"):
         body = client.succeed("curl -sfk https://${domain}/atticus/nix-cache-info")
@@ -201,17 +211,18 @@ pkgs.testers.runNixOSTest {
         assert n.strip() == str(300 * 1024 * 1024), n
 
     with subtest("Caddy rate-limits NAR requests"):
-        # In parallel: the window is a minute, and sequential requests to
-        # the VM are too slow to fill it.
+        # 100 NAR requests per 5 seconds: 300 in parallel overrun it.
         codes = client.succeed(
             "curl -sk --parallel --parallel-max 50 -o /dev/null -w '%{http_code}\\n'"
-            " 'https://${domain}/atticus/nar/[1-1500].nar'"
+            " 'https://${domain}/atticus/nar/[1-300].nar'"
         ).split()
         print("NAR requests: 200:", codes.count("200"), "429:", codes.count("429"))
-        assert len(codes) == 1500, len(codes)
-        assert codes.count("200") >= 1200, "limited too early"
+        assert len(codes) == 300, len(codes)
+        assert codes.count("200") >= 100, "limited too early"
         assert codes.count("429") > 0, "not limited"
-        assert codes.count("200") + codes.count("429") == 1500, "other status codes"
+        assert codes.count("200") + codes.count("429") == 300, "other status codes"
+        # The window is short: the client gets through again soon.
+        client.wait_until_succeeds("curl -sfk -o /dev/null https://${domain}/atticus/nar/again.nar", timeout=30)
 
     with subtest("The backup job uploads an encrypted copy that an operator key restores"):
         server.wait_for_unit("versitygw.service")

@@ -6,6 +6,11 @@
 *.tfvars
 *.tfvars.json
 !*.tfvars.example
+# Restored database copies; *.age stays tracked.
+*.db
+*.db-*
+*.db.zst
+*.db.zst.age
 crash.log
 crash.*.log
 override.tf

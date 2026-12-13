@@ -61,7 +61,21 @@ in
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "prohibit-password";
+      # Hybrid post-quantum key exchange only. Admin access comes only from
+      # the operator's machines, with OpenSSH 9.0 or later.
+      KexAlgorithms = [
+        "mlkem768x25519-sha256"
+        "sntrup761x25519-sha512"
+        "sntrup761x25519-sha512@openssh.com"
+      ];
     };
+    # One key, pre-generated and pinned by the operator (infra/README.md).
+    hostKeys = [
+      {
+        type = "ed25519";
+        path = "/etc/ssh/ssh_host_ed25519_key";
+      }
+    ];
   };
   users.users.root.openssh.authorizedKeys.keys = cacheSettings.adminSshKeys;
   users.mutableUsers = false;

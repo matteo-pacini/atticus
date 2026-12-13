@@ -9,8 +9,9 @@ cd "$(dirname "$0")"
 age=$(command -v age)
 identity=/etc/agenix/host-pq.key
 
+# sudo resets the environment, so AGE_PQC_REQUIRED is passed explicitly.
 decrypt() {
-  sudo "$age" -d -i "$identity" "secrets/$1.age"
+  sudo env AGE_PQC_REQUIRED=YES "$age" -d -i "$identity" "secrets/$1.age"
 }
 
 # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY below are the R2 state

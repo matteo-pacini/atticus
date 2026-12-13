@@ -19,6 +19,16 @@
       description = "R2 bucket of the NARs.";
     };
 
+    certIssuer = lib.mkOption {
+      type = lib.types.str;
+      default = ''
+        acme https://acme-v02.api.letsencrypt.org/directory {
+          disable_http_challenge
+        }'';
+      internal = true;
+      description = "Caddy's certificate issuer: Let's Encrypt only, by TLS-ALPN-01, matching the CAA record in infra/main.tf. Tests replace it with Caddy's internal CA.";
+    };
+
     backupsBucket = lib.mkOption {
       type = lib.types.str;
       default = "atticus-backups";
