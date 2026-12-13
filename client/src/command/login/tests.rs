@@ -324,6 +324,34 @@ fn test_login_ephemeral() {
     assert_eq!(2, fs::read_dir(&parent).unwrap().count());
 }
 
+/// For an IPv6 endpoint, the session's netrc names the address without
+/// brackets.
+#[test]
+fn test_login_ephemeral_ipv6() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run");
+    fs::create_dir(&runtime).unwrap();
+
+    try_login(
+        &dir.path().join("config.toml"),
+        &["ci", "http://[::1]:8080/", "--ephemeral", "secret"],
+        "",
+        &[("XDG_RUNTIME_DIR", runtime.as_os_str())],
+    )
+    .unwrap();
+
+    let session = fs::read_dir(runtime.join("atticus"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        "machine ::1 password secret\n",
+        fs::read_to_string(session.join("netrc")).unwrap()
+    );
+}
+
 /// Without a usable `XDG_RUNTIME_DIR`, the session goes under `$TMPDIR`.
 #[test]
 fn test_login_ephemeral_tmpdir() {

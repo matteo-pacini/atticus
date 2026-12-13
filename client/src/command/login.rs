@@ -12,6 +12,7 @@ use crate::api::{ApiClient, parse_endpoint};
 use crate::cache::ServerName;
 use crate::cli::Opts;
 use crate::config::{Config, Redacted, ServerConfig, ServerTokenConfig};
+use crate::nix_netrc::machine_name;
 
 #[cfg(test)]
 mod tests;
@@ -224,8 +225,7 @@ fn login_ephemeral(
                     token: token.clone(),
                 },
             )?;
-            let host = endpoint
-                .host_str()
+            let host = machine_name(&endpoint)
                 .ok_or_else(|| anyhow!("The endpoint {endpoint} has no host"))?;
             let nix_config = var("NIX_CONFIG")
                 .map(|value| {
