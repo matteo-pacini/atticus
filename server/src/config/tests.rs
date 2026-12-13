@@ -1317,6 +1317,34 @@ fn test_template_algorithm_alternative_is_valid() {
 }
 
 #[test]
+fn test_template_also_verify_is_valid() {
+    let template = include_str!("../config-template.toml")
+        .replace("%database_url%", "sqlite::memory:")
+        .replace("%storage_path%", "/var/lib/atticus/storage")
+        .replace("%token_hs256_secret_base64%", &hs256_secret_32())
+        .replace("#[[jwt.also-verify]]", "[[jwt.also-verify]]")
+        .replace(
+            r#"#token-algorithm = "rs256""#,
+            r#"token-algorithm = "rs256""#,
+        )
+        .replace(
+            r#"#token-pubkey-base64 = "<the old public key>""#,
+            &format!(
+                r#"token-pubkey-base64 = "{}""#,
+                base64(RS256_PUBLIC_KEY_PEM)
+            ),
+        );
+
+    let config = load_config_from_str(&template).unwrap();
+    assert_eq!(
+        locations(&config.jwt.also_verify),
+        ["[[jwt.also-verify]] #1"]
+    );
+    assert_eq!(config.jwt.verifiers().unwrap().keys().len(), 2);
+    assert!(config.unknown_keys().is_empty());
+}
+
+#[test]
 fn test_oobe_template() {
     // The substitutions that the out-of-box setup makes.
     let template = include_str!("../config-template.toml")
@@ -1842,7 +1870,7 @@ fn test_config_warnings() {
         let config = load_config_from_str(&config_with_signing(signing)).unwrap();
         config_warnings(&config).unwrap()
     };
-    let rs256 = vec![RS256_DEPRECATION_WARNING.to_string()];
+    let rs256 = vec![rs256_deprecation_warning(&["[jwt.signing]"])];
 
     // RS256, through the older keys and the token-algorithm form, with no key-size advice.
     let rs256_2048 = base64(TEST_ONLY_RSA_2048);
@@ -1914,7 +1942,10 @@ fn test_rs256_deprecation_is_printed_once() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             stderr
-                .matches(&format!("warning: {RS256_DEPRECATION_WARNING}"))
+                .matches(&format!(
+                    "warning: {}",
+                    rs256_deprecation_warning(&["[jwt.signing]"])
+                ))
                 .count(),
             1,
             "{stderr}"
@@ -1978,6 +2009,7 @@ fn test_debug_has_no_secret() {
 
     let hs256 = hs256_secret_32();
     let rs256 = base64(RS256_PRIVATE_KEY_PEM);
+    let also_verify_secret = hs256_secrets(1).remove(0);
     let cases = [
         (
             format!("token-hs256-secret-base64 = \"{hs256}\""),
@@ -1997,6 +2029,14 @@ fn test_debug_has_no_secret() {
         (
             format!("token-algorithm = \"rs256\"\ntoken-secret-base64 = \"{rs256}\""),
             rs256.clone(),
+        ),
+        (
+            format!(
+                "token-algorithm = \"ml-dsa-44\"\n\
+                 token-pubkey-base64 = \"{TEST_ONLY_ML_DSA_44_PUBKEY_BASE64}\"\n{}",
+                also_verify_hs256(&also_verify_secret)
+            ),
+            also_verify_secret.clone(),
         ),
     ];
 
@@ -2139,8 +2179,8 @@ fn test_config_debug_redacts_secrets() {
     );
 }
 
-/// The verifier that [`JWTConfig`] caches accepts and rejects the same tokens as the verifying
-/// key of the configuration's [`SigningKey`], if it has one.
+/// The verifier that [`JWTConfig`] caches, alone and as its verifier set, accepts and rejects
+/// the same tokens as the verifying key of the configuration's [`SigningKey`], if it has one.
 #[test]
 fn test_verifier_matches_signing_key() {
     const TEST: &str = "config::tests::test_verifier_matches_signing_key";
@@ -2232,6 +2272,7 @@ fn test_verifier_matches_signing_key() {
     ] {
         let jwt_config = load_config_from_str(config).unwrap().jwt;
         let verifier = jwt_config.verifier().unwrap();
+        let verifiers = jwt_config.verifiers().unwrap();
         assert_eq!(verifier.algorithm(), algorithm);
         let signing_config = jwt_config.signing_config();
         let full = signing_config.signer().map(|key| key.verifying_key());
@@ -2244,6 +2285,8 @@ fn test_verifier_matches_signing_key() {
         for (jwt, expected) in jwts.iter().zip(expected) {
             let by_verifier = Token::from_jwt(jwt, verifier, &issuer, &audiences);
             assert_eq!(by_verifier.is_ok(), expected, "{algorithm:?}: {jwt}");
+            let by_verifiers = verifiers.verify(jwt, &issuer, &audiences);
+            assert_eq!(by_verifiers.is_ok(), expected, "{algorithm:?}: {jwt}");
             if let Some(full) = &full {
                 let by_full = Token::from_jwt(jwt, full, &issuer, &audiences);
                 assert_eq!(by_full.is_ok(), expected, "{algorithm:?}: {jwt}");
@@ -2510,4 +2553,568 @@ fn test_storage_endpoint_with_userinfo_is_rejected() {
         let err = format!("{:#}", load_config_from_str(&toml).unwrap_err());
         assert!(err.contains("username or password"), "{err}");
     }
+}
+
+/// The base configuration with `signing` as `[jwt.signing]`, followed by `also_verify`.
+fn config_with_also_verify(signing: &str, also_verify: &str) -> String {
+    format!("{}{also_verify}\n", config_with_signing(signing))
+}
+
+/// A `[[jwt.also-verify]]` entry with `algorithm` and the public key `pubkey`.
+fn also_verify_pubkey(algorithm: &str, pubkey: &str) -> String {
+    format!(
+        "[[jwt.also-verify]]\ntoken-algorithm = \"{algorithm}\"\ntoken-pubkey-base64 = \"{pubkey}\"\n"
+    )
+}
+
+/// A `[[jwt.also-verify]]` entry with the HS256 secret `secret`.
+fn also_verify_hs256(secret: &str) -> String {
+    format!(
+        "[[jwt.also-verify]]\ntoken-algorithm = \"hs256\"\ntoken-secret-base64 = \"{secret}\"\n"
+    )
+}
+
+/// The base64 of `n` distinct HS256 secrets of 32 bytes.
+fn hs256_secrets(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| base64(&format!("also-verify test secret number {i:02}")))
+        .collect()
+}
+
+/// Resolves `toml`, a document of `[[also-verify]]` tables, with `env` as the value of
+/// [`ENV_TOKEN_ALSO_VERIFY_BASE64`].
+fn resolve_also(toml: &str, env: Option<&str>) -> Result<Vec<AlsoVerifyKey>> {
+    let entries = toml::from_str::<AlsoVerifyEnvToml>(toml)?.also_verify;
+    resolve_also_verify(entries, |key| {
+        assert_eq!(key, ENV_TOKEN_ALSO_VERIFY_BASE64);
+        Ok(env.map(str::to_string))
+    })
+}
+
+fn resolve_also_error(toml: &str, env: Option<&str>) -> String {
+    match resolve_also(toml, env) {
+        Ok(_) => panic!("accepted: {toml:?} with {env:?}"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+fn locations(keys: &[AlsoVerifyKey]) -> Vec<&str> {
+    keys.iter().map(|k| k.location.as_str()).collect()
+}
+
+/// Every key the configuration accepts tokens from verifies a token it signed; a key it
+/// does not have does not.
+#[test]
+fn test_also_verify_keys_verify() {
+    const TEST: &str = "config::tests::test_also_verify_keys_verify";
+    if !is_child(TEST) {
+        run_child(TEST, &[]);
+        return;
+    }
+
+    let hs256 = hs256_secrets(2);
+    let rs256 = RS256KeyPair::from_pem(RS256_PRIVATE_KEY_PEM).unwrap();
+    let also_verify = [
+        also_verify_pubkey("rs256", &base64(RS256_PUBLIC_KEY_PEM)),
+        also_verify_hs256(&hs256[1]),
+    ]
+    .concat();
+    let config = load_config_from_str(&config_with_also_verify(
+        &format!(
+            "token-algorithm = \"ml-dsa-44\"\n\
+             token-secret-base64 = \"{TEST_ONLY_ML_DSA_44_SEED_BASE64}\""
+        ),
+        &also_verify,
+    ))
+    .unwrap();
+
+    let verifiers = config.jwt.verifiers().unwrap();
+    assert_eq!(
+        verifiers
+            .keys()
+            .iter()
+            .map(VerifyingKey::algorithm)
+            .collect::<Vec<_>>(),
+        [Algorithm::MlDsa44, Algorithm::Rs256, Algorithm::Hs256]
+    );
+    assert_eq!(
+        locations(&config.jwt.also_verify),
+        ["[[jwt.also-verify]] #1", "[[jwt.also-verify]] #2"]
+    );
+    assert_eq!(
+        config.jwt.verifier().unwrap().algorithm(),
+        Algorithm::MlDsa44
+    );
+
+    let token = || {
+        Token::new(
+            "sub".to_string(),
+            &(chrono::Utc::now() + chrono::TimeDelta::hours(1)),
+        )
+    };
+    let signers = [
+        config.jwt.signing_config().signer().unwrap().clone(),
+        SigningKey::Rs256(Box::new(rs256)),
+        decode_secret_base64(Algorithm::Hs256, &hs256[1]).unwrap(),
+    ];
+    let iss = config.jwt.token_bound_issuer.clone();
+    let aud = config.jwt.token_bound_audiences.clone();
+    for signer in &signers {
+        let jwt = token().encode(signer, &iss, &aud).unwrap();
+        assert!(verifiers.verify(&jwt, &iss, &aud).is_ok());
+    }
+
+    let other = decode_secret_base64(Algorithm::Hs256, &hs256[0]).unwrap();
+    let jwt = token().encode(&other, &iss, &aud).unwrap();
+    assert!(verifiers.verify(&jwt, &iss, &aud).is_err());
+}
+
+#[test]
+fn test_also_verify_rules() {
+    let rs256_public = base64(RS256_PUBLIC_KEY_PEM);
+    let rs256_private = base64(RS256_PRIVATE_KEY_PEM);
+    let hs256 = hs256_secret_32();
+    let first = "[[also-verify]]\ntoken-algorithm = \"hs256\"\ntoken-secret-base64 = \"";
+    let ok_first = format!("{first}{hs256}\"\n");
+
+    // Each error names the entry, the second here.
+    let cases = [
+        (
+            format!("[[also-verify]]\ntoken-rs256-pubkey-base64 = \"{rs256_public}\""),
+            "token-rs256-pubkey-base64 is only accepted in [jwt.signing]; here, use \
+             token-algorithm = \"rs256\" with token-pubkey-base64",
+        ),
+        (
+            format!("[[also-verify]]\ntoken-hs256-secret-base64 = \"{hs256}\""),
+            "token-hs256-secret-base64 is only accepted in [jwt.signing]",
+        ),
+        (
+            format!("[[also-verify]]\ntoken-rs256-secret-base64 = \"{rs256_private}\""),
+            "token-rs256-secret-base64 is only accepted in [jwt.signing]; here, use \
+             token-algorithm = \"rs256\" with token-pubkey-base64, the public key. To get it, \
+             save the token-rs256-secret-base64 value to a file and run \
+             `atticusadm show-jwt-public-key --key-file <file> --algorithm rs256`",
+        ),
+        (
+            format!("[[also-verify]]\ntoken-pubkey-base64 = \"{rs256_public}\""),
+            "token-algorithm is required",
+        ),
+        (
+            "[[also-verify]]\ntoken-algorithm = \"rs256\"".to_string(),
+            "token-pubkey-base64 is required",
+        ),
+        (
+            "[[also-verify]]\ntoken-algorithm = \"hs256\"".to_string(),
+            "HS256 has no public key",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"hs256\"\n\
+                 token-pubkey-base64 = \"{rs256_public}\""
+            ),
+            "HS256 has no public key",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"rs256\"\n\
+                 token-secret-base64 = \"{rs256_private}\""
+            ),
+            "also-verify keys only verify: set token-pubkey-base64, the public key, instead of \
+             token-secret-base64, so that the private key does not stay in the configuration. \
+             To get the public key, save the token-secret-base64 value to a file and run \
+             `atticusadm show-jwt-public-key --key-file <file> --algorithm <token-algorithm>`",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"ml-dsa-44\"\n\
+                 token-secret-base64 = \"{TEST_ONLY_ML_DSA_44_SEED_BASE64}\""
+            ),
+            "also-verify keys only verify: set token-pubkey-base64, the public key, instead of \
+             token-secret-base64, so that the private key does not stay in the configuration. \
+             To get the public key, save the token-secret-base64 value to a file and run \
+             `atticusadm show-jwt-public-key --key-file <file> --algorithm <token-algorithm>`",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"ml-dsa-44\"\n\
+                 token-secret-base64 = \"{hs256}\"\ntoken-pubkey-base64 = \"{hs256}\""
+            ),
+            "token-secret-base64 and token-pubkey-base64 are both set",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"ml-dsa-44\"\n\
+                 token-pubkey-base64 = \"{TEST_ONLY_ML_DSA_65_PUBKEY_BASE64}\""
+            ),
+            "token-pubkey-base64: The ML-DSA-44 public key is 1952 bytes",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"rs256\"\n\
+                 token-pubkey-base64 = \"{}\"",
+                base64(TEST_ONLY_RSA_2047)
+            ),
+            "token-pubkey-base64: The RS256 key is 2047 bits",
+        ),
+        (
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"hs256\"\n\
+                 token-secret-base64 = \"{}\"",
+                base64("short")
+            ),
+            "token-secret-base64: The HS256 secret is 5 bytes long",
+        ),
+    ];
+    for (entry, expected) in cases {
+        let message = resolve_also_error(&format!("{ok_first}{entry}"), None);
+        assert_eq!(
+            message.split_once(": ").map(|(location, _)| location),
+            Some("[[jwt.also-verify]] #2"),
+            "{message}"
+        );
+        assert!(message.contains(expected), "{expected:?} not in {message}");
+    }
+
+    // Unknown keys and JOSE spellings are refused by the parse.
+    for entry in [
+        "[[also-verify]]\ntoken-algorithm = \"hs256\"\nuntil = \"2027-01-01\"",
+        "[[also-verify]]\ntoken-algorithm = \"RS256\"",
+        "[[also-verify]]\ntoken-algorithm = \"ml-dsa-44\"\nkid = \"x\"",
+    ] {
+        assert!(resolve_also(entry, None).is_err(), "{entry}");
+    }
+}
+
+#[test]
+fn test_also_verify_from_env() {
+    let secrets = hs256_secrets(5);
+    let toml_entries: String = secrets[..2]
+        .iter()
+        .map(|s| also_verify_hs256(s).replace("[[jwt.also-verify]]", "[[also-verify]]"))
+        .collect();
+    let env_doc = |secrets: &[String]| -> String {
+        let doc: String = secrets
+            .iter()
+            .map(|s| also_verify_hs256(s).replace("[[jwt.also-verify]]", "[[also-verify]]"))
+            .collect();
+        base64(&doc)
+    };
+
+    // Appended after the file's entries, with their source in the location.
+    let keys = resolve_also(&toml_entries, Some(&env_doc(&secrets[2..4]))).unwrap();
+    assert_eq!(
+        locations(&keys),
+        [
+            "[[jwt.also-verify]] #1",
+            "[[jwt.also-verify]] #2",
+            "[[jwt.also-verify]] #3 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #1)",
+            "[[jwt.also-verify]] #4 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #2)",
+        ]
+    );
+    for (key, secret) in keys.iter().zip(&secrets) {
+        let VerifyingKey::Hs256(key) = &key.key else {
+            panic!("not HS256");
+        };
+        assert_eq!(base64_bytes(&key.to_bytes()), *secret);
+    }
+
+    // The environment alone, and an empty document.
+    let keys = resolve_also("", Some(&env_doc(&secrets[..1]))).unwrap();
+    assert_eq!(
+        locations(&keys),
+        ["[[jwt.also-verify]] #1 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #1)"]
+    );
+    assert!(resolve_also("", Some(&base64(""))).unwrap().is_empty());
+    assert!(resolve_also("", None).unwrap().is_empty());
+
+    // At most four in all.
+    let message = resolve_also_error(&toml_entries, Some(&env_doc(&secrets[2..5])));
+    assert!(
+        message.contains(
+            "5 also-verify keys are configured (2 in [[jwt.also-verify]], 3 in \
+             ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64); at most 4 are accepted"
+        ),
+        "{message}"
+    );
+    let five: String = secrets
+        .iter()
+        .map(|s| also_verify_hs256(s).replace("[[jwt.also-verify]]", "[[also-verify]]"))
+        .collect();
+    assert!(resolve_also_error(&five, None).contains("at most 4 are accepted"));
+
+    // Errors in an environment entry name it.
+    let bad = base64("[[also-verify]]\ntoken-algorithm = \"hs256\"\n");
+    let message = resolve_also_error(&toml_entries, Some(&bad));
+    assert!(
+        message.starts_with(
+            "[[jwt.also-verify]] #3 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #1): HS256 has no \
+             public key"
+        ),
+        "{message}"
+    );
+
+    // The variable must be base64 of the [[also-verify]] document.
+    for (value, expected) in [
+        ("not base64!".to_string(), "is not base64 of UTF-8 text"),
+        (
+            base64("[[jwt.also-verify]]\ntoken-algorithm = \"hs256\"\n"),
+            "must be the base64 of [[also-verify]] tables",
+        ),
+        (
+            base64("token-algorithm = \"hs256\"\n"),
+            "must be the base64 of [[also-verify]] tables",
+        ),
+    ] {
+        let message = resolve_also_error("", Some(&value));
+        assert!(message.contains(expected), "{expected:?} not in {message}");
+    }
+}
+
+fn base64_bytes(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
+}
+
+/// A key configured twice, as the signing key or as two entries, is refused.
+#[test]
+fn test_also_verify_duplicates() {
+    const TEST: &str = "config::tests::test_also_verify_duplicates";
+    if !is_child(TEST) {
+        run_child(TEST, &[]);
+        return;
+    }
+
+    let rs256_public = base64(RS256_PUBLIC_KEY_PEM);
+    let hs256 = hs256_secret_32();
+    let ml_dsa_signing = format!(
+        "token-algorithm = \"ml-dsa-44\"\n\
+         token-secret-base64 = \"{TEST_ONLY_ML_DSA_44_SEED_BASE64}\""
+    );
+    let cases = [
+        (
+            ml_dsa_signing.clone(),
+            also_verify_pubkey("ml-dsa-44", TEST_ONLY_ML_DSA_44_PUBKEY_BASE64),
+            "[[jwt.also-verify]] #1 is the same key as [jwt.signing]; remove one",
+        ),
+        (
+            format!(
+                "token-rs256-secret-base64 = \"{}\"",
+                base64(RS256_PRIVATE_KEY_PEM)
+            ),
+            also_verify_pubkey("rs256", &rs256_public),
+            "[[jwt.also-verify]] #1 is the same key as [jwt.signing]",
+        ),
+        (
+            format!("token-hs256-secret-base64 = \"{hs256}\""),
+            also_verify_hs256(&hs256),
+            "[[jwt.also-verify]] #1 is the same key as [jwt.signing]",
+        ),
+        (
+            ml_dsa_signing.clone(),
+            [
+                also_verify_pubkey("rs256", &rs256_public),
+                also_verify_hs256(&hs256),
+                also_verify_pubkey("rs256", &rs256_public),
+            ]
+            .concat(),
+            "[[jwt.also-verify]] #3 is the same key as [[jwt.also-verify]] #1",
+        ),
+    ];
+    for (signing, also_verify, expected) in cases {
+        assert_rejected(&config_with_also_verify(&signing, &also_verify), expected);
+    }
+
+    // check-config with no signing key still checks the entries against each other.
+    let keyless = config_with_also_verify(
+        r#"token-algorithm = "ml-dsa-44""#,
+        &[also_verify_hs256(&hs256), also_verify_hs256(&hs256)].concat(),
+    );
+    let message = format!("{:#}", load_config_from_str(&keyless).unwrap_err());
+    assert!(
+        message.contains("[[jwt.also-verify]] #2 is the same key as [[jwt.also-verify]] #1"),
+        "{message}"
+    );
+
+    // Without a signing key, no token is accepted, not even an also-verify key's.
+    let keyless = config_with_also_verify(
+        r#"token-algorithm = "ml-dsa-44""#,
+        &also_verify_hs256(&hs256),
+    );
+    let config = load_config_from_str(&keyless).unwrap();
+    assert_eq!(config.jwt.also_verify.len(), 1);
+    assert!(config.jwt.verifiers().is_none());
+}
+
+#[test]
+fn test_also_verify_warnings() {
+    const TEST: &str = "config::tests::test_also_verify_warnings";
+    if !is_child(TEST) {
+        run_child(TEST, &[]);
+        return;
+    }
+
+    let rs256_public = base64(RS256_PUBLIC_KEY_PEM);
+    let rs256_2048_public = base64(
+        &RS256KeyPair::from_pem(TEST_ONLY_RSA_2048)
+            .unwrap()
+            .public_key()
+            .to_pem()
+            .unwrap(),
+    );
+    let ml_dsa_public = format!(
+        "token-algorithm = \"ml-dsa-44\"\n\
+         token-pubkey-base64 = \"{TEST_ONLY_ML_DSA_44_PUBKEY_BASE64}\""
+    );
+    let warnings = |signing: &str, also_verify: &str| {
+        let config = load_config_from_str(&config_with_also_verify(signing, also_verify)).unwrap();
+        config_warnings(&config).unwrap()
+    };
+
+    // One message listing every RS256 key, signing key first.
+    let two_rs256 = [
+        also_verify_hs256(&hs256_secret_32()),
+        also_verify_pubkey("rs256", &rs256_public),
+    ]
+    .concat();
+    assert_eq!(
+        warnings(&ml_dsa_public, &two_rs256),
+        [rs256_deprecation_warning(&["[[jwt.also-verify]] #2"])]
+    );
+    assert_eq!(
+        warnings(
+            &format!(
+                "token-algorithm = \"rs256\"\ntoken-secret-base64 = \"{}\"",
+                base64(TEST_ONLY_RSA_3072)
+            ),
+            &[
+                also_verify_pubkey("rs256", &rs256_2048_public),
+                also_verify_pubkey("rs256", &rs256_public),
+            ]
+            .concat()
+        ),
+        [rs256_deprecation_warning(&[
+            "[jwt.signing]",
+            "[[jwt.also-verify]] #1",
+            "[[jwt.also-verify]] #2",
+        ])]
+    );
+    assert!(
+        rs256_deprecation_warning(&["[jwt.signing]", "[[jwt.also-verify]] #1"]).starts_with(
+            "RS256 JWT keys are deprecated and will be refused in a future version: \
+             [jwt.signing], [[jwt.also-verify]] #1.\n"
+        )
+    );
+
+    // No RS256, no warning; a short HS256 entry warns with its location.
+    assert_eq!(
+        warnings(
+            &ml_dsa_public,
+            &also_verify_hs256(&base64("0123456789abcdef0123456789abcdef"))
+        ),
+        Vec::<String>::new()
+    );
+    let short = warnings(&ml_dsa_public, &also_verify_hs256(HS256_SECRET_BASE64));
+    assert_eq!(short.len(), 1);
+    assert!(
+        short[0].starts_with("[[jwt.also-verify]] #1: The HS256 secret is 18 bytes long"),
+        "{short:?}"
+    );
+
+    // Without a signing key, as check-config sees it, an RS256 entry still warns.
+    assert_eq!(
+        warnings(
+            r#"token-algorithm = "ml-dsa-44""#,
+            &also_verify_pubkey("rs256", &rs256_public)
+        ),
+        [rs256_deprecation_warning(&["[[jwt.also-verify]] #1"])]
+    );
+}
+
+/// The real environment variable is read, appended, and named in the warning, which is
+/// printed once.
+#[test]
+fn test_also_verify_env_is_loaded() {
+    const TEST: &str = "config::tests::test_also_verify_env_is_loaded";
+    let rs256_public = base64(RS256_PUBLIC_KEY_PEM);
+    let hs256 = hs256_secret_32();
+    if !is_child(TEST) {
+        let env = base64(&format!(
+            "[[also-verify]]\ntoken-algorithm = \"hs256\"\ntoken-secret-base64 = \"{hs256}\"\n\
+             [[also-verify]]\ntoken-algorithm = \"rs256\"\ntoken-pubkey-base64 = \"{rs256_public}\"\n"
+        ));
+        let output = run_child(TEST, &[(ENV_TOKEN_ALSO_VERIFY_BASE64, &env)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = format!(
+            "warning: {}",
+            rs256_deprecation_warning(&[
+                "[[jwt.also-verify]] #3 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #2)"
+            ])
+        );
+        // Once for each of the two loads below.
+        assert_eq!(stderr.matches(&expected).count(), 2, "{stderr}");
+        assert_eq!(stderr.matches("RS256 JWT keys").count(), 2, "{stderr}");
+        assert!(!stderr.contains(&hs256[..12]), "{stderr}");
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = TempDir::new();
+    let path = write_file(
+        dir.path(),
+        "server.toml",
+        &config_with_also_verify(
+            &format!(
+                "token-algorithm = \"ml-dsa-44\"\n\
+                 token-pubkey-base64 = \"{TEST_ONLY_ML_DSA_44_PUBKEY_BASE64}\""
+            ),
+            &also_verify_pubkey("ml-dsa-44", &{
+                // The public key of another seed, the RFC 9964 all-zero one.
+                let seed = BASE64_STANDARD.encode([0u8; 32]);
+                let key = decode_secret_base64(Algorithm::MlDsa44, &seed).unwrap();
+                let VerifyingKey::MlDsa44(key) = key.verifying_key() else {
+                    unreachable!()
+                };
+                BASE64_STANDARD.encode(key.to_bytes())
+            }),
+        ),
+    );
+    let config = runtime.block_on(load_config(Some(&path), false)).unwrap();
+    assert_eq!(
+        locations(&config.jwt.also_verify),
+        [
+            "[[jwt.also-verify]] #1",
+            "[[jwt.also-verify]] #2 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #1)",
+            "[[jwt.also-verify]] #3 (ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64 #2)",
+        ]
+    );
+    assert_eq!(config.jwt.verifiers().unwrap().keys().len(), 4);
+
+    // check-config reads it too.
+    let config = runtime.block_on(check_config(Some(&path))).unwrap();
+    assert_eq!(config.jwt.also_verify.len(), 3);
+}
+
+#[test]
+fn test_also_verify_holds_secret() {
+    let rs256 = also_verify_pubkey("rs256", "pubkey");
+    let hs256 = also_verify_hs256("secret");
+    let ml_dsa_signing = r#"token-algorithm = "ml-dsa-44"
+token-pubkey-base64 = "pubkey""#;
+
+    assert!(!holds_secret(&config_with_also_verify(
+        ml_dsa_signing,
+        &rs256
+    )));
+    assert!(holds_secret(&config_with_also_verify(
+        ml_dsa_signing,
+        &hs256
+    )));
+    assert!(holds_secret(&config_with_also_verify(
+        ml_dsa_signing,
+        &[rs256.clone(), hs256].concat()
+    )));
+    // Not an array: nothing to look into.
+    assert!(!holds_secret(&config_with_also_verify(
+        ml_dsa_signing,
+        "[jwt]\nalso-verify = \"secret\""
+    )));
 }

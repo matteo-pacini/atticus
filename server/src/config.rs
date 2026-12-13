@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::access::strength::{KeyStrength, check_key_strength};
 use crate::access::{
-    Algorithm, SigningKey, VerifyingKey, decode_pubkey_base64, decode_secret_base64,
-    decode_token_hs256_secret_base64, decode_token_rs256_pubkey_base64,
+    Algorithm, MAX_ALSO_VERIFY, SigningKey, VerifierSet, VerifyingKey, decode_pubkey_base64,
+    decode_secret_base64, decode_token_hs256_secret_base64, decode_token_rs256_pubkey_base64,
     decode_token_rs256_secret_base64,
 };
 use crate::cache_keyring::{RawKek, parse_kek};
@@ -62,6 +62,10 @@ const ENV_TOKEN_SECRET_BASE64: &str = "ATTICUS_SERVER_TOKEN_SECRET_BASE64";
 /// fallback for `token-pubkey-base64`.
 const ENV_TOKEN_PUBKEY_BASE64: &str = "ATTICUS_SERVER_TOKEN_PUBKEY_BASE64";
 
+/// Environment variable storing the base64 of a TOML document of `[[also-verify]]` tables,
+/// entries appended to `[[jwt.also-verify]]`.
+const ENV_TOKEN_ALSO_VERIFY_BASE64: &str = "ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64";
+
 /// Environment variable storing the base64-encoded HMAC secret (used for signing and verifying
 /// received JWTs).
 const ENV_TOKEN_HS256_SECRET_BASE64: &str = "ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64";
@@ -98,7 +102,8 @@ pub(crate) const ENV_CACHE_KEK_FILE: &str = "ATTICUS_SERVER_CACHE_KEK_FILE";
 
 /// Configuration keys, as paths of table names, whose values are secrets.
 ///
-/// `database.url` is checked separately, as only a URL with a password is secret.
+/// `database.url` and the `[[jwt.also-verify]]` entries are checked separately, as only a URL
+/// with a password, and only an entry with `token-secret-base64`, is secret.
 const SECRET_KEYS: &[&[&str]] = &[
     &["jwt", "signing", "token-rs256-secret-base64"],
     &["jwt", "signing", "token-hs256-secret-base64"],
@@ -118,14 +123,16 @@ const LEGACY_TOKEN_ENV: [&str; 6] = [
     ENV_TOKEN_RS256_PUBKEY_BASE64_DEPRECATED,
 ];
 
-/// The warning printed while RS256 is configured, without the "warning: " prefix.
-const RS256_DEPRECATION_WARNING: &str = concat!(
-    "RS256 JWT keys are deprecated and will be refused in a future version: [jwt.signing].\n",
+/// The text of the warning printed while RS256 is configured, after the list of where it is.
+const RS256_DEPRECATION_ADVICE: &str = concat!(
     "  Tokens signed with RS256 will then stop working. Switch to `ml-dsa-44` (post-quantum, ",
     "verify-only servers)\n",
     "  or `hs256` (symmetric): generate a key with `atticusadm generate-jwt-key`, make it ",
-    "[jwt.signing] and\n",
-    "  reissue every token.",
+    "[jwt.signing],\n",
+    "  keep the RS256 public key under [[jwt.also-verify]] until every token is reissued, then ",
+    "remove it.\n",
+    "  See https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration",
+    "#moving-off-rs256",
 );
 
 /// Unrecognized keys of a configuration table, collected with `#[serde(flatten)]`.
@@ -254,6 +261,9 @@ pub struct Config {
 /// If `[jwt.signing]` is not set, the signing configuration is read from the environment.
 /// If it is set in neither, it is [`JWTSigningConfig::Missing`], which only
 /// [`check_config`] accepts.
+///
+/// Tokens of up to [`MAX_ALSO_VERIFY`] more keys, from `[[jwt.also-verify]]` and then
+/// `ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64`, are accepted too.
 #[derive(Clone, Deserialize, derive_more::Debug)]
 #[serde(try_from = "Option<JWTConfigToml>")]
 pub struct JWTConfig {
@@ -273,10 +283,14 @@ pub struct JWTConfig {
     #[debug(skip)]
     signing_config: JWTSigningConfig,
 
-    /// The key that verifies received JWTs, built once from `signing_config`, which is the
-    /// only place it may come from.
+    /// The `[[jwt.also-verify]]` keys, then those of [`ENV_TOKEN_ALSO_VERIFY_BASE64`].
     #[debug(skip)]
-    verifier: Option<VerifyingKey>,
+    also_verify: Vec<AlsoVerifyKey>,
+
+    /// The keys that verify received JWTs, built once from `signing_config` and
+    /// `also_verify`, the only places they may come from. `None` if there is no signing key.
+    #[debug(skip)]
+    verifiers: Option<VerifierSet>,
 
     /// Unrecognized keys in `[jwt]`.
     unknown: UnknownKeys,
@@ -299,6 +313,11 @@ struct JWTConfigToml {
     #[serde(rename = "signing")]
     #[serde(default = "Default::default")]
     signing_config: Option<JWTSigningToml>,
+
+    /// See [`JWTConfig::also_verify`].
+    #[serde(rename = "also-verify")]
+    #[serde(default = "Default::default")]
+    also_verify: Vec<JWTAlsoVerifyToml>,
 
     /// Unrecognized keys.
     #[serde(flatten)]
@@ -335,6 +354,59 @@ struct JWTSigningToml {
     /// Alias for `token-algorithm = "rs256"` with `token-pubkey-base64`.
     #[serde(rename = "token-rs256-pubkey-base64")]
     rs256_pubkey_base64: Option<String>,
+}
+
+/// A `[[jwt.also-verify]]` table as written in the configuration file: a key whose tokens
+/// are accepted besides those of `[jwt.signing]`. [`resolve_also_verify`] checks it.
+///
+/// It has no `Debug`, as it may hold an HS256 secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JWTAlsoVerifyToml {
+    /// The algorithm of the key.
+    #[serde(rename = "token-algorithm")]
+    algorithm: Option<Algorithm>,
+
+    /// The base64-encoded HS256 secret. Refused for the other algorithms, whose private keys
+    /// do not belong here.
+    #[serde(rename = "token-secret-base64")]
+    secret_base64: Option<String>,
+
+    /// The base64-encoded RS256 or ML-DSA-44 public key.
+    #[serde(rename = "token-pubkey-base64")]
+    pubkey_base64: Option<String>,
+
+    /// The older `[jwt.signing]` keys, refused here with advice. Their values are discarded.
+    #[serde(rename = "token-hs256-secret-base64")]
+    hs256_secret_base64: Option<IgnoredAny>,
+
+    /// See `hs256_secret_base64`.
+    #[serde(rename = "token-rs256-secret-base64")]
+    rs256_secret_base64: Option<IgnoredAny>,
+
+    /// See `hs256_secret_base64`.
+    #[serde(rename = "token-rs256-pubkey-base64")]
+    rs256_pubkey_base64: Option<IgnoredAny>,
+}
+
+/// The document in [`ENV_TOKEN_ALSO_VERIFY_BASE64`], once decoded.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlsoVerifyEnvToml {
+    /// Entries to append to `[[jwt.also-verify]]`.
+    #[serde(rename = "also-verify")]
+    #[serde(default = "Default::default")]
+    also_verify: Vec<JWTAlsoVerifyToml>,
+}
+
+/// A key whose tokens are accepted besides those of the signing key.
+#[derive(Clone)]
+struct AlsoVerifyKey {
+    /// Where it is configured, such as `[[jwt.also-verify]] #2`, for messages.
+    location: String,
+
+    /// The key.
+    key: VerifyingKey,
 }
 
 /// JSON Web Token signing configuration.
@@ -390,17 +462,27 @@ impl JWTConfig {
         &self.signing_config
     }
 
-    /// Returns the key that verifies received tokens, or `None` if no key is configured.
-    ///
-    /// It is built once, when the configuration is loaded.
+    /// Returns the key that verifies the signing key's tokens, or `None` if no key is
+    /// configured.
     pub fn verifier(&self) -> Option<&VerifyingKey> {
-        self.verifier.as_ref()
+        self.verifiers.as_ref().map(|set| &set.keys()[0])
     }
 
-    /// Replaces the signing configuration, and the verifier built from it.
+    /// Returns the keys that verify received tokens, the signing key's first, or `None` if no
+    /// signing key is configured.
+    ///
+    /// They are built once, when the configuration is loaded.
+    pub fn verifiers(&self) -> Option<&VerifierSet> {
+        self.verifiers.as_ref()
+    }
+
+    /// Replaces the signing configuration, and the verifiers built from it.
+    ///
+    /// Panics if the new signing key is also an also-verify key.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_signing_config(&mut self, signing_config: JWTSigningConfig) {
-        self.verifier = signing_config.verifier();
+        self.verifiers = build_verifiers(&signing_config, &self.also_verify)
+            .expect("invalid signing key for the also-verify keys");
         self.signing_config = signing_config;
     }
 }
@@ -906,18 +988,24 @@ impl TryFrom<Option<JWTConfigToml>> for JWTConfig {
             token_bound_issuer,
             token_bound_audiences,
             signing_config,
+            also_verify,
             unknown,
         } = toml.unwrap_or_default();
 
         let signing_config =
             resolve_jwt_signing(signing_config.unwrap_or_default(), read_token_var)
                 .map_err(|e| format!("{e:#}"))?;
+        let also_verify =
+            resolve_also_verify(also_verify, read_token_var).map_err(|e| format!("{e:#}"))?;
+        let verifiers =
+            build_verifiers(&signing_config, &also_verify).map_err(|e| format!("{e:#}"))?;
 
         Ok(Self {
             token_bound_issuer,
             token_bound_audiences,
-            verifier: signing_config.verifier(),
             signing_config,
+            also_verify,
+            verifiers,
             unknown,
         })
     }
@@ -964,6 +1052,162 @@ impl TryFrom<CacheKeyEncryptionConfigToml> for CacheKeyEncryptionConfig {
             allow_plaintext: toml.allow_plaintext,
         })
     }
+}
+
+/// Resolves the also-verify keys: the `[[jwt.also-verify]]` entries `toml`, then those of
+/// [`ENV_TOKEN_ALSO_VERIFY_BASE64`], which `lookup` returns as [`resolve_jwt_signing`]'s does.
+///
+/// Each entry has `token-algorithm` and one key: the secret for `hs256`, the public key for
+/// `rs256` and `ml-dsa-44`. There are at most [`MAX_ALSO_VERIFY`] in all. Every error names
+/// the entry.
+fn resolve_also_verify(
+    toml: Vec<JWTAlsoVerifyToml>,
+    lookup: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Vec<AlsoVerifyKey>> {
+    let from_env = match lookup(ENV_TOKEN_ALSO_VERIFY_BASE64)? {
+        Some(encoded) => {
+            let decoded = BASE64_STANDARD
+                .decode(encoded.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .with_context(|| {
+                    format!("{ENV_TOKEN_ALSO_VERIFY_BASE64} is not base64 of UTF-8 text")
+                })?;
+            toml::from_str::<AlsoVerifyEnvToml>(&decoded)
+                .with_context(|| {
+                    format!(
+                        "{ENV_TOKEN_ALSO_VERIFY_BASE64} must be the base64 of [[also-verify]] \
+                        tables"
+                    )
+                })?
+                .also_verify
+        }
+        None => Vec::new(),
+    };
+
+    let count = toml.len() + from_env.len();
+    if count > MAX_ALSO_VERIFY {
+        bail!(
+            "{count} also-verify keys are configured ({} in [[jwt.also-verify]], {} in \
+            {ENV_TOKEN_ALSO_VERIFY_BASE64}); at most {MAX_ALSO_VERIFY} are accepted",
+            toml.len(),
+            from_env.len()
+        );
+    }
+
+    let toml_len = toml.len();
+    toml.into_iter()
+        .chain(from_env)
+        .enumerate()
+        .map(|(i, entry)| {
+            let location = if i < toml_len {
+                format!("[[jwt.also-verify]] #{}", i + 1)
+            } else {
+                format!(
+                    "[[jwt.also-verify]] #{} ({ENV_TOKEN_ALSO_VERIFY_BASE64} #{})",
+                    i + 1,
+                    i - toml_len + 1
+                )
+            };
+            let key = decode_also_verify(entry).with_context(|| location.clone())?;
+            Ok(AlsoVerifyKey { location, key })
+        })
+        .collect()
+}
+
+/// Decodes the key of one also-verify entry.
+fn decode_also_verify(entry: JWTAlsoVerifyToml) -> Result<VerifyingKey> {
+    let JWTAlsoVerifyToml {
+        algorithm,
+        secret_base64,
+        pubkey_base64,
+        hs256_secret_base64,
+        rs256_secret_base64,
+        rs256_pubkey_base64,
+    } = entry;
+
+    for (name, value, instead) in [
+        (
+            "token-hs256-secret-base64",
+            hs256_secret_base64.is_some(),
+            "token-algorithm = \"hs256\" with token-secret-base64",
+        ),
+        (
+            "token-rs256-secret-base64",
+            rs256_secret_base64.is_some(),
+            "token-algorithm = \"rs256\" with token-pubkey-base64, the public key. To get it, \
+            save the token-rs256-secret-base64 value to a file and run \
+            `atticusadm show-jwt-public-key --key-file <file> --algorithm rs256`",
+        ),
+        (
+            "token-rs256-pubkey-base64",
+            rs256_pubkey_base64.is_some(),
+            "token-algorithm = \"rs256\" with token-pubkey-base64",
+        ),
+    ] {
+        if value {
+            bail!("{name} is only accepted in [jwt.signing]; here, use {instead}");
+        }
+    }
+
+    let Some(algorithm) = algorithm else {
+        bail!("token-algorithm is required: hs256, ml-dsa-44 or rs256");
+    };
+    match (algorithm, secret_base64, pubkey_base64) {
+        (_, Some(_), Some(_)) => {
+            bail!("token-secret-base64 and token-pubkey-base64 are both set; set only one")
+        }
+        (Algorithm::Hs256, Some(s), None) => Ok(decode_secret_base64(Algorithm::Hs256, &s)
+            .context("token-secret-base64")?
+            .verifying_key()),
+        (Algorithm::Hs256, None, _) => {
+            bail!("HS256 has no public key: set token-secret-base64, the shared secret")
+        }
+        (_, Some(_), None) => bail!(
+            "also-verify keys only verify: set token-pubkey-base64, the public key, instead of \
+            token-secret-base64, so that the private key does not stay in the configuration. To get \
+            the public key, save the token-secret-base64 value to a file and run \
+            `atticusadm show-jwt-public-key --key-file <file> --algorithm <token-algorithm>`"
+        ),
+        (_, None, Some(s)) => {
+            Ok(decode_pubkey_base64(algorithm, &s).context("token-pubkey-base64")?)
+        }
+        (_, None, None) => bail!("token-pubkey-base64 is required: the public key"),
+    }
+}
+
+/// Builds the keys that verify received tokens: the signing key's, then `also_verify`.
+///
+/// Returns `None` if there is no signing key, after checking `also_verify` alone. Fails if a
+/// key is configured twice.
+fn build_verifiers(
+    signing_config: &JWTSigningConfig,
+    also_verify: &[AlsoVerifyKey],
+) -> Result<Option<VerifierSet>> {
+    let primary = signing_config.verifier();
+    let mut locations: Vec<&str> = Vec::new();
+    let mut keys = Vec::new();
+    if let Some(key) = &primary {
+        locations.push("[jwt.signing]");
+        keys.push(key.clone());
+    }
+    for entry in also_verify {
+        locations.push(&entry.location);
+        keys.push(entry.key.clone());
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+
+    let set = VerifierSet::new(keys).map_err(|e| match e {
+        crate::access::Error::DuplicateVerifyingKey { first, second } => anyhow::anyhow!(
+            "{} is the same key as {}; remove one",
+            locations[second],
+            locations[first]
+        ),
+        e => e.into(),
+    })?;
+    Ok(primary.map(|_| set))
 }
 
 /// Resolves the JWT signing configuration from the `[jwt.signing]` table and the environment.
@@ -1413,7 +1657,17 @@ fn holds_secret(s: &str) -> bool {
             .get(*last)
     };
 
+    // An also-verify entry holds a secret only for HS256: the others hold public keys.
+    let also_verify_secret = get(&["jwt", "also-verify"])
+        .and_then(toml::Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.get("token-secret-base64").is_some())
+        });
+
     SECRET_KEYS.iter().any(|key| get(key).is_some())
+        || also_verify_secret
         || get(&["database", "url"])
             .and_then(toml::Value::as_str)
             .is_some_and(url_has_password)
@@ -1618,26 +1872,52 @@ fn require_jwt_key(config: &Config) -> Result<()> {
 /// Returns the warnings to print for a loaded configuration, without the
 /// "warning: " prefix:
 ///
-/// - a JWT key below the recommended size;
-/// - RS256, which is deprecated, configured as the algorithm, with or without
-///   a key;
+/// - a JWT key, the signing key or an also-verify key, below the recommended
+///   size;
+/// - RS256, which is deprecated, configured as the signing algorithm, with or
+///   without a key, or as an also-verify key: one warning that lists them;
 /// - a PostgreSQL connection over TCP that would not verify the server's
 ///   certificate;
 /// - a deprecated compression type.
 ///
-/// Fails, before returning any warning, if the JWT key is too weak to use.
+/// Fails, before returning any warning, if a JWT key is too weak to use.
 fn config_warnings(config: &Config) -> Result<Vec<String>> {
     let signing_config = config.jwt.signing_config();
     let mut warnings = Vec::new();
 
     warnings.extend(check_jwt_key_strength(signing_config)?);
+    for entry in &config.jwt.also_verify {
+        let warning = check_key_strength(verifying_key_strength(&entry.key))
+            .with_context(|| entry.location.clone())?;
+        warnings.extend(warning.map(|w| format!("{}: {w}", entry.location)));
+    }
+
+    let mut rs256: Vec<&str> = Vec::new();
     if signing_config.algorithm() == Some(Algorithm::Rs256) {
-        warnings.push(RS256_DEPRECATION_WARNING.to_string());
+        rs256.push("[jwt.signing]");
+    }
+    for entry in &config.jwt.also_verify {
+        if entry.key.algorithm() == Algorithm::Rs256 {
+            rs256.push(&entry.location);
+        }
+    }
+    if !rs256.is_empty() {
+        warnings.push(rs256_deprecation_warning(&rs256));
     }
     warnings.extend(postgres_tls_warning(&config.database.url));
     warnings.extend(config.compression.deprecation_warning().map(str::to_string));
 
     Ok(warnings)
+}
+
+/// Returns the warning printed while RS256 keys are configured at `locations`, without the
+/// "warning: " prefix.
+fn rs256_deprecation_warning(locations: &[&str]) -> String {
+    format!(
+        "RS256 JWT keys are deprecated and will be refused in a future version: {}.\n\
+        {RS256_DEPRECATION_ADVICE}",
+        locations.join(", ")
+    )
 }
 
 /// Applies the key-strength policy of [`check_key_strength`] to a signing
@@ -1646,20 +1926,27 @@ fn check_jwt_key_strength(signing_config: &JWTSigningConfig) -> Result<Option<St
     use JWTSigningConfig::{Missing, SignAndVerify, VerifyOnly};
 
     let strength = match signing_config {
-        SignAndVerify(SigningKey::Hs256(key)) | VerifyOnly(VerifyingKey::Hs256(key)) => {
-            KeyStrength::of_hs256(key)
-        }
+        SignAndVerify(SigningKey::Hs256(key)) => KeyStrength::of_hs256(key),
         SignAndVerify(SigningKey::Rs256(key)) => KeyStrength::of_rs256_keypair(key),
-        VerifyOnly(VerifyingKey::Rs256(key)) => KeyStrength::of_rs256_pubkey(key),
-        SignAndVerify(SigningKey::MlDsa44(_)) | VerifyOnly(VerifyingKey::MlDsa44(_)) => {
-            KeyStrength::Fixed {
-                alg: Algorithm::MlDsa44,
-            }
-        }
+        SignAndVerify(SigningKey::MlDsa44(_)) => KeyStrength::Fixed {
+            alg: Algorithm::MlDsa44,
+        },
+        VerifyOnly(key) => verifying_key_strength(key),
         Missing(_) => return Ok(None),
     };
 
     Ok(check_key_strength(strength)?)
+}
+
+/// Measures a key that verifies tokens, for [`check_key_strength`].
+fn verifying_key_strength(key: &VerifyingKey) -> KeyStrength {
+    match key {
+        VerifyingKey::Hs256(key) => KeyStrength::of_hs256(key),
+        VerifyingKey::Rs256(key) => KeyStrength::of_rs256_pubkey(key),
+        VerifyingKey::MlDsa44(_) => KeyStrength::Fixed {
+            alg: Algorithm::MlDsa44,
+        },
+    }
 }
 
 /// Returns the path of the configuration file in `$XDG_CONFIG_HOME`.

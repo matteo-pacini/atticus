@@ -315,3 +315,20 @@ token-hs256-secret-base64 = "%token_hs256_secret_base64%"
 #token-algorithm = "ml-dsa-44"
 #token-secret-base64 = ""
 #token-pubkey-base64 = ""
+
+# Older keys whose tokens are still accepted
+#
+# To switch keys without reissuing every token at once, keep the old key
+# here until its tokens are gone, then remove it. Up to 4 entries, each with
+# `token-algorithm` and, for "rs256" and "ml-dsa-44", the public key as
+# `token-pubkey-base64`, or, for "hs256", the secret as
+# `token-secret-base64`. A token is checked only against the keys of its own
+# algorithm. Before you replace an "rs256" or "ml-dsa-44" key in
+# [jwt.signing], `atticusadm show-jwt-public-key` prints its entry.
+#
+# Entries can also come from the `ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64`
+# environment variable, the base64 of a TOML document of `[[also-verify]]`
+# tables; they are added after the ones here.
+#[[jwt.also-verify]]
+#token-algorithm = "rs256"
+#token-pubkey-base64 = "<the old public key>"

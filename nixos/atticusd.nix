@@ -205,6 +205,12 @@ in
             PEM of the RS256 JWT secret. RS256 prints a warning at startup and will be
             refused in a future version; switch to `ml-dsa-44` or `hs256`.
 
+          To keep accepting the tokens of an older HS256 secret after switching keys,
+          set `ATTICUS_SERVER_TOKEN_ALSO_VERIFY_BASE64` to the base64 of
+          `[[also-verify]]` tables, each with `token-algorithm = "hs256"` and
+          `token-secret-base64`. They are added to `settings.jwt.also-verify`, which
+          is the place for public keys (`rs256`, `ml-dsa-44`); at most 4 in all.
+
           With S3 storage, also put the S3 keys here, as `AWS_ACCESS_KEY_ID`
           and `AWS_SECRET_ACCESS_KEY`, rather than in
           `settings.storage.credentials`, which lands in the Nix store.

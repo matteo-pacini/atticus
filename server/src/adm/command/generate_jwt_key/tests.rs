@@ -9,6 +9,12 @@ use super::{GenerateJwtKey, GeneratedKey, emit, generate};
 use crate::{Command, Opts};
 use attic_server::access::{Algorithm, Token, decode_secret_base64};
 use attic_server::config::Config;
+use attic_server::testing::HS256_SECRET_BASE64;
+
+/// The comment between the `[jwt.signing]` and `[[jwt.also-verify]]` forms of
+/// the public configuration.
+const ALSO_VERIFY_COMMENT: &str =
+    "# or, to keep accepting this key's tokens after you move to another key:\n";
 
 /// Parses `atticusadm generate-jwt-key` with `args`.
 fn parse(args: &[&str]) -> Result<GenerateJwtKey, clap::Error> {
@@ -101,11 +107,19 @@ fn generated_keys_load_and_sign() {
                     "{}",
                     key.public
                 );
+                assert!(!key.public.contains("also-verify"), "{}", key.public);
                 assert!(key.notes.is_empty(), "{}", key.notes);
             }
             _ => {
-                // The public configuration verifies the token on its own.
-                let verify_only = config_with_signing(&key.public);
+                let (signing, also_verify) = key.public.split_once(ALSO_VERIFY_COMMENT).unwrap();
+                let entry = also_verify.strip_prefix("[[jwt.also-verify]]\n").unwrap();
+                assert!(
+                    signing.ends_with(&format!("\n[jwt.signing]\n{entry}")),
+                    "{signing}"
+                );
+
+                // The [jwt.signing] form verifies the token on its own.
+                let verify_only = config_with_signing(signing);
                 let verifier = verify_only.jwt.verifier().unwrap();
                 assert!(verify_only.jwt.signing_config().signer().is_none());
                 let token = Token::from_jwt(&jwt, verifier, &None, &None).unwrap();
@@ -119,6 +133,20 @@ fn generated_keys_load_and_sign() {
                     key.public
                 );
                 assert!(key.notes.contains("4096 bytes"), "{}", key.notes);
+
+                // The [[jwt.also-verify]] form, next to another signing key, verifies it too.
+                let rotated = config_with_signing(&format!(
+                    "[jwt.signing]\ntoken-algorithm = \"hs256\"\n\
+                     token-secret-base64 = \"{HS256_SECRET_BASE64}\"\n{also_verify}"
+                ));
+                assert_eq!(
+                    rotated.jwt.verifier().unwrap().algorithm(),
+                    Algorithm::Hs256
+                );
+                let verifiers = rotated.jwt.verifiers().unwrap();
+                assert_eq!(verifiers.keys().len(), 2);
+                let token = verifiers.verify(&jwt, &None, &None).unwrap();
+                assert_eq!(token.sub(), Some("alice"));
             }
         }
     }

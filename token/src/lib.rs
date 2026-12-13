@@ -283,6 +283,27 @@ pub enum Error {
 
     /// The RS256 key's public exponent is not 65537, the only one supported. RS256 is deprecated: instead of a new RSA key, switch to ML-DSA-44 or HS256. Replacing the key invalidates every token issued with the old one.
     UnsupportedRs256Exponent,
+
+    /// A verifier set holds 1 to 5 keys; this one would hold {count}
+    VerifyingKeyCount {
+        /// The number of keys given.
+        count: usize,
+    },
+
+    /// Keys {first} and {second} of the verifier set are the same key
+    DuplicateVerifyingKey {
+        /// The position of the first copy, from 0.
+        first: usize,
+
+        /// The position of the second copy, from 0.
+        second: usize,
+    },
+
+    /// No configured key has the token's algorithm {alg:?} (and, for ML-DSA-44, its key ID)
+    NoMatchingKey {
+        /// The `alg` header of the token, as it came.
+        alg: String,
+    },
 }
 
 /// A JWT signature algorithm that Atticus accepts.
@@ -391,6 +412,112 @@ impl VerifyingKey {
             Self::MlDsa44(key) => key.key_id().as_deref(),
             Self::Hs256(_) | Self::Rs256(_) => None,
         }
+    }
+}
+
+/// The most keys a server accepts tokens from besides its signing key.
+pub const MAX_ALSO_VERIFY: usize = 4;
+
+/// The keys a server accepts tokens from: the signing key's verifier first,
+/// then up to [`MAX_ALSO_VERIFY`] more, in order.
+///
+/// A token is checked only against the keys of its own `alg`, and an ML-DSA-44
+/// token only against the key whose key ID is its `kid`, so it costs at most
+/// `1 + MAX_ALSO_VERIFY` signature checks, and an ML-DSA-44 token at most one.
+#[derive(Clone)]
+pub struct VerifierSet {
+    keys: Vec<VerifyingKey>,
+}
+
+impl VerifierSet {
+    /// Builds a set from `keys`, the signing key's verifier first.
+    ///
+    /// Fails unless there are 1 to `1 + MAX_ALSO_VERIFY` keys, or if two of
+    /// them are the same key: the same HS256 secret, RS256 public key or
+    /// ML-DSA-44 public key.
+    pub fn new(keys: Vec<VerifyingKey>) -> Result<Self> {
+        if keys.is_empty() || keys.len() > 1 + MAX_ALSO_VERIFY {
+            return Err(Error::VerifyingKeyCount { count: keys.len() });
+        }
+        for (second, key) in keys.iter().enumerate() {
+            if let Some(first) = keys[..second].iter().position(|k| same_key(k, key)) {
+                return Err(Error::DuplicateVerifyingKey { first, second });
+            }
+        }
+        Ok(Self { keys })
+    }
+
+    /// Returns the keys, the signing key's verifier first.
+    pub fn keys(&self) -> &[VerifyingKey] {
+        &self.keys
+    }
+
+    /// Verifies and decodes a token, as [`Token::from_jwt`] does, with the
+    /// first key that its signature verifies under.
+    ///
+    /// The candidates are the keys whose [`Algorithm::jose_name`] is the
+    /// token's `alg`, byte for byte. For ML-DSA-44 that is only the key whose
+    /// key ID is the token's `kid`, so a token without `kid` matches none; for
+    /// HS256 and RS256, `kid` is ignored. Candidates are tried in order. Only a
+    /// signature that does not verify moves on to the next candidate: any
+    /// other error, such as an expired token under the right key, is returned.
+    pub fn verify(
+        &self,
+        token: &str,
+        maybe_bound_issuer: &Option<String>,
+        maybe_bound_audiences: &Option<HashSet<String>>,
+    ) -> Result<Token> {
+        // Unverified: the header only selects candidates, each of which then
+        // checks the whole token.
+        let metadata =
+            jwt_simple::token::Token::decode_metadata(token).map_err(Error::TokenError)?;
+        let alg = metadata.algorithm();
+        let candidates = self.keys.iter().filter(|key| {
+            key.algorithm().jose_name() == alg
+                && (key.algorithm() != Algorithm::MlDsa44
+                    || metadata
+                        .key_id()
+                        .is_some_and(|kid| key.key_id() == Some(kid)))
+        });
+
+        let mut last_error = None;
+        for key in candidates {
+            match Token::from_jwt(token, key, maybe_bound_issuer, maybe_bound_audiences) {
+                Err(Error::TokenError(e)) if is_bad_signature(&e) => {
+                    last_error = Some(Error::TokenError(e))
+                }
+                result => return result,
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::NoMatchingKey {
+            alg: alg.to_string(),
+        }))
+    }
+}
+
+/// Whether a jwt-simple error says that the signature or tag did not verify.
+fn is_bad_signature(e: &jwt_simple::Error) -> bool {
+    matches!(
+        e.downcast_ref::<jwt_simple::JWTError>(),
+        Some(
+            jwt_simple::JWTError::InvalidSignature | jwt_simple::JWTError::InvalidAuthenticationTag
+        )
+    )
+}
+
+/// Whether two verifying keys are the same key. Keys of different algorithms
+/// never are.
+fn same_key(a: &VerifyingKey, b: &VerifyingKey) -> bool {
+    match (a, b) {
+        (VerifyingKey::Hs256(a), VerifyingKey::Hs256(b)) => {
+            jwt_simple::reexports::ct_codecs::verify(&a.to_bytes(), &b.to_bytes())
+        }
+        (VerifyingKey::Rs256(a), VerifyingKey::Rs256(b)) => {
+            let (a, b) = (a.to_components(), b.to_components());
+            a.n == b.n && a.e == b.e
+        }
+        (VerifyingKey::MlDsa44(a), VerifyingKey::MlDsa44(b)) => a.to_bytes() == b.to_bytes(),
+        _ => false,
     }
 }
 

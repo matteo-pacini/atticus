@@ -113,11 +113,10 @@ pub async fn apply_auth(req: Request, next: Next) -> Response {
         .and_then(parse_authorization_header)
         .and_then(|jwt| {
             let state = req.extensions().get::<State>().unwrap();
-            let verifier = state.config.jwt.verifier()?;
+            let verifiers = state.config.jwt.verifiers()?;
 
-            let res_token = Token::from_jwt(
+            let res_token = verifiers.verify(
                 &jwt,
-                verifier,
                 &state.config.jwt.token_bound_issuer,
                 &state.config.jwt.token_bound_audiences,
             );
