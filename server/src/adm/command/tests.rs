@@ -12,6 +12,7 @@ use sea_orm::{
 
 use super::*;
 use attic_server::database::revocation::Revocation;
+use attic_server::testing::{TEST_DATABASE_ACQUIRE_TIMEOUT, TEST_DATABASE_BUSY_TIMEOUT};
 
 /// 2026-12-10T12:00:00Z.
 pub(super) const T0: i64 = 1_796_904_000;
@@ -129,7 +130,8 @@ impl Drop for TempDb {
     }
 }
 
-/// Opens a one-connection pool on `file` that does not fsync.
+/// Opens a one-connection pool on `file` that does not fsync, with
+/// [`TEST_DATABASE_ACQUIRE_TIMEOUT`].
 pub(super) async fn sqlite_connection(file: &TempDb, busy_timeout: Duration) -> DatabaseConnection {
     let options = SqliteConnectOptions::from_str(&file.url())
         .unwrap()
@@ -137,6 +139,7 @@ pub(super) async fn sqlite_connection(file: &TempDb, busy_timeout: Duration) -> 
         .busy_timeout(busy_timeout);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
+        .acquire_timeout(TEST_DATABASE_ACQUIRE_TIMEOUT)
         .connect_with(options)
         .await
         .unwrap();
@@ -147,7 +150,7 @@ pub(super) async fn sqlite_connection(file: &TempDb, busy_timeout: Duration) -> 
 async fn a_busy_sqlite_database_gets_a_retry_message() {
     let file = TempDb::new();
     // Without fsync, migrating the file takes milliseconds instead of seconds.
-    let holder = sqlite_connection(&file, Duration::from_secs(5)).await;
+    let holder = sqlite_connection(&file, TEST_DATABASE_BUSY_TIMEOUT).await;
     Migrator::up(&holder, None).await.unwrap();
 
     // A second connection that fails at once instead of waiting for the lock.
@@ -178,7 +181,7 @@ async fn a_busy_sqlite_database_gets_a_retry_message() {
 #[tokio::test]
 async fn schema_check_reports_a_busy_database_as_busy() {
     let file = TempDb::new();
-    let holder = sqlite_connection(&file, Duration::from_secs(5)).await;
+    let holder = sqlite_connection(&file, TEST_DATABASE_BUSY_TIMEOUT).await;
     Migrator::up(&holder, None).await.unwrap();
     let reader = sqlite_connection(&file, Duration::ZERO).await;
 
