@@ -62,4 +62,6 @@ let
 in {
   otel = runTest ./otel;
   https = runTest ./https;
+  jwt-ml-dsa-44 = runTest ./jwt/ml-dsa-44.nix;
+  jwt-rotation = runTest ./jwt/rotation.nix;
 } // basicTests // encryptedTests

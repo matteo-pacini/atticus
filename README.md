@@ -82,7 +82,7 @@ Add the flake input `atticus.url = "github:matteo-pacini/atticus";`, then:
 Create the environment file with the JWT signing key:
 
 ```sh
-sudo sh -c 'umask 077; echo "ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64=\"$(openssl genrsa -traditional 4096 | base64 -w0)\"" > /etc/atticusd.env'
+sudo sh -c 'umask 077; printf "ATTICUS_SERVER_TOKEN_ALGORITHM=hs256\nATTICUS_SERVER_TOKEN_SECRET_BASE64=%s\n" "$(openssl rand -base64 32)" > /etc/atticusd.env'
 ```
 
 The module defaults to SQLite and local storage under `/var/lib/atticd`, runs the `atticd` systemd unit, and checks the configuration at build time.
@@ -169,9 +169,10 @@ interval = "12 hours"
 default-retention-period = "6 months"
 ```
 
-**JWT** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#jwt-signing)): set one of `token-rs256-secret-base64`, `token-rs256-pubkey-base64` (verify only) or `token-hs256-secret-base64`, either here or through the matching `ATTICUS_SERVER_TOKEN_*_BASE64` environment variable.
-Use an RSA key of at least 3072 bits, or an HS256 secret of at least 32 random bytes. RSA keys under 3072 bits and HS256 secrets under 32 bytes print a warning; RSA keys under 2048 or over 4096 bits, or with a public exponent other than 65537, and HS256 secrets under 12 bytes are refused.
-Changing anything in `[jwt]` invalidates existing tokens.
+**JWT** ([details](https://github.com/matteo-pacini/atticus/wiki/Admin-Guide-Configuration#jwt-signing)): set `token-algorithm` (`hs256`, `ml-dsa-44`, or the deprecated `rs256`) and `token-secret-base64`, or, on a server that only verifies ml-dsa-44 or rs256 tokens, `token-pubkey-base64`, either here or through `ATTICUS_SERVER_TOKEN_ALGORITHM`, `ATTICUS_SERVER_TOKEN_SECRET_BASE64` and `ATTICUS_SERVER_TOKEN_PUBKEY_BASE64`.
+`atticusadm generate-jwt-key --algorithm <hs256|ml-dsa-44> --secret-file <path>` makes a key. The older keys `token-hs256-secret-base64`, `token-rs256-secret-base64` and `token-rs256-pubkey-base64` still work.
+Use an HS256 secret of at least 32 random bytes, or ML-DSA-44 if a separate party must verify tokens without being able to mint them. RS256 prints a warning at startup and will be refused in a future version. HS256 secrets under 32 bytes (not counting trailing zero bytes) print a warning, and HS256 secrets under 12 bytes are refused. RSA keys under 2048 or over 4096 bits, or with a public exponent other than 65537, are refused.
+Changing anything in `[jwt]` invalidates existing tokens, except adding a `[[jwt.also-verify]]` entry: keep the old key there while you reissue tokens.
 
 ```toml
 [jwt]
@@ -179,7 +180,8 @@ Changing anything in `[jwt]` invalidates existing tokens.
 # token-bound-audiences = ["my-audience"]
 
 [jwt.signing]
-token-rs256-secret-base64 = "…"  # openssl genrsa -traditional 4096 | base64 -w0
+token-algorithm = "hs256"
+token-secret-base64 = "…"  # openssl rand -base64 32
 ```
 
 ## Running in production
