@@ -292,6 +292,279 @@ let
   };
 
   kekFailed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) kekResults);
+
+  unitLines = config: lib.splitString "\n" config.systemd.units."atticd.service".text;
+  # Whether atticd.service has every line of `lines`.
+  unitHas = config: lines: lib.all (line: lib.elem line (unitLines config)) lines;
+  unitLacks = config: lines: !lib.any (line: lib.elem line (unitLines config)) lines;
+  # Whether the atticusd-atticusadm unit has every property of `properties`.
+  adminHas = config: lib.all (p: lib.elem p config.services.atticusd.adminUnitProperties);
+  adminLacks = config: properties: !lib.any (p: lib.elem p config.services.atticusd.adminUnitProperties) properties;
+
+  confined = [ "RootDirectory=/run/atticd-root" "MountAPIVFS=true" "BindReadOnlyPaths=\"/nix/store\"" ];
+  lockedDown = [ "IPAddressDeny=any" "IPAddressAllow=localhost" ];
+
+  # A confined server, with `extra` merged into services.atticusd.
+  evalConfined = extra: evalAtticusd ({ confinement.enable = true; } // extra);
+  confinedDefault = evalConfined { };
+  confinedKek = evalConfined {
+    cacheKekFile = "/run/agenix/atticus-cache-kek";
+  };
+
+  # On a host with PostgreSQL, a confined server whose database is at `url` and that listens on loopback.
+  loopbackPostgres = url: extra: evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.postgresql.enable = true;
+      services.atticusd = {
+        enable = true;
+        confinement.enable = true;
+        environmentFile = "/run/atticd.env";
+        settings = { database.url = url; listen = "127.0.0.1:8080"; } // extra;
+      };
+    }
+  ];
+
+  loopbackSqlite = evalConfined { settings.listen = "127.0.0.1:8080"; };
+  loopbackSqlite6 = evalConfined { settings.listen = "[::1]:8080"; };
+  # The Nexus layout: storage on its own mount, PostgreSQL over its socket.
+  nexus = loopbackPostgres "postgresql:///attic?host=/run/postgresql" {
+    storage = { type = "local"; path = "/mnt/disk8/atticus"; };
+  };
+  hostless = loopbackPostgres "postgresql:///attic" { };
+  encodedSocket = loopbackPostgres "postgresql://atticd@%2Frun%2Fpostgresql/attic?sslrootcert=/run/pg-ca.pem" { };
+  tcpLocalhost = loopbackPostgres "postgresql://atticd@localhost:5432/attic" { };
+  remotePostgres = map (url: loopbackPostgres url { }) [
+    "postgresql://atticd@db.example/attic"
+    "postgresql:///attic?hostaddr=10.0.0.5"
+    "postgres://atticd@[2001:db8::1]:5432/attic"
+  ];
+  externalSqlite = evalConfined {
+    settings = {
+      database.url = "sqlite:///srv/atticus-db/server.db?mode=rwc";
+      storage = { type = "local"; path = "/mnt/disk8/atticus"; };
+    };
+  };
+  externalSqliteShort = evalConfined { settings.database.url = "sqlite:/srv/atticus-db2/server.db"; };
+  remoteStorages = map (storage: evalConfined { settings = { listen = "127.0.0.1:8080"; inherit storage; }; }) [
+    { type = "s3"; region = "us-east-1"; bucket = "attic"; }
+    { type = "gcs"; bucket = "attic"; credentials-file = "/run/secrets/gcs.json"; }
+    { type = "azure"; account = "a"; container = "attic"; account-key-file = "/run/secrets/azure-key"; }
+  ];
+  otlp = endpoint: evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = { enable = true; confinement.enable = true; environmentFile = "/run/atticd.env"; settings.listen = "127.0.0.1:8080"; };
+      systemd.services.atticd.environment.OTEL_EXPORTER_OTLP_ENDPOINT = endpoint;
+    }
+  ];
+  customConfigFile = evalConfined {
+    settings.listen = "127.0.0.1:8080";
+    configFile = builtins.toFile "server.toml" "";
+  };
+  unconfined = evalAtticusd {
+    settings.storage = { type = "local"; path = "/mnt/disk8/atticus"; };
+  };
+  # Default off: loopback listen and local storage, which would lock the network down if confined.
+  unconfinedLoopback = evalAtticusd { settings.listen = "127.0.0.1:8080"; };
+  unconfinedLockdown = evalAtticusd { restrictNetwork = true; };
+  unconfinedExtraWritable = evalAtticusd { confinement.extraReadWritePaths = [ "/srv/scratch" ]; };
+  extras = evalAtticusd {
+    settings.listen = "127.0.0.1:8080";
+    restrictNetwork = false;
+    confinement = { enable = true; extraReadOnlyPaths = [ "/run/secrets/x" ]; extraReadWritePaths = [ "/srv/scratch" ]; };
+    settings.cache-key-encryption.kek-file = "/run/kek";
+  };
+  gc = evalConfined { mode = "garbage-collector"; };
+  # Write and read grants that another module or the user gives atticd.service directly.
+  serviceGrants = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = { enable = true; confinement.enable = true; environmentFile = "/run/atticd.env"; };
+      systemd.services.atticd.serviceConfig = {
+        ReadWritePaths = [ "/mnt/nas/atticus" "-/srv/optional" ];
+        ReadOnlyPaths = [ "/srv/ro" ];
+      };
+      services.nscd.enable = true;
+      systemd.services.nscd.serviceConfig.RuntimeDirectoryPreserve = "restart";
+    }
+  ];
+  unconfinedGrants = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = { enable = true; environmentFile = "/run/atticd.env"; };
+      systemd.services.atticd.serviceConfig = {
+        ReadWritePaths = [ "/mnt/nas/atticus" ];
+        ReadOnlyPaths = [ "/srv/ro" ];
+      };
+    }
+  ];
+  # The string form of ReadWritePaths, which systemd splits on whitespace, and a % in a path.
+  stringGrants = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/run/atticd.env";
+        confinement = { enable = true; extraReadWritePaths = [ "/srv/100%" ]; };
+      };
+      systemd.services.atticd.serviceConfig.ReadWritePaths = "/srv/a  /srv/b -/srv/c +/inside";
+    }
+  ];
+  stringGrantsDropIn = lib.findFirst (p: p.name or "" == "atticusd-writable-paths.conf") null stringGrants.systemd.packages;
+  serviceGrantsDropIn = lib.findFirst (p: p.name or "" == "atticusd-writable-paths.conf") null serviceGrants.systemd.packages;
+  percentSocketUrls = map (url: loopbackPostgres url { }) [
+    "postgresql://atticd@%2Frun%2Fpostgresql/attic"
+    "postgresql:///attic?host=%2Frun%2Fpostgresql"
+    "postgresql:///attic?host=/srv/pg-sockets"
+  ];
+  spacedSettingsFile = evalConfined {
+    settings.storage = { type = "gcs"; bucket = "attic"; credentials-file = "/run/secrets/gcs key.json"; };
+  };
+  inherit (withKekFull.options.services.atticusd.confinement) extraReadOnlyPaths extraReadWritePaths;
+
+  # Settings that only confinement or the network lockdown add, as line or property prefixes.
+  # PrivateDevices, ProcSubset and ProtectProc are on atticd.service either way.
+  confinementOnly = [
+    "RootDirectory=" "MountAPIVFS=" "BindPaths=" "BindReadOnlyPaths=" "IPAddressDeny=" "IPAddressAllow="
+    "RequiresMountsFor="
+  ];
+  hasNoConfinement = config:
+    !lib.any (line: lib.any (prefix: lib.hasPrefix prefix line) confinementOnly)
+      (unitLines config ++ config.services.atticusd.adminUnitProperties)
+    && !lib.any (lib.hasInfix "/run/atticd-root") config.systemd.tmpfiles.rules
+    && !(config.systemd.services.nscd.serviceConfig ? RuntimeDirectoryPreserve)
+    && !lib.any (p: p.name or "" == "atticusd-writable-paths.conf") config.systemd.packages;
+
+  wrapperText = config:
+    (lib.findFirst (p: p.name or "" == "atticusd-atticusadm") null config.environment.systemPackages).drvAttrs.text;
+
+  confinementResults = {
+    "default: the wrapper binds no working directory" =
+      !lib.hasInfix "BindReadOnlyPaths" (wrapperText noKek)
+      && lib.hasInfix "--setenv=ATTICUSADM_PWD=\"$(pwd)\"" (wrapperText noKek);
+    "confined: the wrapper passes its working directory bind as its own argument" =
+      lib.hasInfix "' \"\${properties[@]}\" \\\n" (wrapperText confinedDefault);
+    "default: confinement is off" = !noKek.services.atticusd.confinement.enable;
+    "default: no confinement or lockdown settings, nscd and tmpfiles untouched" =
+      lib.all hasNoConfinement [ noKek withKek unconfined unconfinedLoopback ];
+    "default: nscd is enabled, so its override would show" = noKek.services.nscd.enable;
+    "default: loopback listen and local storage leave the network open" =
+      !unconfinedLoopback.services.atticusd.restrictNetwork;
+    "default: storage outside the state directory in ReadWritePaths, no mount dependency" =
+      unitHas unconfined [ "ReadWritePaths=/mnt/disk8/atticus" ];
+    "default: the atticusadm unit gets the same ReadWritePaths" =
+      adminHas unconfined [ "ReadWritePaths=/mnt/disk8/atticus" ];
+    "default: serviceConfig.ReadWritePaths stays as is" =
+      unconfinedGrants.systemd.services.atticd.serviceConfig.ReadWritePaths == [ "/mnt/nas/atticus" ]
+      && hasNoConfinement unconfinedGrants;
+    "restrictNetwork = true without confinement: lockdown only" =
+      unitHas unconfinedLockdown lockedDown && adminHas unconfinedLockdown lockedDown
+      && unitLacks unconfinedLockdown confined;
+    "extraReadWritePaths without confinement: writable and mounted" = unitHas unconfinedExtraWritable [
+      "ReadWritePaths=/srv/scratch"
+      "RequiresMountsFor=\"/srv/scratch\""
+    ] && unitLacks unconfinedExtraWritable confined;
+
+    "confined: atticd.service is confined" = unitHas confinedDefault confined;
+    "confined: the atticusadm unit is confined" = adminHas confinedDefault confined;
+    "confined: no outside paths" = !lib.any (lib.hasPrefix "BindPaths=") (unitLines confinedDefault);
+    "confined: network stays open with a non-loopback listen" = unitLacks confinedDefault lockedDown && adminLacks confinedDefault lockedDown;
+    "confined: DNS, TLS roots and nscd are visible" = unitHas confinedDefault [
+      "BindReadOnlyPaths=\"-/etc/resolv.conf\""
+      "BindReadOnlyPaths=\"-/etc/hosts\""
+      "BindReadOnlyPaths=\"-/etc/nsswitch.conf\""
+      "BindReadOnlyPaths=\"-/etc/ssl/certs/ca-certificates.crt\""
+      "BindReadOnlyPaths=\"-/run/nscd\":\"/var/run/nscd\""
+    ];
+    "confined: nscd keeps its runtime directory" = confinedDefault.systemd.services.nscd.serviceConfig.RuntimeDirectoryPreserve or null == true;
+    "confined: the root directory is created" = lib.elem "d /run/atticd-root 0755 root root -" confinedDefault.systemd.tmpfiles.rules;
+    "KEK: LoadCredential under confinement" = unitHas confinedKek (confined ++ [ "LoadCredential=atticus-cache-kek:/run/agenix/atticus-cache-kek" ]);
+
+    "SQLite, loopback listen: locked down" = unitHas loopbackSqlite lockedDown && adminHas loopbackSqlite lockedDown;
+    "SQLite, [::1] listen: locked down" = unitHas loopbackSqlite6 lockedDown;
+    "SQLite at sqlite:///...: its directory and storage are writable and mounted" = unitHas externalSqlite [
+      "BindPaths=\"/mnt/disk8/atticus\""
+      "BindPaths=\"/srv/atticus-db\""
+      "RequiresMountsFor=\"/mnt/disk8/atticus\""
+      "RequiresMountsFor=\"/srv/atticus-db\""
+    ] && adminHas externalSqlite [ "BindPaths=\"/mnt/disk8/atticus\"" "BindPaths=\"/srv/atticus-db\"" ];
+    "SQLite at sqlite:/...: its directory is writable" = unitHas externalSqliteShort [ "BindPaths=\"/srv/atticus-db2\"" ];
+    "confined: no ReadWritePaths" = !lib.any (lib.hasPrefix "ReadWritePaths=") (unitLines externalSqlite);
+
+    "Nexus: storage mount, socket, lockdown" = unitHas nexus (confined ++ lockedDown ++ [
+      "BindPaths=\"/mnt/disk8/atticus\""
+      "RequiresMountsFor=\"/mnt/disk8/atticus\""
+      "BindReadOnlyPaths=\"-/run/postgresql\""
+    ]) && adminHas nexus [ "BindPaths=\"/mnt/disk8/atticus\"" "BindReadOnlyPaths=\"-/run/postgresql\"" ];
+    "Nexus: atticd restarts with PostgreSQL" = lib.elem "postgresql.target" nexus.systemd.services.atticd.requires;
+    "host-less PostgreSQL: sqlx's default socket directory, locked down" = unitHas hostless (lockedDown ++ [ "BindReadOnlyPaths=\"-/var/run/postgresql\"" ]);
+    "percent-encoded socket host and sslrootcert are visible" = unitHas encodedSocket (lockedDown ++ [
+      "BindReadOnlyPaths=\"-/run/postgresql\""
+      "BindReadOnlyPaths=\"-/run/pg-ca.pem\""
+    ]);
+    "PostgreSQL over localhost TCP: locked down, no socket" = unitHas tcpLocalhost lockedDown
+      && !lib.any (lib.hasInfix "postgresql") (lib.filter (lib.hasPrefix "BindReadOnlyPaths=") (unitLines tcpLocalhost));
+    "remote PostgreSQL: network stays open" = lib.all (c: unitLacks c lockedDown) remotePostgres;
+
+    "S3, GCS, Azure: network stays open" = lib.all (c: unitHas c confined && unitLacks c lockedDown) remoteStorages;
+    "GCS credentials-file is visible" = unitHas (lib.elemAt remoteStorages 1) [ "BindReadOnlyPaths=\"-/run/secrets/gcs.json\"" ];
+    "Azure account-key-file is visible" = unitHas (lib.elemAt remoteStorages 2) [ "BindReadOnlyPaths=\"-/run/secrets/azure-key\"" ];
+    "remote OTLP endpoint: network stays open" = unitLacks (otlp "http://collector.example:4318") lockedDown;
+    "loopback OTLP endpoint: locked down" = unitHas (otlp "http://127.0.0.1:4318") lockedDown;
+
+    "configFile, confined: network open" = unitHas customConfigFile confined && unitLacks customConfigFile lockedDown;
+    "extra paths and settings kek-file are visible" = unitHas extras [
+      "BindReadOnlyPaths=\"/run/secrets/x\""
+      "BindPaths=\"/srv/scratch\""
+      "RequiresMountsFor=\"/srv/scratch\""
+      "BindReadOnlyPaths=\"-/run/kek\""
+    ];
+    "restrictNetwork = false: network open" = unitLacks extras lockedDown && adminLacks extras lockedDown;
+    "serviceConfig.ReadWritePaths: bound read-write in a drop-in and in the atticusadm unit" =
+      serviceGrantsDropIn != null
+      && lib.hasInfix "BindPaths=\"/mnt/nas/atticus\"" serviceGrantsDropIn.text
+      && lib.hasInfix "RequiresMountsFor=\"/mnt/nas/atticus\"" serviceGrantsDropIn.text
+      && adminHas serviceGrants [ "BindPaths=\"/mnt/nas/atticus\"" ];
+    "serviceConfig.ReadWritePaths: an optional entry stays optional and adds no mount dependency" =
+      lib.hasInfix "BindPaths=\"-/srv/optional\"" serviceGrantsDropIn.text
+      && !lib.hasInfix "RequiresMountsFor=\"/srv/optional\"" serviceGrantsDropIn.text
+      && adminHas serviceGrants [ "BindPaths=\"-/srv/optional\"" ];
+    "serviceConfig.ReadWritePaths: a string is split on whitespace, + entries are left out" =
+      stringGrantsDropIn != null
+      && lib.all (line: lib.hasInfix line stringGrantsDropIn.text) [
+        "BindPaths=\"/srv/a\"\n"
+        "BindPaths=\"/srv/b\"\n"
+        "BindPaths=\"-/srv/c\"\n"
+        "RequiresMountsFor=\"/srv/a\"\n"
+        "RequiresMountsFor=\"/srv/b\"\n"
+      ]
+      && !lib.hasInfix "/inside" stringGrantsDropIn.text
+      && !lib.hasInfix "/srv/a  /srv/b" stringGrantsDropIn.text
+      && adminHas stringGrants [ "BindPaths=\"/srv/a\"" "BindPaths=\"/srv/b\"" "BindPaths=\"-/srv/c\"" ];
+    "a % is escaped in the unit file, not in the atticusadm unit" =
+      unitHas stringGrants [ "BindPaths=\"/srv/100%%\"" "RequiresMountsFor=\"/srv/100%%\"" ]
+      && adminHas stringGrants [ "BindPaths=\"/srv/100%\"" ];
+    "serviceConfig.ReadWritePaths: no drop-in without one" = !lib.any (p: p.name or "" == "atticusd-writable-paths.conf") confinedDefault.systemd.packages;
+    "serviceConfig.ReadOnlyPaths: warns under confinement" =
+      lib.any (lib.hasPrefix "systemd.services.atticd.serviceConfig.ReadOnlyPaths and InaccessiblePaths") serviceGrants.warnings;
+    "no serviceConfig grants: no warning" =
+      !lib.any (lib.hasPrefix "systemd.services.atticd.serviceConfig.ReadOnlyPaths") confinedDefault.warnings;
+    "serviceConfig.ReadOnlyPaths without confinement: no warning" =
+      !lib.any (lib.hasPrefix "systemd.services.atticd.serviceConfig.ReadOnlyPaths") unconfinedGrants.warnings;
+    "nscd: a user RuntimeDirectoryPreserve wins" = serviceGrants.systemd.services.nscd.serviceConfig.RuntimeDirectoryPreserve == "restart";
+    "percent-encoded and custom socket directories: atticd waits for postgresql.target" =
+      lib.all waitsForPostgres percentSocketUrls;
+    "custom socket directory is visible" = unitHas (lib.elemAt percentSocketUrls 2) [ "BindReadOnlyPaths=\"-/srv/pg-sockets\"" ];
+    "a settings file with a space is quoted" = unitHas spacedSettingsFile [ "BindReadOnlyPaths=\"-/run/secrets/gcs key.json\"" ];
+    "extraReadOnlyPaths rejects bind syntax and relative paths" =
+      rejects extraReadOnlyPaths [ "-/srv/x" ] && rejects extraReadOnlyPaths [ "srv" ] && rejects extraReadWritePaths [ "+/srv/x" ];
+    "garbage-collector mode: same confinement" =
+      removeAttrs gc.systemd.services.atticd.serviceConfig [ "ExecStart" ]
+      == removeAttrs confinedDefault.systemd.services.atticd.serviceConfig [ "ExecStart" ];
+  };
+
+  confinementFailed = lib.attrNames (lib.filterAttrs (_: ok: !(let r = builtins.tryEval ok; in r.success && r.value)) confinementResults);
 in {
   module-aliases = pkgs.runCommand "module-aliases" {
     failed = lib.concatMapStrings (name: "FAIL: ${name}\n") failed;
@@ -307,6 +580,16 @@ in {
 
   module-cache-kek = pkgs.runCommand "module-cache-kek" {
     failed = lib.concatMapStrings (name: "FAIL: ${name}\n") kekFailed;
+  } ''
+    if [ -n "$failed" ]; then
+      printf '%s' "$failed" >&2
+      exit 1
+    fi
+    touch $out
+  '';
+
+  module-confinement = pkgs.runCommand "module-confinement" {
+    failed = lib.concatMapStrings (name: "FAIL: ${name}\n") confinementFailed;
   } ''
     if [ -n "$failed" ]; then
       printf '%s' "$failed" >&2

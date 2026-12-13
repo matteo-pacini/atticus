@@ -9,6 +9,16 @@ let
     atticusd = ". /etc/atticusd.env && export ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 && atticusd -f ${serverConfigFile}";
   };
 
+  # A command prefix that runs a command in a transient unit with atticd.service's view, the
+  # atticusd-atticusadm unit's, as `server`'s configuration `serverConfig` defines it.
+  adminCommand = serverConfig: "systemd-run --quiet --pipe --wait --collect --service-type=exec ${
+    lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") serverConfig.services.atticusd.adminUnitProperties
+  }";
+
+  # adminCommand of the base configuration (key "") and of each specialisation.
+  adminCommands = { "" = adminCommand config.nodes.server; }
+    // lib.mapAttrs (_: spec: adminCommand spec.configuration) config.nodes.server.specialisation;
+
   makeTestDerivation = pkgs.writeShellScript "make-drv" ''
     name=$1
     base=$(basename $name)
@@ -167,6 +177,185 @@ let
       services.atticusd.cacheKekFile = lib.mkForce null;
       services.atticusd.previousCacheKekFiles = [ "/etc/atticus-cache-kek" ];
     };
+  };
+
+  # A fixed id for the specialisations that own directories outside the state directory, so the
+  # test can create them before switching.
+  staticUser = {
+    users.users.atticd = { isSystemUser = true; group = "atticd"; uid = 400; };
+    users.groups.atticd.gid = 400;
+  };
+
+  # Specialisations of the local-storage variants, each one a confined setup whose view differs.
+  # `confinementTests` checks them in turn.
+  confinementSpecialisations = lib.mapAttrs (_: lib.mapAttrs (_: spec: {
+    configuration = {
+      imports = [ spec.configuration ];
+      services.atticusd.confinement.enable = true;
+    };
+  })) {
+    sqlite = {
+      # Storage on its own filesystem, the database outside the state directory.
+      external-mount.configuration = staticUser // {
+        services.atticusd.settings = {
+          storage = lib.mkForce { type = "local"; path = "/mnt/disk8/atticus"; };
+          database.url = lib.mkForce "sqlite:///srv/atticus-db/server.db?mode=rwc";
+        };
+      };
+      # Storage elsewhere on the root filesystem, the database URL without // and ?mode=rwc, a
+      # settings file outside the Nix store, and grants set on the unit directly.
+      external-path.configuration = staticUser // {
+        services.atticusd.settings = {
+          storage = lib.mkForce { type = "local"; path = "/srv/atticus-storage"; };
+          database.url = lib.mkForce "sqlite:/srv/atticus-db2/server.db";
+          cache-key-encryption.kek-file = "/srv/atticus-kek/kek";
+        };
+        systemd.services.atticd.serviceConfig = {
+          ReadWritePaths = [ "/srv/atticus-extra" ];
+          InaccessiblePaths = [ "/srv/decoy" ];
+        };
+      };
+      loopback.configuration.services.atticusd.settings.listen = lib.mkForce "127.0.0.1:8080";
+      # A server that only verifies tokens needs no environmentFile.
+      verify-only.configuration.services.atticusd = {
+        environmentFile = lib.mkForce null;
+        # The public half of the RS256 key in /etc/atticusd.env.
+        settings.jwt.signing.token-rs256-pubkey-base64 = "LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUF6SGpTMUYrOVFoUVR2UlliNnRQaApxS09FME5VYkIraTJMOTByWVBNQVVoYVBUMmlKZVQ2T29YWWZlazNmVnV1citiSzVVYVVGOFRsTHZjUUdrUCtyCkd0WDRiQUpGTWJBcTF3Y25FQ3R6ZGVERHJnSlIwZS81YmF1dDBJL1hLS2Jwb2hiM29ZWG1SZHl4b1ZUYTdqRjUKbk11ajBsd25kUTcwYTF1ZGkzMGNpYkdTWHZMalV4aW0vcHJiNStXdk92M3hSeGVsNkdiam1RbVExUEd4dUtybAp3b1ZKRnlWTjl3QmExajBDelJDcURnTFRwQWw0OEtVaUNjZXVVRlByZ1lpb29JWHJUTGVabFVsVVVXcUdIMElsCmFKeVUyQ05iNWJtZWM1TnZ4RDlaakFoYytucmhFLzRXOTFqN1AwVXJCenhqb01RNGUrME9kOGZCcG9IMDBubjEKUXdJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==";
+      };
+    };
+    postgres = {
+      # The Nexus deployment: storage on its own filesystem, PostgreSQL over /run/postgresql.
+      nexus.configuration = staticUser // {
+        services.atticusd.settings.storage = lib.mkForce { type = "local"; path = "/mnt/disk8/atticus"; };
+      };
+      hostless-loopback.configuration.services.atticusd.settings = {
+        database.url = lib.mkForce "postgresql:///attic";
+        listen = lib.mkForce "127.0.0.1:8080";
+      };
+      tcp-loopback.configuration = {
+        # For testing only: trust instead of a password.
+        services.postgresql.authentication = lib.mkBefore ''
+          host attic atticd 127.0.0.1/32 trust
+          host attic atticd ::1/128 trust
+        '';
+        services.atticusd.settings = {
+          database.url = lib.mkForce "postgresql://atticd@localhost/attic";
+          listen = lib.mkForce "127.0.0.1:8080";
+        };
+      };
+    };
+  };
+
+  # Checks a configuration whose view differs from the base one, then returns to the base.
+  # Each spec's `test` runs with the spec active.
+  confinementTests = {
+    sqlite = ''
+      with subtest("Check SQLite and storage outside the state directory, on their own filesystem"):
+          server.succeed("install -d -o 400 -g 400 -m 0700 /mnt/disk8/atticus /srv/atticus-db")
+          switch_spec("external-mount")
+          server.wait_for_open_port(8080)
+          check_view("external-mount")
+          assert "/mnt/disk8/atticus" in server.succeed("systemctl show -p RequiresMountsFor --value atticd.service")
+          roundtrip_spec("external-mount")
+          server.succeed("find /mnt/disk8/atticus -type f | grep -q .", "test -s /srv/atticus-db/server.db")
+          admin_works()
+
+      with subtest("Check storage elsewhere on the root filesystem, a sqlite: URL, a KEK file and unit grants"):
+          server.succeed(
+              "install -d -o 400 -g 400 -m 0700 /srv/atticus-storage /srv/atticus-db2 /srv/atticus-kek /srv/atticus-extra",
+              "install -o 400 -g 400 -m 0600 /dev/null /srv/atticus-db2/server.db",
+              "(umask 0377; openssl rand -base64 32 >/srv/atticus-kek/kek) && chown 400:400 /srv/atticus-kek/kek",
+              "echo decoy >/srv/atticus-kek/other",
+          )
+          switch_spec("external-path")
+          server.wait_for_open_port(8080)
+          # ReadWritePaths set on the unit becomes a writable bind in atticd.service's own mount
+          # namespace, before any atticusd-atticusadm unit leaves its mount point in the shared root.
+          pid = main_pid()
+          assert "/srv/atticus-extra" in server.succeed("systemctl show -p BindPaths --value atticd.service")
+          server.succeed(f"grep -q ' /srv/atticus-extra ' /proc/{pid}/mountinfo")
+          server.succeed(f"nsenter -t {pid} -m -r -S 400 -G 400 ${pkgs.coreutils}/bin/touch /srv/atticus-extra/from-atticd")
+          server.succeed("test -f /srv/atticus-extra/from-atticd")
+          check_view("external-path")
+          root = f"/proc/{main_pid()}/root"
+          # The KEK file is bound by itself, not its directory; atticd read it to start.
+          server.succeed(f"test -f {root}/srv/atticus-kek/kek")
+          server.fail(f"test -e {root}/srv/atticus-kek/other")
+          roundtrip_spec("external-path")
+          server.succeed("find /srv/atticus-storage -type f | grep -q .")
+          assert "encrypted" in server.succeed("${cmd.atticusadm} cache-keys status </dev/null"), "the cache key was not encrypted with the KEK file"
+          # And in the atticusd-atticusadm unit.
+          server.succeed(f"{admin_commands['external-path']} -- ${pkgs.coreutils}/bin/touch /srv/atticus-extra/probe")
+          server.succeed("test -f /srv/atticus-extra/probe")
+          admin_works()
+
+      with subtest("Check that a server without environmentFile verifies tokens"):
+          switch_spec("verify-only")
+          server.wait_for_open_port(8080)
+          check_view("verify-only")
+          assert "EnvironmentFile" not in server.succeed("systemctl cat atticd.service")
+          client.succeed("atticus cache create verify-only")
+          server.succeed("atticusd-atticusadm list-tokens </dev/null")
+
+      with subtest("Check that a loopback-only server cannot connect out"):
+          switch_spec("loopback")
+          check_lockdown("loopback")
+          admin_works()
+
+      switch_spec(None)
+      server.wait_for_open_port(8080)
+    '';
+    postgres = ''
+      with subtest("Check the Nexus layout: storage on its own filesystem, PostgreSQL over /run/postgresql"):
+          server.succeed("install -d -o 400 -g 400 -m 0700 /mnt/disk8/atticus")
+          switch_spec("nexus")
+          server.wait_for_open_port(8080)
+          check_view("nexus")
+          assert "/mnt/disk8/atticus" in server.succeed("systemctl show -p RequiresMountsFor --value atticd.service")
+          server.fail(f"test -e /proc/{main_pid()}/root/mnt/other")
+          roundtrip_spec("nexus")
+          server.succeed("find /mnt/disk8/atticus -type f | grep -q .")
+          admin_works()
+          server.succeed("${cmd.atticusadm} cache-keys status </dev/null")
+
+      with subtest("Check that atticd reaches PostgreSQL and nscd after they restart"):
+          def invocation():
+              return server.succeed("systemctl show -p InvocationID --value atticd.service").strip()
+
+          in_view = lambda command: server.succeed(f"nsenter -t {main_pid()} -m -r ${pkgs.runtimeShell} -c '{command}'")
+          in_view("test -S /run/postgresql/.s.PGSQL.5432")
+          before = invocation()
+          server.succeed("systemctl restart postgresql.service")
+          # atticd requires postgresql.target, so it restarts too, and binds the new socket directory.
+          server.wait_until_succeeds(f"systemctl is-active atticd.service && test \"$(systemctl show -p InvocationID --value atticd.service)\" != {before}", timeout=60)
+          server.wait_for_open_port(8080)
+          in_view("test -S /run/postgresql/.s.PGSQL.5432")
+          client.wait_until_succeeds("atticus cache info nexus", timeout=60)
+          roundtrip_spec("nexus", create=False)
+
+          # nscd's restart does not restart atticd: the bind must survive it.
+          before = invocation()
+          getent = server.succeed("readlink -f $(command -v getent)").strip()
+          print(in_view(f"{getent} passwd atticd && {getent} hosts client"))
+          server.succeed("systemctl restart nscd.service")
+          server.wait_for_unit("nscd.service")
+          print(in_view(f"test -S /var/run/nscd/socket && {getent} passwd atticd && {getent} hosts client"))
+          assert invocation() == before, "atticd.service was restarted"
+
+      with subtest("Check a host-less PostgreSQL URL on a loopback-only server"):
+          switch_spec("hostless-loopback")
+          check_lockdown("hostless-loopback")
+          admin_works()
+          server.succeed(f"nsenter -t {main_pid()} -m -r ${pkgs.runtimeShell} -c 'test -S /var/run/postgresql/.s.PGSQL.5432'")
+
+      with subtest("Check PostgreSQL over localhost TCP on a loopback-only server"):
+          switch_spec("tcp-loopback")
+          check_lockdown("tcp-loopback")
+          admin_works()
+
+      switch_spec(None)
+      server.wait_for_open_port(8080)
+    '';
   };
 
   # Each storage module's testScript defines `delete_storage_object(remote_file)`,
@@ -433,6 +622,8 @@ let
     };
   };
 
+  hasConfinementSpecialisations = config.storage == "local" && !config.cacheKeyEncryption;
+
   # The storage modules that are S3 servers.
   s3Storages = [ "garage" "versitygw" ];
   isS3 = lib.elem config.storage s3Storages;
@@ -467,6 +658,14 @@ in {
           (databaseModules.${config.database}.server or {})
           (storageModules.${config.storage}.server or {})
           (lib.optionalAttrs config.cacheKeyEncryption encryptionModule)
+          { specialisation.confined.configuration.services.atticusd.confinement.enable = true; }
+          (lib.optionalAttrs hasConfinementSpecialisations {
+            specialisation = confinementSpecialisations.${config.database};
+            virtualisation.fileSystems."/mnt/disk8" = {
+              device = "tmpfs";
+              fsType = "tmpfs";
+            };
+          })
         ];
 
         # For testing only - Don't actually do this
@@ -493,7 +692,7 @@ in {
 
         environment.systemPackages = [ pkgs.openssl pkgs.atticus-server ];
 
-        networking.firewall.allowedTCPPorts = [ 8080 ];
+        networking.firewall.allowedTCPPorts = [ 8080 9999 ];
       };
 
       client = {
@@ -531,11 +730,113 @@ in {
 
       client.wait_until_succeeds("curl -sL http://server:8080", timeout=40)
 
+      toplevel = "${config.nodes.server.system.build.toplevel}"
+
+      def main_pid():
+          return server.succeed("systemctl show -p MainPID --value atticd.service").strip()
+
+      admin_commands = json.loads(${builtins.toJSON (builtins.toJSON adminCommands)})
+      base_admin = admin_commands[""]
+
+      def switch_spec(name):
+          path = toplevel if name is None else f"{toplevel}/specialisation/{name}"
+          status, output = server.execute(f"{path}/bin/switch-to-configuration test 2>&1")
+          # Confinement adds an nscd override, so a switch across it restarts nscd too. atticd
+          # can start while nscd is down, when PostgreSQL's peer authentication cannot resolve
+          # its dynamic user, fail once and restart.
+          if status != 0:
+              assert "the following units failed: atticd.service\n" in output, output
+          server.wait_for_unit("atticd.service")
+
+      def check_view(spec):
+          """Checks that atticd and the atticusd-atticusadm unit of the confined `spec` see their state but no decoy."""
+          confined = admin_commands[spec]
+          root = f"/proc/{main_pid()}/root"
+          print(server.succeed(f"ls -la {root}/ {root}/etc {root}/run {root}/var/lib"))
+          for path in ["/srv/decoy", "/mnt/other/decoy", "/etc/atticusd.env", "/etc/shadow"]:
+              server.fail(f"test -e {root}{path}")
+              server.fail(f"{confined} -- ${pkgs.coreutils}/bin/test -e {path}")
+          # ProtectHome leaves empty, inaccessible mount points.
+          server.fail(f"find {root}/root {root}/home -mindepth 1 | grep -q .")
+          server.succeed(f"test -d {root}/var/lib/atticd -a -d {root}/nix/store")
+          server.succeed(f"{confined} -- ${pkgs.coreutils}/bin/test -d /var/lib/atticd")
+
+      spec_paths = 0
+
+      def roundtrip_spec(cache, create=True):
+          """Pushes a path to `cache` and substitutes it back, creating the cache first if `create`."""
+          global spec_paths
+          spec_paths += 1
+          if create:
+              client.succeed(f"atticus cache create {cache}")
+              client.succeed(f"atticus use {cache}")
+              # As in "Check that we can pull a path": the VMs have no network.
+              client.succeed("sed -i 's| https://cache.nixos.org$||' ~/.config/nix/nix.conf")
+          client.succeed(f"${makeTestDerivation} spec{spec_paths}.nix")
+          path = client.succeed(f"nix-build --no-out-link spec{spec_paths}.nix").strip()
+          client.succeed(f"atticus push {cache} {path}")
+          client.succeed(f"nix-store --delete {path}")
+          client.succeed(f"nix-store --option narinfo-cache-negative-ttl 0 -r {path}")
+          client.succeed(f"grep hello {path}")
+          return path
+
+      def admin_works():
+          token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-spec' --validity '1 day' --pull 'x' </dev/null").strip()
+          assert token.count(".") == 2, token
+          output = server.succeed("cd '/srv/with space' && ${cmd.atticusadm} list-tokens --json </dev/null 2>&1")
+          assert "Failed to change directory" not in output, output
+
+      def create_cache_locally(name):
+          body = json.dumps({
+              "keypair": "Generate",
+              "is_public": False,
+              "store_dir": "/nix/store",
+              "priority": 41,
+              "upstream_cache_key_names": [],
+          })
+          server.succeed(f"curl -sf -X POST -H 'Authorization: Bearer {root_token}' -H 'Content-Type: application/json' --data '{body}' http://127.0.0.1:8080/_api/v1/cache-config/{name}")
+
+      def check_lockdown(spec):
+          """Checks that the loopback-only server of `spec` serves local requests but cannot connect out."""
+          server.wait_for_open_port(8080, "127.0.0.1")
+          check_view(spec)
+          shown = server.succeed("systemctl show -p IPAddressDeny -p IPAddressAllow atticd.service")
+          deny, allow = (dict(line.split("=", 1) for line in shown.splitlines())[k].split() for k in ["IPAddressDeny", "IPAddressAllow"])
+          assert sorted(deny) == ["0.0.0.0/0", "::/0"] and sorted(allow) == ["127.0.0.0/8", "::1/128"], shown
+          create_cache_locally(spec)
+
+          address = server.succeed("ip -4 -o addr show dev eth1 | awk '{print $4}' | cut -d/ -f1").strip()
+          server.succeed("systemd-run --unit probe-listener ${pkgs.python3}/bin/python3 -m http.server 9999 --bind 0.0.0.0 --directory /var/empty")
+          server.wait_for_open_port(9999)
+          outbound = f"curl -sf -m 5 -o /dev/null http://{address}:9999/"
+          # A shell that moves itself into atticd.service's cgroup, where its IP filter applies.
+          in_atticd = lambda command: f"${pkgs.runtimeShell} -c 'echo $$ >/sys/fs/cgroup/system.slice/atticd.service/cgroup.procs && exec {command}'"
+          server.succeed(outbound)
+          server.succeed(in_atticd("curl -sf -m 5 -o /dev/null http://127.0.0.1:8080/"))
+          server.fail(in_atticd(outbound))
+          server.fail(f"{admin_commands[spec]} -- ${pkgs.curl}/bin/{outbound}")
+          server.succeed(f"{admin_commands[spec]} -- ${pkgs.curl}/bin/curl -sf -m 5 -o /dev/null http://127.0.0.1:8080/")
+          server.succeed("systemctl stop probe-listener")
+
+      with subtest("Check that atticd is not confined by default"):
+          # The decoys stay for the confined specialisations, which must not see them.
+          server.succeed(
+              "mkdir -p /srv /mnt/other",
+              "echo decoy >/srv/decoy && chmod 0644 /srv/decoy",
+              "echo decoy >/mnt/other/decoy && chmod 0644 /mnt/other/decoy",
+              "systemd-run --quiet --pipe --wait --collect -p DynamicUser=yes -- ${pkgs.coreutils}/bin/cat /srv/decoy /mnt/other/decoy",
+          )
+          shown = server.succeed("systemctl show -p RootDirectory -p BindReadOnlyPaths -p IPAddressDeny atticd.service")
+          assert all(line.endswith("=") for line in shown.splitlines()), shown
+          root = f"/proc/{main_pid()}/root"
+          server.succeed(f"test -f {root}/srv/decoy -a -f {root}/mnt/other/decoy")
+          server.succeed(f"{base_admin} -- ${pkgs.coreutils}/bin/cat /srv/decoy /mnt/other/decoy")
+          address = server.succeed("ip -4 -o addr show dev eth1 | awk '{print $4}' | cut -d/ -f1").strip()
+          server.succeed(f"{base_admin} -- ${pkgs.curl}/bin/curl -sf -m 5 -o /dev/null http://{address}:8080/")
+
       ${lib.optionalString (config.database == "sqlite") ''
       with subtest("Check that the atticusadm unit can read and write the database"):
-          server.succeed("systemd-run --quiet --pipe --wait --collect --service-type=exec ${
-            lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") config.nodes.server.services.atticusd.adminUnitProperties
-          } -- ${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db 'PRAGMA journal_mode=WAL; SELECT count(*) FROM seaql_migrations; CREATE TABLE atticusadm_probe (x); DROP TABLE atticusadm_probe;'")
+          server.succeed(f"{base_admin} -- ${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db 'PRAGMA journal_mode=WAL; SELECT count(*) FROM seaql_migrations; CREATE TABLE atticusadm_probe (x); DROP TABLE atticusadm_probe;'")
       ''}
 
       root_token = server.succeed("${cmd.atticusadm} make-token --sub 'e2e-root' --validity '1 month' --push '*' --pull '*' --delete '*' --create-cache '*' --destroy-cache '*' --configure-cache '*' --configure-cache-retention '*' </dev/null").strip()
@@ -547,6 +848,14 @@ in {
           server.succeed("mkdir -p '/srv/with space'")
           output = server.succeed("cd '/srv/with space' && ${cmd.atticusadm} list-tokens --json </dev/null 2>&1")
           assert "Failed to change directory" not in output, f"atticusadm did not run in its caller's working directory:\n{output}"
+          server.succeed("mkdir -p '/srv/with:colon'")
+          output = server.succeed("cd '/srv/with:colon' && ${cmd.atticusadm} list-tokens --json </dev/null 2>&1")
+          assert "Failed to change directory" not in output, f"atticusadm did not run in its caller's working directory:\n{output}"
+
+      with subtest("Check that atticusd-atticusadm works on a terminal"):
+          # Every other call has no terminal, so systemd-run falls back from --pty to --pipe.
+          output = server.succeed("cd '/srv/with space' && script -qec 'atticusd-atticusadm list-tokens --json' /dev/null")
+          assert "e2e-root" in output, output
 
       client.succeed(f"atticus login --set-default root http://server:8080 {root_token}")
       client.succeed(f"atticus login readonly http://server:8080 {readonly_token}")
@@ -1189,6 +1498,37 @@ in {
           for out in outputs:
               assert not any(needle in out for needle in needles), out
       ''}
+
+      with subtest("Check a confined atticd"):
+          switch_spec("confined")
+          server.wait_for_open_port(8080)
+          assert server.succeed("systemctl show -p RootDirectory --value atticd.service").strip() == "/run/atticd-root"
+          check_view("confined")
+          confined_path = roundtrip_spec("confined")
+          admin_works()
+          output = server.succeed("cd '/srv/with:colon' && ${cmd.atticusadm} list-tokens --json </dev/null 2>&1")
+          assert "Failed to change directory" not in output, output
+          output = server.succeed("cd '/srv/with space' && script -qec 'atticusd-atticusadm list-tokens --json' /dev/null")
+          assert "e2e-root" in output, output
+          server.succeed("${cmd.atticusadm} cache-keys status </dev/null")
+          ${lib.optionalString (config.database == "sqlite") ''
+          server.succeed(f"{admin_commands['confined']} -- ${pkgs.sqlite}/bin/sqlite3 /var/lib/atticd/server.db 'PRAGMA journal_mode=WAL; SELECT count(*) FROM seaql_migrations; CREATE TABLE atticusadm_probe (x); DROP TABLE atticusadm_probe;'")
+          ''}
+
+      with subtest("Check that garbage collection works in a confined atticd's view"):
+          confined_hash = confined_path.removeprefix("/nix/store/")[:32]
+          client.succeed("atticus cache configure confined --public")
+          client.succeed(f"curl -sL --fail-with-body http://server:8080/confined/{confined_hash}.narinfo")
+          client.succeed("atticus cache configure confined --retention-period 1s")
+          time.sleep(2)
+          gc_log = server.succeed(f"{admin_commands['confined']} --setenv=RUST_LOG=info -- ${lib.getExe config.nodes.server.services.atticusd.package} -f ${serverConfigFile} --mode garbage-collector-once 2>&1")
+          print(gc_log)
+          client.fail(f"curl -sL --fail-with-body http://server:8080/confined/{confined_hash}.narinfo")
+
+      switch_spec(None)
+      server.wait_for_open_port(8080)
+
+      ${lib.optionalString hasConfinementSpecialisations confinementTests.${config.database}}
 
       ${databaseModules.${config.database}.testScriptPost or ""}
       ${storageModules.${config.storage}.testScriptPost or ""}
