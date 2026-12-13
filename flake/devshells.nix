@@ -1,6 +1,6 @@
 # Development shells
 
-{ lib, pkgs, packages, toolchain, nixVersionsManifest }:
+{ lib, pkgs, packages, toolchain, nixVersionsManifest, agenix }:
 
 let
   packageSets = with pkgs; {
@@ -66,6 +66,29 @@ in
 
       # Used to build/test with alternative Nix versions (see AGENTS.md).
       NIX_VERSIONS = nixVersionsManifest;
+    };
+  };
+
+  # Provisioning and bootstrap of the public cache (infra/)
+  infra = pkgs.mkShell {
+    packages = with pkgs; [
+      opentofu
+      tflint
+      hcloud
+      awscli2
+      nixos-anywhere
+      age
+      agenix
+      openssl
+      sqlite-interactive
+      zstd
+      jq
+    ];
+
+    env = {
+      # agenix and age refuse to encrypt to, or decrypt from, recipients that
+      # are not post-quantum.
+      AGE_PQC_REQUIRED = "YES";
     };
   };
 

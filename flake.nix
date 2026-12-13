@@ -11,9 +11,19 @@
       url = "github:edolstra/flake-compat";
       flake = false;
     };
+
+    # Used only by the public cache's host, nixosConfigurations.cache (infra/).
+    agenix = {
+      url = "github:ryantm/agenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-stable, crane, ... }: let
+  outputs = { self, nixpkgs, nixpkgs-stable, crane, agenix, disko, ... }: let
     inherit (nixpkgs) lib;
 
     systems = [
@@ -58,12 +68,16 @@
 
       devShells = import ./flake/devshells.nix {
         inherit lib pkgs packages toolchain;
+        agenix = agenix.packages.${system}.agenix;
         nixVersionsManifest = nixVersions.manifestFile;
       };
 
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
         import ./flake/integration-tests.nix { inherit lib system nixpkgs nixpkgs-stable self; }
         // import ./flake/module-checks.nix { inherit lib pkgs system nixpkgs nixpkgs-stable self; }
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          cache-host = import ./infra/nixos/vm-test.nix { inherit pkgs agenix; };
+        }
       );
     });
 
@@ -83,5 +97,15 @@
     overlays.default = import ./flake/overlays.nix { inherit makeCranePkgs; };
 
     nixosModules = import ./flake/nixos.nix { overlay = self.overlays.default; };
+
+    # The public cache's host (infra/).
+    nixosConfigurations.cache = lib.nixosSystem {
+      modules = [
+        self.nixosModules.atticusd
+        agenix.nixosModules.default
+        disko.nixosModules.disko
+        ./infra/nixos/hetzner
+      ];
+    };
   };
 }
