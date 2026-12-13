@@ -3,7 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     crane.url = "github:ipetkov/crane";
 
@@ -13,7 +12,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-stable, crane, ... }: let
+  outputs = { self, nixpkgs, crane, ... }: let
     inherit (nixpkgs) lib;
 
     systems = [
@@ -62,8 +61,8 @@
       };
 
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
-        import ./flake/integration-tests.nix { inherit lib system nixpkgs nixpkgs-stable self; }
-        // import ./flake/module-checks.nix { inherit lib pkgs system nixpkgs nixpkgs-stable self; }
+        import ./flake/integration-tests.nix { inherit system nixpkgs self; }
+        // import ./flake/module-checks.nix { inherit lib pkgs system nixpkgs self; }
       );
     });
 

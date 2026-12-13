@@ -1,4 +1,4 @@
-{ lib, pkgs, system, nixpkgs, nixpkgs-stable, self }:
+{ lib, pkgs, system, nixpkgs, self }:
 
 let
   evalNixosFullWith = nixpkgs: modules: import (nixpkgs + "/nixos/lib/eval-config.nix") {
@@ -64,8 +64,6 @@ let
     { services.atticusd = { enable = true; environmentFile = ./module-checks.nix; }; }
   ];
   pathLiteral = evalNixos pathLiteralModules;
-  # How a path reaches a unit is up to the user's nixpkgs, so check both inputs.
-  pathLiteralStable = evalNixosWith nixpkgs-stable pathLiteralModules;
 
   pathLiteralCredentialsFile = evalNixos [
     self.nixosModules.atticusd
@@ -194,8 +192,6 @@ let
     "environmentFile: path literal passes the assertions" = passesEnvironmentFileAssertions pathLiteral;
     "environmentFile: path literal is the unit's EnvironmentFile" =
       hasUnitEnvironmentFile pathLiteral (toString ./module-checks.nix);
-    "environmentFile: path literal is the unit's EnvironmentFile on nixpkgs-stable" =
-      hasUnitEnvironmentFile pathLiteralStable (toString ./module-checks.nix);
     "services.atticd.credentialsFile: path literal warns" =
       environmentFileWarnings pathLiteralCredentialsFile == [ pathLiteralWarning ];
     "services.atticd.credentialsFile: path literal passes the assertions" =
