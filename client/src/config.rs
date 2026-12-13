@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, Permissions, read_to_string};
 use std::io::{ErrorKind, Write};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -179,9 +179,6 @@ type ResolvedCache<'a> = (&'a ServerName, &'a ServerConfig, &'a CacheName);
 /// A resolved server: its name and configuration.
 type ResolvedServer<'a> = (&'a ServerName, &'a ServerConfig);
 
-/// Wrapper that automatically saves the config once dropped.
-pub struct ConfigWriteGuard<'a>(&'a mut Config);
-
 impl Config {
     /// Loads the configuration from the system.
     ///
@@ -290,9 +287,10 @@ impl Config {
         }
     }
 
-    /// Returns a mutable reference to the configuration.
-    pub fn as_mut(&mut self) -> ConfigWriteGuard<'_> {
-        ConfigWriteGuard(self)
+    /// Returns a mutable reference to the configuration. Changes are written
+    /// to the system only by [`Config::save`].
+    pub fn as_mut(&mut self) -> &mut ConfigData {
+        &mut self.data
     }
 
     /// Saves the configuration back to the system, if possible.
@@ -429,28 +427,6 @@ impl ConfigData {
             .get(name)
             .ok_or_else(|| anyhow!("Server \"{}\" does not exist", name.as_str()))?;
         Ok((name, config))
-    }
-}
-
-impl<'a> Deref for ConfigWriteGuard<'a> {
-    type Target = ConfigData;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.data
-    }
-}
-
-impl<'a> DerefMut for ConfigWriteGuard<'a> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0.data
-    }
-}
-
-impl<'a> Drop for ConfigWriteGuard<'a> {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.save() {
-            tracing::error!("Could not save modified configuration: {}", e);
-        }
     }
 }
 
@@ -861,6 +837,7 @@ mod tests {
                 }),
             },
         );
+        config.save().unwrap();
 
         // The token is a secret: the file is readable by its owner only.
         assert_eq!(0o600, mode(&path));
@@ -901,6 +878,7 @@ mod tests {
             config.default_server.as_deref().map_or("-", |s| s.as_str())
         );
         config.as_mut().default_server = Some("saved".parse().unwrap());
+        config.save().unwrap();
     }
 
     /// Loads and saves the configuration in a child process with `HOME` set

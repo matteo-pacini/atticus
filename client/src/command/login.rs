@@ -128,7 +128,7 @@ fn run_with(
         (None, None) => None,
     };
 
-    let mut config_m = config.as_mut();
+    let config_m = config.as_mut();
 
     if let Some(server) = config_m.servers.get_mut(&sub.name) {
         eprintln!("✍️ Overwriting server \"{}\"", sub.name.as_str());
@@ -154,7 +154,9 @@ fn run_with(
         config_m.default_server = Some(sub.name.to_owned());
     }
 
-    Ok(())
+    config
+        .save()
+        .context("Could not save the modified configuration")
 }
 
 /// Reads a token from standard input, without surrounding whitespace.
