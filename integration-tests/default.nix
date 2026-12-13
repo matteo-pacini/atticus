@@ -45,7 +45,21 @@ let
       ];
     };
   }) (lib.filter included (lib.cartesianProduct matrix)));
+
+  encryptedTests = builtins.listToAttrs (map (database: {
+    name = "basic-${database}-local-encrypted";
+    value = runTest {
+      imports = [
+        ./basic
+        {
+          inherit database;
+          storage = "local";
+          cacheKeyEncryption = true;
+        }
+      ];
+    };
+  }) [ "sqlite" "postgres" ]);
 in {
   otel = runTest ./otel;
   https = runTest ./https;
-} // basicTests
+} // basicTests // encryptedTests

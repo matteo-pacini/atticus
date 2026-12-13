@@ -51,7 +51,7 @@ let
       --collect \
       --service-type=exec \
       ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") cfg.adminUnitProperties} \
-      --property=Environment=ATTICUSADM_PWD=$(pwd) \
+      --setenv=ATTICUSADM_PWD="$(pwd)" \
       --working-directory / \
       -- \
       ${atticadmShim} "$@"
@@ -61,6 +61,12 @@ let
     >&2 echo "warning: atticd-atticadm is deprecated and will be removed in a future version; use atticusd-atticusadm instead"
     exec ${atticadmWrapper}/bin/atticusd-atticusadm "$@"
   '';
+
+  # Names the server looks up in $CREDENTIALS_DIRECTORY: CREDENTIAL_CURRENT and
+  # CREDENTIAL_PREVIOUS_PREFIX in server/src/cache_keyring/load.rs.
+  cacheKekCredentials =
+    lib.optional (cfg.cacheKekFile != null) "atticus-cache-kek:${cfg.cacheKekFile}"
+    ++ lib.imap0 (i: path: "atticus-cache-kek-previous-${toString i}:${path}") cfg.previousCacheKekFiles;
 
   # Must match StateDirectory.
   inStateDirectory = path: path == "/var/lib/atticd" || lib.hasPrefix "/var/lib/atticd/" path;
@@ -96,6 +102,9 @@ let
     # toString, not the path itself: nixpkgs renders a path value in a unit by
     # interpolating it, which copies the secret file into the Nix store.
     EnvironmentFile = toString cfg.environmentFile;
+  }
+  // lib.optionalAttrs (cacheKekCredentials != [ ]) {
+    LoadCredential = cacheKekCredentials;
   };
 
   unitProperties = lib.concatLists (
@@ -127,14 +136,26 @@ let
   hasLocalPostgresDB =
     let
       url = cfg.settings.database.url or "";
+      # atticusd accepts both schemes.
+      hasPostgresScheme = lib.hasPrefix "postgresql://" url || lib.hasPrefix "postgres://" url;
+      queryParams = lib.splitString "&" (lib.last (lib.splitString "?" url));
+      hasQueryHost = lib.any (
+        param: lib.hasPrefix "host=" param || lib.hasPrefix "hostaddr=" param
+      ) queryParams;
+      # With no host in the authority, the query or PGHOST, the connection is local: a local
+      # socket, else localhost.
+      isHostless =
+        lib.hasPrefix "/" (lib.removePrefix "postgres://" (lib.removePrefix "postgresql://" url))
+        && !hasQueryHost;
       localStrings = [
         "localhost"
         "127.0.0.1"
+        "[::1]"
         "/run/postgresql"
       ];
       hasLocalStrings = lib.any (lib.flip lib.hasInfix url) localStrings;
     in
-    config.services.postgresql.enable && lib.hasPrefix "postgresql://" url && hasLocalStrings;
+    config.services.postgresql.enable && hasPostgresScheme && (isHostless || hasLocalStrings);
 in
 {
   imports =
@@ -189,6 +210,51 @@ in
         '';
         type = types.nullOr types.path;
         default = null;
+      };
+
+      cacheKekFile = lib.mkOption {
+        description = ''
+          Path to the file holding the current cache key encryption key
+          (KEK): 32 random bytes, base64-encoded, for example from
+          `openssl rand -base64 32`. atticusd encrypts the signing keys
+          of caches with it and decrypts them with it.
+
+          The file is passed to atticusd and to `atticusd-atticusadm` as
+          the systemd credential `atticus-cache-kek`, so it can be owned
+          by root with mode 0400, such as a secret from agenix or
+          sops-nix. It must not be in the Nix store.
+        '';
+        type = types.nullOr (types.pathWith { inStore = false; absolute = true; });
+        default = null;
+        example = "/run/agenix/atticus-cache-kek";
+      };
+
+      previousCacheKekFiles = lib.mkOption {
+        description = ''
+          Paths to files holding previous cache key encryption keys,
+          used only to decrypt. Keep a key here while stored signing
+          keys are still encrypted with it: during a key rotation, and
+          to turn encryption on or off.
+
+          Each file is passed as the systemd credential
+          `atticus-cache-kek-previous-<index>`.
+        '';
+        type = types.listOf (types.pathWith { inStore = false; absolute = true; });
+        default = [ ];
+        example = [ "/run/agenix/atticus-cache-kek-2026" ];
+      };
+
+      allowPlaintextKeys = lib.mkOption {
+        description = ''
+          Whether to keep the signing keys of caches unencrypted without
+          a warning. Sets `cache-key-encryption.allow-plaintext` in
+          `settings`, so it has no effect with `configFile`.
+
+          Without a cache key encryption key, atticusd stores signing keys
+          unencrypted and warns that a future version will refuse them.
+        '';
+        type = types.bool;
+        default = false;
       };
 
       user = lib.mkOption {
@@ -293,7 +359,13 @@ in
         '';
       }
       {
-        assertion = !lib.isStorePath cfg.environmentFile;
+        # The prefix check is for strings only: a path literal into a flake's own store copy is
+        # deprecated, and only warns.
+        assertion =
+          !(
+            lib.isStorePath cfg.environmentFile
+            || (lib.isString cfg.environmentFile && lib.hasPrefix "${builtins.storeDir}/" cfg.environmentFile)
+          );
         message = ''
           <option>services.atticusd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
@@ -304,7 +376,23 @@ in
 
     warnings =
       lib.optional (builtins.isPath cfg.environmentFile) "services.atticusd.environmentFile is a Nix path literal; this will be rejected in a future release. Use a quoted absolute path string instead. Inside a flake, a path literal points into the flake's copy in the world-readable Nix store."
-      ++ lib.optional (cfg.settings.storage ? credentials) "services.atticusd.settings.storage.credentials is set; this will be rejected in a future release. Secrets in settings land in the world-readable Nix store. Remove it and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in services.atticusd.environmentFile instead, or let the AWS SDK's default credential chain find them (for example an instance role).";
+      ++ lib.optional (cfg.settings.storage ? credentials) "services.atticusd.settings.storage.credentials is set; this will be rejected in a future release. Secrets in settings land in the world-readable Nix store. Remove it and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in services.atticusd.environmentFile instead, or let the AWS SDK's default credential chain find them (for example an instance role)."
+      ++ (
+        let
+          encryption = cfg.settings.cache-key-encryption or { };
+        in
+        lib.optional
+          (
+            cfg.cacheKekFile == null
+            && !cfg.allowPlaintextKeys
+            && !(encryption ? kek-file || encryption ? kek-base64)
+          )
+          ''
+            services.atticusd: the signing keys of caches are stored unencrypted in the database, and a future version of atticusd will refuse them.
+            To encrypt them, set services.atticusd.cacheKekFile to a file with a key from `openssl rand -base64 32`, then run `atticusd-atticusadm cache-keys encrypt`.
+            To keep them unencrypted and silence this warning, set services.atticusd.allowPlaintextKeys = true.
+          ''
+      );
 
     services.atticusd.adminUnitProperties = unitProperties;
 
@@ -312,6 +400,10 @@ in
       # Persisted state: changing these default paths orphans existing data
       # and starts the server on an empty database.
       database.url = lib.mkDefault "sqlite:///var/lib/atticd/server.db?mode=rwc";
+
+      cache-key-encryption = lib.mkIf cfg.allowPlaintextKeys {
+        allow-plaintext = true;
+      };
 
       # "storage" is internally tagged
       # if the user sets something the whole thing must be replaced

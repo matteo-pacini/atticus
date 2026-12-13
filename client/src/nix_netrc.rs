@@ -98,19 +98,13 @@ impl NixNetrc {
             .as_ref()
             .ok_or_else(|| anyhow!("Don't know how to save the netrc"))?;
 
-        // Replace the file a symlink points to, not the symlink. A dangling
-        // symlink is written through, which creates its target.
-        let target = match fs::canonicalize(path).await {
-            Ok(target) => target,
-            Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
-            Err(e) => return Err(e.into()),
-        };
+        let target = replacement_target(path).await?;
 
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir).await?;
         }
 
-        match write_replacing(&target, &self.text).await {
+        match write_replacing(&target, &self.text, FILE_MODE, false).await {
             Ok(()) => Ok(()),
             // The atomic replacement needs to create a file in the directory.
             // When only the file itself is writable, write it in place,
@@ -122,6 +116,7 @@ impl NixNetrc {
                     .open(&target)
                     .await?;
                 file.write_all(self.text.as_bytes()).await?;
+                file.flush().await?;
                 file.sync_all().await?;
                 Ok(())
             }
@@ -224,8 +219,37 @@ pub fn machine_name(url: &Url) -> Option<&str> {
     )
 }
 
+/// Returns the file that saving to `path` replaces: the file a symlink
+/// points to, not the symlink. A dangling symlink has no such file, so it is
+/// replaced itself.
+pub(crate) async fn replacement_target(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::canonicalize(path).await {
+        Ok(target) => Ok(target),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes `text` to a new file next to `path` and renames it over `path`.
-async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+///
+/// The new file gets the mode of the file at `path` if `keep_mode` is set
+/// and that file exists, or else `mode` less the umask.
+pub(crate) async fn write_replacing(
+    path: &Path,
+    text: &str,
+    mode: u32,
+    keep_mode: bool,
+) -> std::io::Result<()> {
+    let old_permissions = if keep_mode {
+        match fs::metadata(path).await {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let nanos = SystemTime::now()
@@ -234,15 +258,27 @@ async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
         .as_nanos();
     let temp = dir.join(format!(".{name}.atticus-{}-{nanos}", std::process::id()));
 
+    // Owner-only until it has the old mode, so no one else can open it and
+    // read what is written next.
+    let create_mode = if old_permissions.is_some() {
+        0o600
+    } else {
+        mode
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(FILE_MODE)
+        .mode(create_mode)
         .open(&temp)
         .await?;
 
     let result = async {
+        if let Some(permissions) = old_permissions {
+            file.set_permissions(permissions).await?;
+        }
         file.write_all(text.as_bytes()).await?;
+        // tokio reports a failed background write on flush, not on sync_all.
+        file.flush().await?;
         file.sync_all().await?;
         fs::rename(&temp, path).await
     }
@@ -404,6 +440,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::testing::child::{CHILD_ENV, is_child};
     use attic::netrc::NETRC_TOKEN_LIMIT;
 
     #[test]
@@ -748,6 +785,107 @@ mod tests {
             "machine a.example password new\n",
             std::fs::read_to_string(&target).unwrap()
         );
+    }
+
+    /// Saves a netrc at `ATTICUS_TEST_NETRC` in a child process that may not
+    /// grow any file, and checks that the save fails; does nothing in a
+    /// normal test run.
+    #[tokio::test]
+    async fn child_save_without_room() {
+        if !is_child("nix_netrc::tests::child_save_without_room") {
+            return;
+        }
+
+        let path = PathBuf::from(std::env::var_os("ATTICUS_TEST_NETRC").unwrap());
+        let mut netrc = NixNetrc::load(Some(path)).await.unwrap();
+        netrc
+            .add_token("b.example".to_string(), "tok".to_string(), false)
+            .unwrap();
+        assert!(
+            netrc.save().await.is_err(),
+            "the save should run out of room"
+        );
+    }
+
+    /// Runs `child_save_without_room` on the netrc at `path`.
+    fn save_without_room(path: &Path) {
+        // RLIMIT_FSIZE 0 makes every write that grows a file fail with EFBIG;
+        // SIGXFSZ is ignored so that it doesn't kill the child instead.
+        let test = "nix_netrc::tests::child_save_without_room";
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test)
+            .env("ATTICUS_TEST_NETRC", path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A save that fails part-way, as on a full disk or over quota, leaves
+    /// the netrc as it was.
+    #[test]
+    fn test_netrc_failed_save_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        let old = "machine a.example password old\n";
+        std::fs::write(&path, old).unwrap();
+
+        save_without_room(&path);
+
+        assert_eq!(old, std::fs::read_to_string(&path).unwrap());
+        // The temporary file is gone.
+        assert_eq!(1, std::fs::read_dir(dir.path()).unwrap().count());
+    }
+
+    /// A failed write in place, in a directory that can't take a new file,
+    /// is reported.
+    #[test]
+    fn test_netrc_failed_in_place_save_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        std::fs::write(&path, "machine a.example password old\n").unwrap();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o555)).unwrap();
+
+        // Permissions don't stop root: there is no read-only directory to test.
+        if std::fs::write(dir.path().join("probe"), "").is_ok() {
+            std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let result = std::panic::catch_unwind(|| save_without_room(&path));
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+    }
+
+    /// A dangling symlink is replaced by a regular file; its target is not
+    /// created.
+    #[tokio::test]
+    async fn test_netrc_save_through_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing");
+        let link = dir.path().join("netrc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut netrc = NixNetrc {
+            path: Some(link.clone()),
+            text: String::new(),
+        };
+        netrc
+            .add_token("a.example".to_string(), "tok".to_string(), false)
+            .unwrap();
+        netrc.save().await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(netrc.text, std::fs::read_to_string(&link).unwrap());
+        assert!(!target.exists());
     }
 
     /// When the netrc's directory can't take a new file but the netrc is
