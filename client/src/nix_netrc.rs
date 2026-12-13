@@ -122,6 +122,7 @@ impl NixNetrc {
                     .open(&target)
                     .await?;
                 file.write_all(self.text.as_bytes()).await?;
+                file.flush().await?;
                 file.sync_all().await?;
                 Ok(())
             }
@@ -243,6 +244,8 @@ async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
 
     let result = async {
         file.write_all(text.as_bytes()).await?;
+        // tokio reports a failed background write on flush, not on sync_all.
+        file.flush().await?;
         file.sync_all().await?;
         fs::rename(&temp, path).await
     }
@@ -404,6 +407,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::testing::child::{CHILD_ENV, is_child};
     use attic::netrc::NETRC_TOKEN_LIMIT;
 
     #[test]
@@ -748,6 +752,84 @@ mod tests {
             "machine a.example password new\n",
             std::fs::read_to_string(&target).unwrap()
         );
+    }
+
+    /// Saves a netrc at `ATTICUS_TEST_NETRC` in a child process that may not
+    /// grow any file, and checks that the save fails; does nothing in a
+    /// normal test run.
+    #[tokio::test]
+    async fn child_save_without_room() {
+        if !is_child("nix_netrc::tests::child_save_without_room") {
+            return;
+        }
+
+        let path = PathBuf::from(std::env::var_os("ATTICUS_TEST_NETRC").unwrap());
+        let mut netrc = NixNetrc::load(Some(path)).await.unwrap();
+        netrc
+            .add_token("b.example".to_string(), "tok".to_string(), false)
+            .unwrap();
+        assert!(
+            netrc.save().await.is_err(),
+            "the save should run out of room"
+        );
+    }
+
+    /// Runs `child_save_without_room` on the netrc at `path`.
+    fn save_without_room(path: &Path) {
+        // RLIMIT_FSIZE 0 makes every write that grows a file fail with EFBIG;
+        // SIGXFSZ is ignored so that it doesn't kill the child instead.
+        let test = "nix_netrc::tests::child_save_without_room";
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test)
+            .env("ATTICUS_TEST_NETRC", path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A save that fails part-way, as on a full disk or over quota, leaves
+    /// the netrc as it was.
+    #[test]
+    fn test_netrc_failed_save_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        let old = "machine a.example password old\n";
+        std::fs::write(&path, old).unwrap();
+
+        save_without_room(&path);
+
+        assert_eq!(old, std::fs::read_to_string(&path).unwrap());
+        // The temporary file is gone.
+        assert_eq!(1, std::fs::read_dir(dir.path()).unwrap().count());
+    }
+
+    /// A failed write in place, in a directory that can't take a new file,
+    /// is reported.
+    #[test]
+    fn test_netrc_failed_in_place_save_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        std::fs::write(&path, "machine a.example password old\n").unwrap();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o555)).unwrap();
+
+        // Permissions don't stop root: there is no read-only directory to test.
+        if std::fs::write(dir.path().join("probe"), "").is_ok() {
+            std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let result = std::panic::catch_unwind(|| save_without_room(&path));
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
     }
 
     /// A dangling symlink is replaced by a regular file; its target is not
