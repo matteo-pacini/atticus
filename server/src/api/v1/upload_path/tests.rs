@@ -1148,3 +1148,19 @@ async fn failed_heartbeat_is_logged_and_retried() {
         "{output}"
     );
 }
+
+/// Upload info whose store path is in another store directory than the
+/// cache's is refused: Nix rejects a narinfo for a path outside its store,
+/// and the object could never be pinned.
+#[tokio::test]
+async fn test_rejects_store_path_outside_cache_store_dir() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let nar = b"contents".to_vec();
+    let mut info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+    info.store_path = format!("/tmp/evil/{STORE_PATH_HASH}-test");
+
+    let (status, response) = put(&server, &info, &nar).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(count::<Object>(&server).await, 0);
+}

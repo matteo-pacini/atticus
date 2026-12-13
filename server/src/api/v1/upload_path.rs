@@ -205,7 +205,7 @@ pub(crate) async fn upload_path(
         })
         .await?;
 
-    validate_upload_info(&upload_info)?;
+    validate_upload_info(&upload_info, &cache.store_dir)?;
 
     let username = req_state.auth.username().map(str::to_string);
 
@@ -243,9 +243,9 @@ pub(crate) async fn upload_path(
 ///
 /// The narinfo format is line-based and `References` is space-delimited, so
 /// control characters in any served field, or whitespace in a reference,
-/// would add or split fields. The store path must be `<store dir>/<hash>-…`
-/// with the hash matching `store_path_hash`.
-fn validate_upload_info(info: &UploadPathNarInfo) -> ServerResult<()> {
+/// would add or split fields. The store path must be `<store_dir>/<hash>-…`,
+/// in the cache's `store_dir`, with the hash matching `store_path_hash`.
+fn validate_upload_info(info: &UploadPathNarInfo, store_dir: &str) -> ServerResult<()> {
     let invalid = |reason: String| -> ServerError {
         ErrorKind::RequestError(anyhow!("Invalid upload info: {}", reason)).into()
     };
@@ -272,18 +272,17 @@ fn validate_upload_info(info: &UploadPathNarInfo) -> ServerResult<()> {
     }
 
     let store_path = Path::new(&info.store_path);
-    let has_store_dir = store_path
-        .parent()
-        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    let in_store_dir = store_path.parent() == Some(Path::new(store_dir));
     let hash_matches = store_path
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(info.store_path_hash.as_str()))
         .is_some_and(|rest| rest.starts_with('-'));
-    if !has_store_dir || !hash_matches {
+    if !in_store_dir || !hash_matches {
         return Err(invalid(format!(
-            "store_path {:?} is not a path in a store directory with hash {}",
+            "store_path {:?} is not a path in {} with hash {}",
             info.store_path,
+            store_dir,
             info.store_path_hash.as_str()
         )));
     }
