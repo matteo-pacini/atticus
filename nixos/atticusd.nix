@@ -51,7 +51,7 @@ let
       --collect \
       --service-type=exec \
       ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "--property=${p}") cfg.adminUnitProperties} \
-      --property=Environment=ATTICUSADM_PWD=$(pwd) \
+      --setenv=ATTICUSADM_PWD="$(pwd)" \
       --working-directory / \
       -- \
       ${atticadmShim} "$@"
