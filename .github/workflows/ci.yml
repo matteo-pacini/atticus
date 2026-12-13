@@ -34,6 +34,7 @@ jobs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       darwin: ${{ steps.classify.outputs.darwin }}
       deps: ${{ steps.classify.outputs.deps }}
+      infra: ${{ steps.classify.outputs.infra }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -44,10 +45,12 @@ jobs:
       # only if a pull request changes none of the paths that can break
       # macOS alone: the C++ bindings, attic/build.rs, the Nix packaging and
       # .github. deps=false only if no changed file in a pull request is a
-      # Cargo.lock, a Cargo.toml (any depth) or deny.toml. A push, any error
-      # or an empty list gives docs_only=false, darwin=true and deps=true,
-      # and the step still succeeds: each of these answers only runs more
-      # jobs.
+      # Cargo.lock, a Cargo.toml (any depth) or deny.toml. infra=false only
+      # if no changed file in a pull request is under infra/, nixos/ or
+      # flake/, or is flake.nix, flake.lock, crane.nix or this workflow. A push, any error
+      # or an empty list gives docs_only=false, darwin=true, deps=true and
+      # infra=true, and the step still succeeds: each of these answers only
+      # runs more jobs.
       - name: Classify the change
         id: classify
         shell: bash
@@ -109,17 +112,31 @@ jobs:
             done <"$list"
             return 1
           }
+          # Succeeds if an infra input changed, or if the list is empty.
+          touches_infra() {
+            [ -s "$list" ] || return 0
+            while IFS= read -r -d '' f; do
+              case "$f" in
+                infra/* | nixos/* | flake.nix | flake.lock | flake/* | crane.nix | .github/workflows/ci.yml)
+                  printf 'infra  %q\n' "$f"; return 0 ;;
+              esac
+            done <"$list"
+            return 1
+          }
           docs_only=false
           darwin=true
           deps=true
+          infra=true
           if list_changes; then
             if classify_docs; then docs_only=true; fi
             if classify_darwin; then darwin=false; fi
             if ! touches_deps; then deps=false; fi
+            if ! touches_infra; then infra=false; fi
           fi
           echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
           echo "darwin=$darwin" | tee -a "$GITHUB_OUTPUT"
           echo "deps=$deps" | tee -a "$GITHUB_OUTPUT"
+          echo "infra=$infra" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: lint
@@ -591,13 +608,51 @@ jobs:
           path: ~/.cargo/advisory-dbs
           key: ${{ steps.advisory-db.outputs.cache-primary-key }}
 
+  # Runs in both modes, only when changes saw an infra input change and the
+  # change is not docs-only. Static checks only: nothing here has
+  # credentials, and nothing plans or applies.
+  infra:
+    name: infra
+    needs: changes
+    # != 'false', not == 'true': a missing output must run the check.
+    if: needs.changes.outputs.infra != 'false' && needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          hatchet-protocol: holster
+      - name: Realise the infra shell
+        run: nix develop ..#infra -c true
+      - name: tofu fmt
+        run: nix develop ..#infra -c tofu fmt -check -recursive
+      # -backend=false: no state, no credentials. Providers come from the
+      # registry, pinned by .terraform.lock.hcl.
+      - name: tofu validate
+        run: nix develop ..#infra -c sh -c 'tofu init -backend=false -input=false && tofu validate'
+      # The bundled terraform ruleset needs no `tflint --init`.
+      - name: tflint
+        run: nix develop ..#infra -c tflint --format compact
+      - name: Encrypted files are post-quantum
+        run: nix develop ..#infra -c ./check-secrets.sh
+      # Evaluation only: building the aarch64-linux system would need its
+      # secrets, and an aarch64 builder.
+      - name: Evaluate the cache host
+        run: nix eval --raw ..#nixosConfigurations.cache.config.system.build.toplevel.drvPath
+
   # The only required status check is "ci-ok". A DRAFT run names this job
   # "ci-draft" so that it never leaves a green "ci-ok" on a head SHA that a
   # later ready_for_review run (same SHA) has yet to validate in full.
   aggregate:
     name: ${{ (github.event_name == 'push' || !github.event.pull_request.draft) && 'ci-ok' || 'ci-draft' }}
     if: always()
-    needs: [changes, lint, rust, build-x86_64-linux, build, unit-tests, vm-tests, vm-draft, deny]
+    needs: [changes, lint, rust, build-x86_64-linux, build, unit-tests, vm-tests, vm-draft, deny, infra]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -607,6 +662,7 @@ jobs:
           FULL: ${{ github.event_name == 'push' || !github.event.pull_request.draft }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           DEPS: ${{ needs.changes.outputs.deps }}
+          INFRA: ${{ needs.changes.outputs.infra }}
           R_CHANGES: ${{ needs.changes.result }}
           R_LINT: ${{ needs.lint.result }}
           R_RUST: ${{ needs.rust.result }}
@@ -616,6 +672,7 @@ jobs:
           R_VM_TESTS: ${{ needs.vm-tests.result }}
           R_VM_DRAFT: ${{ needs.vm-draft.result }}
           R_DENY: ${{ needs.deny.result }}
+          R_INFRA: ${{ needs.infra.result }}
         run: |
           set -u
           fail=0
@@ -625,6 +682,10 @@ jobs:
           # deny may be skipped only when changes said deps=false.
           deny=success
           if [ "${DEPS:-}" = false ]; then deny=skipped; fi
+          # infra may be skipped only when changes said infra=false or
+          # docs_only=true.
+          infra=success
+          if [ "${INFRA:-}" = false ] || [ "${DOCS_ONLY:-}" = true ]; then infra=skipped; fi
           row() { printf '%-20s %-18s %-10s %s\n' "$@"; }
           expect() {
             local job=$1 allowed=$2 actual=$3 verdict=FAIL alt
@@ -640,13 +701,14 @@ jobs:
             false) mode=DRAFT ;;
             *) mode="unknown (${FULL:-<empty>})"; fail=1 ;;
           esac
-          echo "mode=$mode docs_only=${DOCS_ONLY:-<empty>} deps=${DEPS:-<empty>}"
+          echo "mode=$mode docs_only=${DOCS_ONLY:-<empty>} deps=${DEPS:-<empty>} infra=${INFRA:-<empty>}"
           row job expected actual verdict
           expect changes success "${R_CHANGES:-}"
           expect lint success "${R_LINT:-}"
           expect rust "$gated" "${R_RUST:-}"
           expect build-x86_64-linux "$gated" "${R_BUILD_X86_64_LINUX:-}"
           expect deny "$deny" "${R_DENY:-}"
+          expect infra "$infra" "${R_INFRA:-}"
           case "$mode" in
             FULL)
               expect build "$gated" "${R_BUILD:-}"

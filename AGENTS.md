@@ -38,6 +38,16 @@ built and packaged with Nix (a plain flake + crane).
 Other directories:
 
 - `integration-tests/`: NixOS VM tests.
+- `infra/`: the public cache's deployment. OpenTofu for the server, DNS and R2
+  buckets, applied by hand from the maintainer's machine only; the host's NixOS
+  system, `nixosConfigurations.cache`: the host-independent module in
+  `infra/nixos/module/` on the Hetzner host in `infra/nixos/hetzner/` (the
+  flake inputs `agenix` and `disko` exist for it); its agenix secrets in
+  `infra/secrets/`,
+  with recipients in `infra/recipients.nix` and `infra/agenix-rules.nix`
+  (post-quantum `age1pq1…` recipients only). CI only checks and evaluates it.
+  Its tools are in a separate dev shell, `nix develop .#infra`; the default
+  shell has none of them. `infra/README.md` is the operator runbook.
 - `nixos/atticusd.nix`: the NixOS module (`nixos/atticd.nix` is a deprecated shim that imports it).
 - Docs: the GitHub wiki, not the repo (see **User docs**).
 - `flake/` and `crane.nix`: Nix packaging.
@@ -83,12 +93,18 @@ Slower checks, for changes that warrant them:
 - NixOS VM tests: `nix build -L .#checks.x86_64-linux.basic-sqlite-local`.
   - The other variants are `basic-{sqlite,postgres}-{local,garage,gcs,azure}`,
     `basic-sqlite-versitygw` (nixpkgs only), `https`, `otel` and
-    `module-aliases`, plus `stable-*` built from nixpkgs-stable.
+    `module-aliases`, `cache-host` (the public cache's host, `infra/nixos/`),
+    plus `stable-*` built from nixpkgs-stable.
   - They need Linux with KVM.
   - Run them when changing server API handlers, the database, storage, GC,
     `client` push/pull, or `nixos/atticusd.nix`. Unit tests cover these areas
     in-process, but only the VM tests exercise PostgreSQL, S3 (garage,
     versitygw), real Nix substitution and multi-process deployments.
+- If you touched `infra/`, run from it:
+  `nix develop ..#infra -c sh -c 'tofu fmt -check -recursive && tofu init -backend=false && tofu validate && tflint && ./check-secrets.sh'`
+  and `nix eval --raw ..#nixosConfigurations.cache.config.system.build.toplevel.drvPath`.
+  For the host's Caddy, agenix or backup modules, also run the VM test
+  `cache-host`. Never `plan` or `apply` without being asked.
 
 ## CI
 
@@ -127,7 +143,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 
 | Job | Runs | Draft | Full |
 |---|---|---|---|
-| `changes` | docs-only, macOS-path and dependency-change detection | yes | yes |
+| `changes` | docs-only, macOS-path, dependency-change and infra-change detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes, unless docs-only | yes, unless docs-only |
 | `build (x86_64-linux)` | the packages | yes, unless docs-only | yes, unless docs-only |
@@ -139,6 +155,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `vm-draft (basic-sqlite-local)` | one VM test | yes, unless docs-only | no |
 | `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
+| `infra` | in the `infra` dev shell: `tofu fmt -check`, `tofu init -backend=false` + `tofu validate`, `tflint`, `check-secrets.sh` (every `infra/secrets/*.age` is post-quantum); then evaluates `nixosConfigurations.cache` (no build) | yes, if infra inputs changed, unless docs-only | yes, if infra inputs changed, unless docs-only |
 
 | System | Coverage |
 |---|---|
@@ -153,9 +170,14 @@ The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
 succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,
 `unit-tests` and `vm-tests` succeeded (or were skipped because the change is
 docs-only), `deny` succeeded (or was skipped because no dependency file
-changed), and `vm-draft` was skipped. `ci-draft` mirrors this for the draft
-set. Any other result fails it, including a matrix cell that was cancelled or
-never got a runner. The macOS jobs are not in either aggregate.
+changed), `infra` succeeded (or was skipped because no infra input changed or
+the change is docs-only), and `vm-draft` was skipped. `ci-draft` mirrors this
+for the draft set. Any other result fails it, including a matrix cell that was
+cancelled or never got a runner. The macOS jobs are not in either aggregate.
+
+Infra inputs are `infra/`, `nixos/`, `flake/`, `flake.nix`, `flake.lock`,
+`crane.nix` and `ci.yml`; detection fails safe to running the `infra` job. An infra-only
+pull request still runs the full Rust, build, unit and VM set.
 
 Every Nix job sets up Nix with `.github/actions/setup-nix`: nothing-but-nix
 frees disk for `/nix`, then nix-quick-install-action installs single-user Nix,
@@ -378,6 +400,9 @@ the same style, and the issue is updated from it after merge.
     with `atticusd --mode check-config` at build time.
 - **Shared API types.** Types in `attic/src/api/` are used by both client and
   server.
+- **The one in-repo docs file.** `infra/README.md`, the operator runbook for
+  the cache infrastructure, is the only documentation kept in the repo, by the
+  maintainer's decision. Keep it in step with `infra/`.
 - **User docs.** User and admin documentation lives in the GitHub wiki
   (https://github.com/matteo-pacini/atticus/wiki), not in the repo. Do not add
   docs files to the repo, and never edit the wiki from a PR. A PR that changes
