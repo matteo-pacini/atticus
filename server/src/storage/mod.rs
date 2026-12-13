@@ -9,8 +9,9 @@ mod s3;
 mod tests;
 
 use enum_dispatch::enum_dispatch;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use tokio::io::AsyncRead;
+use url::Url;
 
 use crate::error::ServerResult;
 
@@ -18,6 +19,29 @@ pub(crate) use self::azure::{AzureBackend, AzureRemoteFile, AzureStorageConfig};
 pub(crate) use self::gcs::{GcsBackend, GcsRemoteFile, GcsStorageConfig};
 pub(crate) use self::local::{LocalBackend, LocalRemoteFile, LocalStorageConfig};
 pub(crate) use self::s3::{S3Backend, S3RemoteFile, S3StorageConfig};
+
+/// Deserializes an optional endpoint URL, refusing one that does not parse or
+/// that has a username or password.
+///
+/// The SDKs copy the endpoint into the download URLs that clients are
+/// redirected to, so credentials in it would reach every client.
+fn deserialize_endpoint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    use de::Error;
+
+    let Some(endpoint) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let url = Url::parse(&endpoint).map_err(|e| Error::custom(format!("invalid endpoint: {e}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::custom(
+            "the endpoint must not contain a username or password",
+        ));
+    }
+    Ok(Some(endpoint))
+}
 
 /// Reference to a location where a NAR is stored.
 ///

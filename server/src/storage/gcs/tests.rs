@@ -223,6 +223,27 @@ async fn signed_url_uses_the_endpoint() {
     );
 }
 
+/// An endpoint with a username or password is refused when the configuration is
+/// loaded: the SDK copies it into the signed URLs that the server redirects every
+/// downloading client to.
+#[test]
+fn endpoint_with_userinfo_is_rejected() {
+    for endpoint in [
+        "http://proxyuser:proxysecret@127.0.0.1:4443",
+        "http://proxyuser@127.0.0.1:4443",
+    ] {
+        let err = toml::from_str::<GcsStorageConfig>(&format!(
+            r#"
+            bucket = "configured-bucket"
+            endpoint = "{endpoint}"
+            "#
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("username or password"), "{err}");
+    }
+}
+
 /// A signer whose every signature fails, as when the account lacks `signBlob`.
 #[derive(Debug)]
 struct FailingSigner;

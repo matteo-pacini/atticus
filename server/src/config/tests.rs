@@ -2491,3 +2491,23 @@ fn test_invalid_chunk_sizes_are_rejected() {
     assert!(disabled.contains("nar-size-threshold = 0"));
     load_config_from_str(&disabled).unwrap();
 }
+
+/// An S3 or GCS endpoint with a username or password is refused when the
+/// configuration is loaded, so that `--mode check-config` catches it.
+#[test]
+fn test_storage_endpoint_with_userinfo_is_rejected() {
+    let cases = [
+        (S3_STORAGE, "http://127.0.0.1:9000"),
+        (GCS_STORAGE, "endpoint = \"http://127.0.0.1\""),
+    ];
+    for (storage, endpoint) in cases {
+        assert!(
+            storage.contains(endpoint),
+            "{endpoint:?} is not in {storage}"
+        );
+        let with_userinfo = endpoint.replacen("http://", "http://user:secret@", 1);
+        let toml = config_with_storage(&storage.replacen(endpoint, &with_userinfo, 1));
+        let err = format!("{:#}", load_config_from_str(&toml).unwrap_err());
+        assert!(err.contains("username or password"), "{err}");
+    }
+}
