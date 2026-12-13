@@ -4,6 +4,7 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::EntityTrait;
 
 use super::{Signing, TestServer, TokenSpec};
+use crate::access::SigningKey;
 use crate::config::{CompressionType, JWTSigningConfig};
 use crate::database::AtticDatabase;
 use crate::database::entity::cache::Entity as Cache;
@@ -40,8 +41,8 @@ async fn overlay_merges_into_base_config() {
     assert_eq!(config.compression.r#type, CompressionType::Xz);
     assert_eq!(config.jwt.token_bound_issuer.as_deref(), Some("issuer"));
     assert!(matches!(
-        config.jwt.signing_config,
-        JWTSigningConfig::HS256SignAndVerify(_)
+        config.jwt.signing_config(),
+        JWTSigningConfig::SignAndVerify(SigningKey::Hs256(_))
     ));
 }
 
@@ -75,8 +76,13 @@ async fn default_token_carries_bound_claims() {
 }
 
 #[tokio::test]
-async fn rs256_signing_modes_accept_harness_tokens() {
-    for signing in [Signing::Rs256, Signing::Rs256VerifyOnly] {
+async fn signing_modes_accept_harness_tokens() {
+    for signing in [
+        Signing::Rs256,
+        Signing::Rs256VerifyOnly,
+        Signing::MlDsa44,
+        Signing::MlDsa44VerifyOnly,
+    ] {
         let server = TestServer::builder().signing(signing).build().await;
         server.create_cache("demo", false).await;
         let token = server.token("demo", |p| p.pull = true);

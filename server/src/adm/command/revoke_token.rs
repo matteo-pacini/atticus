@@ -120,10 +120,13 @@ pub async fn run(config: Config, opts: Opts) -> Result<()> {
     let given_token = match &args.token {
         Some(token) => {
             let jwt = read_jwt(token, std::io::stdin())?;
-            let verifier = config.jwt.signing_config.verifier();
+            let verifier = config
+                .jwt
+                .verifier()
+                .ok_or_else(|| anyhow!("No JWT key is configured to verify the token"))?;
             match token_revocation(
                 &jwt,
-                &verifier,
+                verifier,
                 &config.jwt.token_bound_issuer,
                 &config.jwt.token_bound_audiences,
             )? {

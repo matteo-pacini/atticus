@@ -24,7 +24,6 @@ let
       ''
         cat $configFile
 
-        export ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64="YXR0aWN1cy1jaGVjay1jb25maWctZHVtbXkta2V5ISE="
         # PostgreSQL, not SQLite: a configFile that takes its URL from the environment may set
         # database.max-connections above 1, which only SQLite rejects.
         export ATTICUS_SERVER_DATABASE_URL="postgresql://check-config"
@@ -118,6 +117,13 @@ let
     "useFlakeCompatOverlay"
   ];
 
+  # A verify-only server needs no secret: its public key can be in settings.
+  hasPublicKeyInSettings =
+    let
+      signing = cfg.settings.jwt.signing or { };
+    in
+    signing ? "token-pubkey-base64" || signing ? "token-rs256-pubkey-base64";
+
   hasLocalPostgresDB =
     let
       url = cfg.settings.database.url or "";
@@ -153,16 +159,25 @@ in
 
       environmentFile = lib.mkOption {
         description = ''
-          Path to an EnvironmentFile containing the JWT signing key, as one of
-          these environment variables:
+          Path to an EnvironmentFile containing the JWT signing key, as
+          `ATTICUS_SERVER_TOKEN_ALGORITHM` (`hs256`, `ml-dsa-44`, or the deprecated
+          `rs256`) plus `ATTICUS_SERVER_TOKEN_SECRET_BASE64`, the base64-encoded
+          key, or, for a server that only verifies tokens (`ml-dsa-44` or
+          `rs256`), `ATTICUS_SERVER_TOKEN_PUBKEY_BASE64`, the base64-encoded
+          public key. Each can instead be set in `settings.jwt.signing`, as
+          `token-algorithm`, `token-secret-base64` and `token-pubkey-base64`,
+          where a value takes precedence. A public key is no secret, so a
+          verify-only server with its public key in settings needs no
+          environmentFile for it.
+
+          The older variables still work, but not together with the ones above:
 
           - ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64 (recommended): The base64-encoded
             HS256 JWT secret, at least 32 random bytes. Generate it with
             `openssl rand -base64 32`.
-          - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
-            RS256 JWT secret. Generate it with `openssl genrsa -traditional 4096 | base64 -w0`.
-            Use RS256 only if a separate party must verify tokens without being able to
-            mint them.
+          - ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 (deprecated): The base64-encoded RSA
+            PEM of the RS256 JWT secret. RS256 prints a warning at startup and will be
+            refused in a future version; switch to `ml-dsa-44` or `hs256`.
 
           With S3 storage, also put the S3 keys here, as `AWS_ACCESS_KEY_ID`
           and `AWS_SECRET_ACCESS_KEY`, rather than in
@@ -261,20 +276,20 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.environmentFile != null;
+        assertion = cfg.environmentFile != null || hasPublicKeyInSettings;
         message = ''
           <option>services.atticusd.environmentFile</option> is not set.
 
           Run `openssl rand -base64 32` and create a file with the following contents:
 
-          ATTICUS_SERVER_TOKEN_HS256_SECRET_BASE64="output from command"
-
-          To use RS256 instead, which only makes sense if a separate party must verify
-          tokens without being able to mint them, run
-          `openssl genrsa -traditional 4096 | base64 -w0` and set
-          ATTICUS_SERVER_TOKEN_RS256_SECRET_BASE64 instead.
+          ATTICUS_SERVER_TOKEN_ALGORITHM=hs256
+          ATTICUS_SERVER_TOKEN_SECRET_BASE64="output from command"
 
           Then, set `services.atticusd.environmentFile` to the quoted absolute path of the file.
+
+          A server that only verifies tokens needs no secret: set
+          `services.atticusd.settings.jwt.signing.token-algorithm` to "ml-dsa-44" and
+          `token-pubkey-base64` to the base64 of its public key instead.
         '';
       }
       {

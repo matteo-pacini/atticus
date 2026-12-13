@@ -73,8 +73,11 @@ async fn main() -> Result<()> {
     let _telemetry = init_logging(opts.tokio_console)?;
     dump_version();
 
-    let config =
-        config::load_config(opts.config.as_deref(), opts.mode == ServerMode::Monolithic).await?;
+    let config = if opts.mode == ServerMode::CheckConfig {
+        config::check_config(opts.config.as_deref()).await?
+    } else {
+        config::load_config(opts.config.as_deref(), opts.mode == ServerMode::Monolithic).await?
+    };
 
     match opts.mode {
         ServerMode::Monolithic => {
