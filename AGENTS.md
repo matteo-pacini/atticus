@@ -230,23 +230,37 @@ scheduled workflows after 60 days without repository activity.
 ## Releases
 
 Only the maintainer cuts a release, by pushing a `v<YYYY>.<MM>.<DD>` tag on
-a commit on `main`. Agents never create tags or releases.
+a commit on `main`. A tag ruleset restricts creating, moving and deleting
+`v*` tags to repository admins. Agents never create tags or releases.
 
 `.github/workflows/release.yml` runs on the tag push. It refuses to go on
 unless `.github/release-notes/<tag>.md` exists and is non-empty at the tagged
-commit, the commit is on `main`, and no release for the tag exists. It then
-builds the static client and server on x86_64-linux and aarch64-linux, checks
-them with `.ci/check-static.sh`, packages each system with
-`.ci/release-package.sh` into `atticus-<tag>-<system>.tar.gz` (`atticus`,
-`atticusd`, `atticusadm` and `LICENSE`), writes `SHA256SUMS` with
-`.ci/release-checksums.sh`, attests each tarball's build provenance (Sigstore,
-`gh attestation verify`), and publishes the release with the notes file as
-its body. It uses only `GITHUB_TOKEN`, and only the release job can write.
+commit, the commit is on `main`, and no release or draft for the tag exists.
+It then builds the static client and server on x86_64-linux and
+aarch64-linux, checks them with `.ci/check-static.sh`, packages each system
+with `.ci/release-package.sh` into `atticus-<tag>-<system>.tar.gz`
+(`atticus`, `atticusd`, `atticusadm` and `LICENSE`), writes `SHA256SUMS`
+with `.ci/release-checksums.sh` and attests each tarball's build provenance
+(Sigstore, `gh attestation verify`). Last, it creates a draft release with
+the notes file as its body and every asset attached, checks the assets
+(`.ci/release-verify-assets.sh`) and that the tag has not moved, publishes the
+draft, and checks again. It uses only `GITHUB_TOKEN`, and only the release
+job can write.
+
+Releases are immutable (a repository setting): publishing locks the tag and
+the assets, though the title and notes stay editable. A published release
+can be deleted, but its tag name can never be used again. A run that fails
+before publishing leaves at most a draft. Delete it with
+`gh release delete <tag>` (never `--cleanup-tag`) and re-run the workflow. A
+mistake found after publishing costs the tag: fix it on `main` and tag a new
+version.
 
 A manual run (`workflow_dispatch`, with a `tag` input) is a dry run: it does
-all of that on the selected ref except creating the release, and uploads the
-tarballs and `SHA256SUMS` as one workflow artifact instead. To dry-run
-locally, run `.ci/release-package.sh <tag> x86_64-linux <dir>`, then
+everything up to the release on the selected ref, and uploads the tarballs and
+`SHA256SUMS` as one workflow artifact instead. It is read-only, so the
+draft, publish and attestation steps run only on the real tag push. Run a
+dry run on `main` before tagging. To dry-run the packaging locally, run
+`.ci/release-package.sh <tag> x86_64-linux <dir>`, then
 `.ci/release-checksums.sh <dir> <tag> x86_64-linux`.
 
 ## Pull requests
