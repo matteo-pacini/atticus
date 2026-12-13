@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use xdg::BaseDirectories;
 
 use crate::cache::{CacheName, CacheRef, ServerName};
+use crate::nix_netrc::check_writable;
 
 mod env;
 
@@ -297,8 +298,9 @@ impl Config {
     ///
     /// The new contents are written to a temporary file next to the
     /// configuration file, which then replaces it, so a failed write leaves
-    /// the old file intact. If the file is a symlink, the file it points to
-    /// is replaced. The directory is created if it doesn't exist.
+    /// the old file intact. A file that can't be written in place is
+    /// refused. If the file is a symlink, the file it points to is replaced.
+    /// The directory is created if it doesn't exist.
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let serialized = toml::to_string(&self.data)?;
@@ -309,6 +311,7 @@ impl Config {
                 Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
                 Err(e) => return Err(e.into()),
             };
+            check_writable(&target)?;
 
             let dir = target.parent().unwrap_or(Path::new("."));
             fs::create_dir_all(dir)?;
@@ -1027,5 +1030,33 @@ mod tests {
             "default-server = \"one\"\n",
             fs::read_to_string(&target).unwrap()
         );
+    }
+
+    /// A configuration file that can't be written in place is left alone,
+    /// even in a writable directory and through a symlink.
+    #[test]
+    fn test_save_refuses_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let old = "default-server = \"one\"\n";
+        fs::write(&path, old).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+
+        // Permissions don't stop root: there is no read-only file to test.
+        if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        for config_path in [&path, &link] {
+            let mut config = Config::from_path(config_path.clone()).unwrap();
+            config.data.default_server = Some("two".parse().unwrap());
+            assert!(config.save().is_err());
+            assert_eq!(old, fs::read_to_string(&path).unwrap());
+        }
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(0o400, mode(&path));
     }
 }
