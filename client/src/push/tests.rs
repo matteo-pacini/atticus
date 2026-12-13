@@ -141,9 +141,13 @@ async fn path_infos(store: &NixStore, nars: &[&TestNar]) -> Vec<ValidPathInfo> {
     infos
 }
 
-/// Polls `check` every 10 ms until it holds. Panics after 5 seconds.
+/// Polls `check` every 10 ms until it holds. Panics after 60 seconds.
+///
+/// The bound only matters when `check` never holds: on a loaded machine the
+/// session worker can take seconds to plan against the store and stop, so a
+/// tight bound fails tests that would pass.
 async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !check() {
         if tokio::time::Instant::now() >= deadline {
             panic!("timed out waiting for {what}");
