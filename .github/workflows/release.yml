@@ -1,0 +1,196 @@
+name: Release
+
+# A pushed v* tag publishes a GitHub release of the static binaries. A manual
+# run is a dry run: it builds and packages everything for the given tag on the
+# selected ref and uploads the result as a workflow artifact, but never
+# creates a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to dry-run. The selected ref must have .github/release-notes/<tag>.md. Nothing is published.
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      # Full history: the reachability check needs origin/main.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Later jobs check out the commit this job saw, by SHA, so a moved
+      # branch or tag can't change what is built or published.
+      - name: Check the release can go ahead
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            push)
+              [[ $REF == refs/tags/* ]] || { echo "::error::not a tag: $REF"; exit 1; }
+              tag=$REF_NAME
+              ;;
+            workflow_dispatch) tag=$INPUT_TAG ;;
+            *) echo "::error::unexpected event: $EVENT_NAME"; exit 1 ;;
+          esac
+          if ! [[ $tag =~ ^v[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::invalid tag: $tag"
+            exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          echo "tag=$tag sha=$sha"
+
+          notes=.github/release-notes/$tag.md
+          if [ -L "$notes" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
+            echo "::error::$notes is missing or empty at $sha"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = push ]; then
+            if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
+              echo "::error::$tag ($sha) is not on main"
+              exit 1
+            fi
+          fi
+
+          # Fails closed: only a 404 means there is no release yet.
+          if out=$(gh api "repos/$REPO/releases/tags/$tag" 2>&1); then
+            echo "::error::a release for $tag already exists"
+            exit 1
+          elif ! grep -q 'HTTP 404' <<<"$out"; then
+            echo "::error::could not check for an existing release: $out"
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "sha=$sha"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.system }})
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        # Moves with the system list passed to release-checksums.sh below.
+        include:
+          - { system: x86_64-linux, runner: ubuntu-24.04 }
+          - { system: aarch64-linux, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      # No extra substituters: release binaries come from cache.nixos.org and
+      # this job's own builds only.
+      - uses: ./.github/actions/setup-nix
+      - name: Build, check and package
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SYSTEM: ${{ matrix.system }}
+        run: .ci/release-package.sh "$TAG" "$SYSTEM" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs: [preflight, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # gh release create
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: .ci/release-checksums.sh dist "$TAG" x86_64-linux aarch64-linux
+      # --verify-tag refuses to create the tag; the ls-remote check refuses a
+      # tag that was moved after preflight.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk 'END { print $1 }')
+          if [ "$remote" != "$SHA" ]; then
+            echo "::error::$TAG points to ${remote:-nothing}, not $SHA"
+            exit 1
+          fi
+          gh release create "$TAG" --verify-tag --title "Atticus $TAG" \
+            --notes-file ".github/release-notes/$TAG.md" \
+            dist/atticus-"$TAG"-*.tar.gz dist/SHA256SUMS
+
+  dry-run:
+    name: dry-run
+    needs: [preflight, build]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: .ci/release-checksums.sh dist "$TAG" x86_64-linux aarch64-linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
