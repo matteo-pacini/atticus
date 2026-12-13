@@ -99,7 +99,7 @@ impl NixNetrc {
             .ok_or_else(|| anyhow!("Don't know how to save the netrc"))?;
 
         // Replace the file a symlink points to, not the symlink. A dangling
-        // symlink is written through, which creates its target.
+        // symlink has no such file, so it is replaced itself.
         let target = match fs::canonicalize(path).await {
             Ok(target) => target,
             Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
@@ -748,6 +748,29 @@ mod tests {
             "machine a.example password new\n",
             std::fs::read_to_string(&target).unwrap()
         );
+    }
+
+    /// A dangling symlink is replaced by a regular file; its target is not
+    /// created.
+    #[tokio::test]
+    async fn test_netrc_save_through_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing");
+        let link = dir.path().join("netrc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut netrc = NixNetrc {
+            path: Some(link.clone()),
+            text: String::new(),
+        };
+        netrc
+            .add_token("a.example".to_string(), "tok".to_string(), false)
+            .unwrap();
+        netrc.save().await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(netrc.text, std::fs::read_to_string(&link).unwrap());
+        assert!(!target.exists());
     }
 
     /// When the netrc's directory can't take a new file but the netrc is
