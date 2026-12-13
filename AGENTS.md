@@ -130,7 +130,8 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `changes` | docs-only, macOS-path and dependency-change detection | yes | yes |
 | `lint` | step 1, actionlint | yes | yes |
 | `rust` | steps 2-5 on x86_64-linux, rustdoc with `-D warnings` | yes, unless docs-only | yes, unless docs-only |
-| `build (x86_64-linux)` | the packages | yes, unless docs-only | yes, unless docs-only |
+| `push (atticus cache)` | builds the x86_64-linux packages and pushes them to the Atticus cache (`atticus` from `main`, `atticus-pr` from a branch of this repo); skipped without the `ATTICUS_CACHE_URL` variable, for forks and for tags | yes, unless docs-only | yes, unless docs-only; not in `ci-ok`'s `needs` |
+| `build (x86_64-linux)` | the packages; after `push (atticus cache)` | yes, unless docs-only | yes, unless docs-only |
 | `build (<system>)` | the packages on aarch64-linux and riscv64-linux | no | yes, unless docs-only |
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
@@ -148,6 +149,12 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | riscv64-linux | cross build only, of `legacyPackages.x86_64-linux.cross.riscv64-linux.*` |
 
 x86_64-darwin is not supported.
+
+`build (x86_64-linux)`, `vm-tests` and `vm-draft` need `push (atticus cache)`
+and run unless the run is cancelled, so a skipped or failed push only makes them
+build instead of substituting. With `ATTICUS_CACHE_URL` set they use the cache as
+a substituter, with `fallback`; a pull request from a branch of this repo also
+reads `atticus-pr` with `ATTICUS_PR_PUSH_TOKEN`.
 
 The aggregator is fail-closed. `ci-ok` passes only if `changes` and `lint`
 succeeded, `rust`, `build (x86_64-linux)`, `build` on every system,

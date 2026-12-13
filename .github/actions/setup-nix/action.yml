@@ -22,6 +22,10 @@ inputs:
       Ignored on macOS.
     required: false
     default: auto
+  extra-nix-conf:
+    description: Lines appended to the generated nix.conf. Empty adds nothing.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -47,3 +51,4 @@ runs:
           max-jobs = auto
           ${{ runner.os == 'Linux' && 'build-dir = /nix/build' || '' }}
           system-features = nixos-test benchmark big-parallel ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'kvm' || '' }}
+          ${{ inputs.extra-nix-conf }}

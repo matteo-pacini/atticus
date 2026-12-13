@@ -176,17 +176,111 @@ jobs:
       - name: rustdoc
         run: nix develop -c cargo doc --workspace --no-deps --config 'build.rustdocflags=["-D","warnings"]'
 
-  build-x86_64-linux:
-    name: build (x86_64-linux)
+  # Builds the packages the VM tests use and pushes them to the Atticus
+  # cache, so that vm-tests and vm-draft substitute them instead of compiling
+  # them on their 16 GB runners. A push to main pushes to the public cache
+  # atticus; a pull request from a branch of this repository pushes to the
+  # CI-only cache atticus-pr. Skipped without vars.ATTICUS_CACHE_URL, for
+  # forks (no secrets) and for tags (main's run of the same commit pushed
+  # it). The jobs that need it run unless the run is cancelled: when it is
+  # skipped or fails, they build as before. Not in the aggregate: a broken
+  # build fails build (x86_64-linux) too.
+  cache-push:
+    name: push (atticus cache)
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: vars.ATTICUS_CACHE_URL != '' && needs.changes.outputs.docs_only != 'true' && (github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      # Writes the nix.conf lines that add the Atticus cache as a substituter
+      # to the output conf, for setup-nix's extra-nix-conf. Without
+      # vars.ATTICUS_CACHE_URL the step is skipped and conf is empty. A pull
+      # request that gets ATTICUS_PR_PUSH_TOKEN (a branch of this repository:
+      # forks and Dependabot get no secrets) also trusts the private, CI-only
+      # cache atticus-pr, which Nix reads with that token from a netrc file.
+      # With connect-timeout and fallback, a cache outage only slows CI down:
+      # Nix builds whatever it can't fetch.
+      - &atticus-cache
+        name: Configure the Atticus cache
+        id: atticus-cache
+        if: vars.ATTICUS_CACHE_URL != ''
+        shell: bash
+        env:
+          CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
+          PUBKEY: ${{ vars.ATTICUS_CACHE_PUBKEY }}
+          PR_PUBKEY: ${{ vars.ATTICUS_PR_CACHE_PUBKEY }}
+          PR_TOKEN: ${{ github.event_name == 'pull_request' && secrets.ATTICUS_PR_PUSH_TOKEN || '' }}
+        run: |
+          set -eu
+          if [ -z "${PUBKEY:-}" ]; then
+            echo "::warning::ATTICUS_CACHE_URL is set but ATTICUS_CACHE_PUBKEY is not: not using the cache"
+            exit 0
+          fi
+          base=${CACHE_URL%/}
+          substituters="$base/atticus"
+          keys=$PUBKEY
+          netrc=
+          if [ -n "${PR_TOKEN:-}" ] && [ -n "${PR_PUBKEY:-}" ]; then
+            host=${base#*://}
+            host=${host%%/*}
+            host=${host%%:*}
+            netrc=$RUNNER_TEMP/atticus-netrc
+            (umask 077 && printf 'machine %s\npassword %s\n' "$host" "$PR_TOKEN" >"$netrc")
+            substituters="$substituters $base/atticus-pr"
+            keys="$keys $PR_PUBKEY"
+          fi
+          {
+            echo 'conf<<EOF'
+            echo "extra-substituters = $substituters"
+            echo "extra-trusted-public-keys = $keys"
+            if [ -n "$netrc" ]; then echo "netrc-file = $netrc"; fi
+            echo 'connect-timeout = 5'
+            echo 'fallback = true'
+            echo EOF
+          } | tee -a "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-nix
+        with:
+          extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
+      - name: nix build
+        run: |
+          nix build -L --no-link --print-out-paths .#atticus .#atticus-client .#atticus-server >"$RUNNER_TEMP/paths"
+          nix build --no-link --print-out-paths .#atticus-client >"$RUNNER_TEMP/client"
+      # The token is in this step's environment only, never in a nix command.
+      # A failed push only leaves the VM tests to build.
+      - name: Push
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_URL: ${{ vars.ATTICUS_CACHE_URL }}
+          CACHE: ${{ github.event_name == 'push' && 'atticus' || 'atticus-pr' }}
+          TOKEN: ${{ github.event_name == 'push' && secrets.ATTICUS_PUSH_TOKEN || secrets.ATTICUS_PR_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "::notice::No push token for $CACHE in this run: not pushing"
+            exit 0
+          fi
+          mapfile -t paths <"$RUNNER_TEMP/paths"
+          client=$(<"$RUNNER_TEMP/client")
+          ATTICUS_ENDPOINT="${CACHE_URL%/}/" ATTICUS_TOKEN=$TOKEN "$client/bin/atticus" push "$CACHE" "${paths[@]}"
+
+  build-x86_64-linux:
+    name: build (x86_64-linux)
+    needs: [changes, cache-push]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - *atticus-cache
+      - uses: ./.github/actions/setup-nix
+        with:
+          extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
       - name: nix build
         run: nix build -L --no-link .#atticus .#atticus-client .#atticus-server
 
@@ -386,8 +480,8 @@ jobs:
 
   vm-tests:
     name: vm-tests (${{ matrix.set }})
-    needs: changes
-    if: (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true'
+    needs: [changes, cache-push]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -398,9 +492,11 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - *atticus-cache
       - uses: ./.github/actions/setup-nix
         with:
           witness-carnage: "true"
+          extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
       - name: Check KVM
         run: test -w /dev/kvm
       # Writes $RUNNER_TEMP/diag-run.sh <minutes> <command...>. It runs the
@@ -525,17 +621,19 @@ jobs:
 
   vm-draft:
     name: vm-draft (basic-sqlite-local)
-    needs: changes
-    if: ${{ !(github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
+    needs: [changes, cache-push]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !(github.event_name == 'push' || !github.event.pull_request.draft) && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - *atticus-cache
       - uses: ./.github/actions/setup-nix
         with:
           witness-carnage: "true"
+          extra-nix-conf: ${{ steps.atticus-cache.outputs.conf }}
       - name: Check KVM
         run: test -w /dev/kvm
       - *diag-script
