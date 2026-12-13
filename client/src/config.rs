@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, OpenOptions, Permissions, read_to_string};
-use std::io::Write;
+use std::fs::{self, Permissions, read_to_string};
+use std::io::{ErrorKind, Write};
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -296,29 +296,31 @@ impl Config {
     }
 
     /// Saves the configuration back to the system, if possible.
+    ///
+    /// The new contents are written to a temporary file next to the
+    /// configuration file, which then replaces it, so a failed write leaves
+    /// the old file intact. If the file is a symlink, the file it points to
+    /// is replaced. The directory is created if it doesn't exist.
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let serialized = toml::to_string(&self.data)?;
 
-            // This isn't atomic, so some other process might chmod it
-            // to something else before we write. We don't handle this case.
-            if path.exists() {
-                let permissions = Permissions::from_mode(FILE_MODE);
-                fs::set_permissions(path, permissions)?;
-            }
+            // Replace the file a symlink points to, not the symlink.
+            let target = match fs::canonicalize(path) {
+                Ok(target) => target,
+                Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
+                Err(e) => return Err(e.into()),
+            };
 
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
+            let dir = target.parent().unwrap_or(Path::new("."));
+            fs::create_dir_all(dir)?;
 
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(FILE_MODE)
-                .open(path)?;
-
+            let mut file = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(FILE_MODE))
+                .tempfile_in(dir)?;
             file.write_all(serialized.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(&target)?;
 
             tracing::debug!("Saved modified configuration to {:?}", path);
         }
@@ -515,7 +517,7 @@ fn resolve_config_path(
 mod tests {
     use super::*;
 
-    use crate::testing::child::{is_child, run_child};
+    use crate::testing::child::{CHILD_ENV, is_child, run_child};
 
     #[test]
     fn test_debug_redacts_raw_token() {
@@ -977,6 +979,75 @@ mod tests {
                 .display()
                 .to_string(),
             path
+        );
+    }
+
+    /// Saves the configuration given in `ATTICUS_TEST_CONFIG` in a child
+    /// process that may not grow any file, and checks that the save fails;
+    /// does nothing in a normal test run.
+    #[test]
+    fn child_save_without_room() {
+        if !is_child("config::tests::child_save_without_room") {
+            return;
+        }
+
+        let path = PathBuf::from(std::env::var_os("ATTICUS_TEST_CONFIG").unwrap());
+        let config = Config::from_path(path).unwrap();
+        assert!(config.save().is_err(), "the save should run out of room");
+    }
+
+    /// A save that fails part-way, as on a full disk or over quota, leaves
+    /// the configuration file as it was.
+    #[test]
+    fn test_failed_save_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let old = "default-server = \"one\"\n\n[servers.one]\nendpoint = \"https://one.example/\"\ntoken = \"secret\"\n";
+        fs::write(&path, old).unwrap();
+
+        // RLIMIT_FSIZE 0 makes every write that grows a file fail with EFBIG;
+        // SIGXFSZ is ignored so that it doesn't kill the child instead.
+        let test = "config::tests::child_save_without_room";
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test)
+            .env("ATTICUS_TEST_CONFIG", &path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert_eq!(old, fs::read_to_string(&path).unwrap());
+        // The temporary file is gone.
+        assert_eq!(1, fs::read_dir(dir.path()).unwrap().count());
+    }
+
+    /// Saving through a symlinked configuration file replaces the file it
+    /// points to and keeps the symlink.
+    #[test]
+    fn test_save_through_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles/config.toml");
+        fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        fs::write(&target, "").unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let mut config = Config::from_path(path.clone()).unwrap();
+        config.data.default_server = Some("one".parse().unwrap());
+        config.save().unwrap();
+
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(
+            "default-server = \"one\"\n",
+            fs::read_to_string(&target).unwrap()
         );
     }
 }

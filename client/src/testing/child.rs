@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 
 /// Set on the re-executed test binary to the name of the test that should
 /// run for real.
-const CHILD_ENV: &str = "ATTICUS_TEST_CLIENT_CHILD";
+pub const CHILD_ENV: &str = "ATTICUS_TEST_CLIENT_CHILD";
 
 /// Returns whether this process is the re-executed child for `test`, the
 /// test's full path (e.g. `config::tests::child_load`).
