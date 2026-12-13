@@ -16,6 +16,8 @@ let
   };
 
   tests = makeIntegrationTests vmPkgs;
-  stableTests = lib.mapAttrs' (name: lib.nameValuePair "stable-${name}") (makeIntegrationTests vmPkgsStable);
+  # Only Garage's S3 variants run on nixpkgs-stable as well.
+  stableTests = lib.mapAttrs' (name: lib.nameValuePair "stable-${name}")
+    (lib.filterAttrs (name: _: !lib.hasSuffix "-versitygw" name) (makeIntegrationTests vmPkgsStable));
 in
 tests // stableTests

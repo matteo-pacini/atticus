@@ -30,8 +30,10 @@ let
   basicTests = let
     matrix = {
       database = [ "sqlite" "postgres" ];
-      storage = [ "local" "garage" "gcs" "azure" ];
+      storage = [ "local" "garage" "gcs" "azure" "versitygw" ];
     };
+    # versitygw is a second S3 server, not a database variant: one database is enough.
+    included = e: !(e.storage == "versitygw" && e.database != "sqlite");
   in builtins.listToAttrs (map (e: {
     name = "basic-${e.database}-${e.storage}";
     value = runTest {
@@ -42,7 +44,7 @@ let
         }
       ];
     };
-  }) (lib.cartesianProduct matrix));
+  }) (lib.filter included (lib.cartesianProduct matrix)));
 in {
   otel = runTest ./otel;
   https = runTest ./https;
