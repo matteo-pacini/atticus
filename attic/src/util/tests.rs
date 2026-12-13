@@ -3,6 +3,7 @@ use super::*;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::time::timeout;
 
 #[tokio::test]
@@ -32,5 +33,6 @@ async fn test_finally_cancel() {
     // A task spawned on drop would be queued ahead of this one.
     tokio::spawn(async {}).await.unwrap();
 
-    assert!(rx.try_recv().is_err());
+    // Closed, not Empty: the future was dropped, not run or leaked.
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
 }

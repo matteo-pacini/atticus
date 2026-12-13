@@ -1182,3 +1182,25 @@ async fn test_max_nar_info_size_bounds_header_upload_info() {
     assert!(response.contains("Upload info is too large"), "{response}");
     assert_eq!(count::<Object>(&server).await, 0);
 }
+
+/// A successful upload releases every handle it took on the storage backend.
+#[tokio::test]
+async fn test_successful_uploads_release_the_storage_backend() {
+    let server = TestServer::with_config(SMALL_CHUNKS).await;
+    server.create_cache("demo", false).await;
+    let storage = server.state().storage().await.unwrap();
+    let before = Arc::strong_count(storage);
+
+    server
+        .upload("demo", &random_bytes(64 * 1024, 1), STORE_PATH_HASH)
+        .await;
+    server.wait_holders_zero().await;
+
+    let after = Arc::strong_count(storage);
+    assert_eq!(
+        after,
+        before,
+        "{} handles on the storage backend were kept after the upload",
+        after - before
+    );
+}
