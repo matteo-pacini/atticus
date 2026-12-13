@@ -81,6 +81,18 @@ let
     }
   ];
 
+  # A file inside a store path, e.g. `"${inputs.secrets}/atticusd.env"`, is
+  # as world-readable as a top-level one.
+  storeSubpathString = evalNixos [
+    self.nixosModules.atticusd
+    {
+      services.atticusd = {
+        enable = true;
+        environmentFile = "/nix/store/00000000000000000000000000000000-source/atticusd.env";
+      };
+    }
+  ];
+
   withoutEnvironmentFile = signing: evalNixos [
     self.nixosModules.atticusd
     {
@@ -190,6 +202,9 @@ let
     "environmentFile: store path string fails the assertion" = lib.any
       (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
       storePathString.assertions;
+    "environmentFile: string inside a store path fails the assertion" = lib.any
+      (a: !a.assertion && lib.hasInfix "points to a path in the Nix store" a.message)
+      storeSubpathString.assertions;
 
     "environmentFile: not needed with a public key in settings" = lib.all passesEnvironmentFileAssertions [
       (withoutEnvironmentFile { token-algorithm = "ml-dsa-44"; token-pubkey-base64 = "pubkey"; })

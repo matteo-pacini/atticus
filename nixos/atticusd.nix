@@ -305,7 +305,13 @@ in
         '';
       }
       {
-        assertion = !lib.isStorePath cfg.environmentFile;
+        # The prefix check is for strings only: a path literal into a flake's own store copy is
+        # deprecated, and only warns.
+        assertion =
+          !(
+            lib.isStorePath cfg.environmentFile
+            || (lib.isString cfg.environmentFile && lib.hasPrefix "${builtins.storeDir}/" cfg.environmentFile)
+          );
         message = ''
           <option>services.atticusd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
