@@ -425,7 +425,15 @@ jobs:
             {
               echo "=== $(date -u +%FT%TZ)"
               free -m
-              df -h / /nix /tmp
+              timeout 10s df -h / /mnt /nix /tmp
+              echo '--- dmsetup status'
+              timeout 10s sudo -n dmsetup status
+              echo '--- btrfs /nix'
+              timeout 10s sudo -n btrfs filesystem usage /nix || timeout 10s btrfs filesystem df /nix
+              echo '--- losetup'
+              losetup -l
+              echo '--- dmesg'
+              { dmesg 2>/dev/null || sudo -n dmesg; } | tail -n 20
               uptime
               ps aux --sort=-rss --cols 200 | head -9
             } >>"$log" 2>&1
@@ -437,7 +445,28 @@ jobs:
             read -r _ _ mem_used mem_free _ _ mem_avail < <(free -m | sed -n 2p)
             read -r _ swap_total swap_used _ < <(free -m | sed -n 3p)
             read -r nix_used nix_size nix_pct < <(df -h --output=used,size,pcent /nix 2>/dev/null | tail -n 1)
-            echo "[resources $(date -u +%T)] mem used=${mem_used}M free=${mem_free}M avail=${mem_avail}M swap=${swap_used}/${swap_total}M /nix=${nix_used:-?}/${nix_size:-?} (${nix_pct:-?}) load=$(cut -d' ' -f1-3 /proc/loadavg)"
+            # dm-snapshot status: <start> <len> snapshot <allocated>/<total> <metadata>,
+            # in 512-byte sectors, or a word such as Invalid or Overflow instead of
+            # the numbers (drivers/md/dm-snap.c, snapshot_status).
+            cow=$(timeout 10s sudo -n dmsetup status 2>/dev/null | awk '
+              {
+                name = ""
+                if ($1 ~ /:$/) { name = substr($1, 1, length($1) - 1); $1 = ""; $0 = $0 }
+              }
+              $3 == "snapshot" {
+                n++
+                names[n] = name
+                if (split($4, a, "/") == 2 && a[2] > 0) {
+                  v[n] = sprintf("%.1f/%.1fG (%d%%)", a[1] / 2097152, a[2] / 2097152, a[1] * 100 / a[2])
+                } else {
+                  v[n] = $4
+                  for (i = 5; i <= NF; i++) v[n] = v[n] " " $i
+                }
+              }
+              END {
+                for (i = 1; i <= n; i++) printf "%s%s=%s", (i > 1 ? " " : ""), (n > 1 ? "cow[" names[i] "]" : "cow"), v[i]
+              }')
+            echo "[resources $(date -u +%T)] mem used=${mem_used}M free=${mem_free}M avail=${mem_avail}M swap=${swap_used}/${swap_total}M /nix=${nix_used:-?}/${nix_size:-?} (${nix_pct:-?}) load=$(cut -d' ' -f1-3 /proc/loadavg) ${cow:-cow=?}"
           done </dev/null &
           ticker=$!
           trap 'kill "$sampler" "$ticker" 2>/dev/null' EXIT
