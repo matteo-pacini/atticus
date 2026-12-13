@@ -3270,3 +3270,57 @@ fn test_redact_quoted_strings() {
     );
     assert_eq!(redact_quoted_strings(r#"string "unclosed"#), "a string");
 }
+
+/// An invalid [`ENV_TOKEN_ALSO_VERIFY_BASE64`] document is refused without repeating the
+/// secrets it holds.
+#[test]
+fn test_also_verify_env_errors_do_not_echo_secrets() {
+    const TEST: &str = "config::tests::test_also_verify_env_errors_do_not_echo_secrets";
+    if !is_child(TEST) {
+        let secret = base64("hunter2 also-verify test secret!");
+        for document in [
+            // A syntax error on the secret's line.
+            format!(
+                "[[also-verify]]\ntoken-algorithm = \"hs256\"\ntoken-secret-base64 = \"{secret}\" x\n"
+            ),
+            // An error next to the secret, in an inline table.
+            format!(
+                "also-verify = [{{ token-algorithm = \"nope\", token-secret-base64 = \"{secret}\" }}]\n"
+            ),
+            // The secret where serde expects a table.
+            format!("also-verify = [\"{secret}\"]\n"),
+        ] {
+            run_child(
+                TEST,
+                &[
+                    (ENV_TOKEN_ALSO_VERIFY_BASE64, &base64(&document)),
+                    ("ATTICUS_TEST_ALSO_VERIFY_SECRET", &secret),
+                ],
+            );
+        }
+        return;
+    }
+
+    let secret = env::var("ATTICUS_TEST_ALSO_VERIFY_SECRET").unwrap();
+    let dir = TempDir::new();
+    let path = write_file(
+        dir.path(),
+        "server.toml",
+        &config_with_storage(LOCAL_STORAGE),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for result in [
+        runtime.block_on(check_config(Some(&path))),
+        runtime.block_on(load_config(Some(&path), false)),
+    ] {
+        let Err(e) = result else {
+            panic!("an invalid {ENV_TOKEN_ALSO_VERIFY_BASE64} was accepted");
+        };
+        let printed = format!("Error: {e:?}");
+        assert!(printed.contains(ENV_TOKEN_ALSO_VERIFY_BASE64), "{printed}");
+        assert!(
+            !printed.contains(&secret) && !printed.contains("hunter2"),
+            "the error repeats the secret:\n{printed}"
+        );
+    }
+}

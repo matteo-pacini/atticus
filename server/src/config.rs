@@ -1074,6 +1074,7 @@ fn resolve_also_verify(
                     format!("{ENV_TOKEN_ALSO_VERIFY_BASE64} is not base64 of UTF-8 text")
                 })?;
             toml::from_str::<AlsoVerifyEnvToml>(&decoded)
+                .map_err(|e| parse_error(&decoded, &e))
                 .with_context(|| {
                     format!(
                         "{ENV_TOKEN_ALSO_VERIFY_BASE64} must be the base64 of [[also-verify]] \
