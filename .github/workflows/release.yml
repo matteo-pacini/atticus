@@ -152,11 +152,6 @@ jobs:
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
         run: .ci/release-checksums.sh dist "$TAG" x86_64-linux aarch64-linux
-      # SLSA build provenance for each tarball, signed through Sigstore and
-      # verifiable with `gh attestation verify`.
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/atticus-*.tar.gz
       # A draft (or a second release) for the tag would make the steps below
       # ambiguous. Never deleted automatically: the maintainer decides.
       - name: Check for an existing release or draft
@@ -173,6 +168,11 @@ jobs:
             echo "::error::a release or draft for $TAG already exists. If it is a stale draft from a failed run, delete it with 'gh release delete $TAG -R $GH_REPO' (without --cleanup-tag, which would delete the tag) and re-run this workflow."
             exit 1
           fi
+      # SLSA build provenance for each tarball, signed through Sigstore and
+      # verifiable with `gh attestation verify`.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/atticus-*.tar.gz
       # Immutable releases lock the tag and assets on publish, so everything
       # is uploaded to a draft first and checked before it is published. Any
       # failure before "Publish" leaves at most a draft.
@@ -234,3 +234,32 @@ jobs:
             exit 1
           fi
           .ci/release-verify-assets.sh "$REPO" "$ID" dist
+
+  dry-run:
+    name: dry-run
+    needs: [preflight, build]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: .ci/release-checksums.sh dist "$TAG" x86_64-linux aarch64-linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
