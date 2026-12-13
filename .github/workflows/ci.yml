@@ -410,9 +410,9 @@ jobs:
       # when a step's shell exits, the runner waits at most 5 s for its
       # output to close, then kills the processes still holding it, so a
       # sampler started in an earlier step can't write to the build step's
-      # log. On a timeout
-      # it prints the runner state before failing; any other failure keeps
-      # the command's exit code.
+      # log. On exit 124 (timed out) or 137 (SIGKILL: timeout's kill-after,
+      # or the OOM killer) it prints the runner state before failing; any
+      # other failure keeps the command's exit code.
       - &diag-script
         name: Write diagnostics script
         run: |
@@ -441,10 +441,16 @@ jobs:
           done </dev/null &
           ticker=$!
           trap 'kill "$sampler" "$ticker" 2>/dev/null' EXIT
+          start=$SECONDS
           status=0
           timeout --kill-after=2m "${limit}m" "$@" || status=$?
-          if [ "$status" -eq 124 ]; then
-            echo "::error::timed out after ${limit} min: $*"
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            elapsed=$((SECONDS - start))
+            msg="exit $status after $((elapsed / 60)) min"
+            if [ "$status" -eq 124 ] || [ "$elapsed" -ge $((limit * 60)) ]; then
+              msg="$msg, timed out (limit ${limit} min)"
+            fi
+            echo "::error::$msg: $*"
             ps aux --sort=-rss --cols 200 | head -20
             free -m
             df -h
@@ -476,8 +482,8 @@ jobs:
             exit 1
           fi
           printf '%s\n' "${attrs[@]}"
-          # Healthy runs took 29-58 min; 100 leaves the job's 150 for the dump
-          # and the upload.
+          # Healthy runs took 29-58 min as of 2026-12; 100 leaves the job's
+          # 150 for the dump and the upload.
           bash "$RUNNER_TEMP/diag-run.sh" 100 nix build -L --no-link "${attrs[@]}"
       - name: Upload resource samples
         if: always()
@@ -504,8 +510,8 @@ jobs:
       - name: Check KVM
         run: test -w /dev/kvm
       - *diag-script
-      # Healthy runs took 27-45 min; 75 leaves the job's 90 for the dump and
-      # the upload.
+      # Healthy runs took 27-45 min as of 2026-12; 75 leaves the job's 90
+      # for the dump and the upload.
       - name: nix build checks
         run: bash "$RUNNER_TEMP/diag-run.sh" 75 nix build -L --no-link .#checks.x86_64-linux.basic-sqlite-local
       - name: Upload resource samples
