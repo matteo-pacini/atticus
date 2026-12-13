@@ -943,6 +943,27 @@ in {
           ).strip()
           assert status == "403", f"get-missing-paths with a revoked token returned {status}"
 
+      with subtest("Check that watch-store survives removals that are not new valid paths"):
+          client.succeed("systemd-run --unit=atticus-watch-store --setenv=HOME=/root $(command -v atticus) watch-store test")
+          client.wait_until_succeeds("journalctl --unit=atticus-watch-store | grep 'Pushing new store paths'", timeout=40)
+
+          # Deleting a store path named `*.lock` looks like a lock file
+          # being removed, for a path that was never valid
+          client.succeed("echo decoy >decoy.lock")
+          decoy_file = client.succeed("nix-store --add decoy.lock").strip()
+          client.succeed(f"nix-store --delete {decoy_file}")
+
+          # Let the session submit that batch on its own
+          time.sleep(5)
+
+          client.succeed("${makeTestDerivation} watched.nix")
+          watched_file = client.succeed("nix-build --no-out-link watched.nix").strip()
+          watched_file_hash = watched_file.removeprefix("/nix/store/")[:32]
+
+          client.wait_until_succeeds(f"curl -sL --fail-with-body http://server:8080/test/{watched_file_hash}.narinfo", timeout=60)
+          client.succeed("systemctl is-active atticus-watch-store")
+          client.succeed("systemctl stop atticus-watch-store")
+
       with subtest("Check that garbage collection keeps pinned closures"):
           test_file_hash = test_file.removeprefix("/nix/store/")[:32]
           pinned_hashes = [p.removeprefix("/nix/store/")[:32] for p in [pinned_root, pinned_dep]]

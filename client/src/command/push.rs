@@ -124,8 +124,7 @@ impl PushContext {
             self.pusher.queue(path_info).await?;
         }
 
-        let results = self.pusher.wait().await;
-        results.into_values().collect::<Result<Vec<()>>>()?;
+        self.pusher.wait().await.into_result()?;
 
         Ok(())
     }
@@ -136,6 +135,7 @@ impl PushContext {
             include_outputs: self.include_outputs,
             include_derivers: self.include_derivers,
             ignore_upstream_cache_filter: self.ignore_upstream_cache_filter,
+            keep_going: false,
         });
 
         let stdin = BufReader::new(io::stdin());
@@ -149,8 +149,7 @@ impl PushContext {
             session.queue_many(vec![path])?;
         }
 
-        let results = session.wait().await?;
-        results.into_values().collect::<Result<Vec<()>>>()?;
+        session.wait().await?.into_result()?;
 
         Ok(())
     }

@@ -540,3 +540,27 @@ async fn test_nar_stream_without_eof() {
         Err(AtticError::IoError { error }) if error.kind() == io::ErrorKind::BrokenPipe
     ));
 }
+
+#[tokio::test]
+async fn test_is_valid_path() {
+    let store = connect();
+
+    let nar = test_nar::NO_DEPS;
+    nar.import().await.expect("Could not import test NAR");
+
+    let valid = store.parse_store_path(nar.path()).unwrap();
+    assert!(
+        store
+            .is_valid_path(valid)
+            .await
+            .expect("Could not check validity")
+    );
+
+    let absent = store.parse_store_path(ABSENT_PATH).unwrap();
+    assert!(
+        !store
+            .is_valid_path(absent)
+            .await
+            .expect("Could not check validity")
+    );
+}

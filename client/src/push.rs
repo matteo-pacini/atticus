@@ -19,16 +19,16 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use async_channel as channel;
 use bytes::Bytes;
 use futures::future::join_all;
 use futures::stream::{Stream, TryStreamExt};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressState, ProgressStyle};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, spawn};
 use tokio::time;
 
@@ -45,6 +45,11 @@ mod tests;
 
 type JobSender = channel::Sender<ValidPathInfo>;
 type JobReceiver = channel::Receiver<ValidPathInfo>;
+
+/// The number of known paths above which a push session forgets them.
+///
+/// About 8 MiB of path hashes.
+const MAX_KNOWN_PATHS: usize = 100_000;
 
 /// Configuration for pushing store paths.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +75,29 @@ pub struct PushSessionConfig {
 
     /// Ignore the upstream cache filter.
     pub ignore_upstream_cache_filter: bool,
+
+    /// Skip queued roots that are not valid store paths instead of ending
+    /// the session.
+    ///
+    /// This suits long-lived sessions fed by a watcher, where a queued path
+    /// may never have become valid or may have been deleted since. Any other
+    /// error, such as a failure to plan or to reach the server, still ends
+    /// the session.
+    pub keep_going: bool,
+}
+
+/// The outcome of the uploads of a `Pusher` or a `PushSession`.
+///
+/// Only failures are kept, so its size is bounded by the number of distinct
+/// paths that failed, not by the number pushed.
+#[derive(Debug, Default)]
+pub struct PushResults {
+    /// The number of successful uploads, including those the server
+    /// deduplicated.
+    pub uploaded: usize,
+
+    /// The paths whose last upload attempt failed, with the error.
+    pub failed: HashMap<StorePath, anyhow::Error>,
 }
 
 /// A handle to push store paths to a cache.
@@ -82,8 +110,22 @@ pub struct Pusher {
     store: Arc<NixStore>,
     cache: CacheName,
     cache_config: CacheConfig,
-    workers: Vec<JoinHandle<HashMap<StorePath, Result<()>>>>,
+    workers: Vec<JoinHandle<()>>,
     sender: JobSender,
+
+    /// Shared by all workers, so that a later success clears an earlier
+    /// failure of the same path whichever worker handled each.
+    state: Arc<Mutex<PusherState>>,
+}
+
+/// The state that the workers of a `Pusher` share.
+#[derive(Default)]
+struct PusherState {
+    /// The results so far.
+    results: PushResults,
+
+    /// Paths queued and not yet done uploading.
+    in_flight: HashSet<StorePathHash>,
 }
 
 /// A wrapper over a `Pusher` that accepts a stream of `StorePath`s.
@@ -113,7 +155,10 @@ pub struct PushSession {
     sender: channel::Sender<SessionQueueCommand>,
 
     /// Receiver of results.
-    result_receiver: mpsc::Receiver<Result<HashMap<StorePath, Result<()>>>>,
+    result_receiver: mpsc::Receiver<Result<PushResults>>,
+
+    /// Receiver of background worker failures.
+    failure_receiver: watch::Receiver<Option<String>>,
 }
 
 enum SessionQueueCommand {
@@ -161,6 +206,7 @@ impl Pusher {
         config: PushConfig,
     ) -> Self {
         let (sender, receiver) = channel::unbounded();
+        let state = Arc::new(Mutex::new(PusherState::default()));
         let mut workers = Vec::new();
 
         for _ in 0..config.num_workers {
@@ -171,6 +217,7 @@ impl Pusher {
                 cache.clone(),
                 mp.clone(),
                 config,
+                state.clone(),
             )));
         }
 
@@ -181,28 +228,31 @@ impl Pusher {
             cache_config,
             workers,
             sender,
+            state,
         }
     }
 
     /// Queues a store path to be pushed.
     pub async fn queue(&self, path_info: ValidPathInfo) -> Result<()> {
-        self.sender.send(path_info).await.map_err(|e| anyhow!(e))
+        let path_hash = path_info.path.to_hash();
+        self.state.lock().await.in_flight.insert(path_hash.clone());
+        if let Err(e) = self.sender.send(path_info).await {
+            self.state.lock().await.in_flight.remove(&path_hash);
+            return Err(anyhow!(e));
+        }
+        Ok(())
     }
 
-    /// Waits for all workers to terminate, returning all results.
-    ///
-    /// TODO: Stream the results with another channel
-    pub async fn wait(self) -> HashMap<StorePath, Result<()>> {
+    /// Waits for all workers to terminate, returning the number of uploads
+    /// and the paths whose last upload failed.
+    pub async fn wait(self) -> PushResults {
         drop(self.sender);
 
-        join_all(self.workers)
-            .await
-            .into_iter()
-            .map(|joinresult| joinresult.unwrap())
-            .fold(HashMap::new(), |mut acc, results| {
-                acc.extend(results);
-                acc
-            })
+        for joinresult in join_all(self.workers).await {
+            joinresult.unwrap();
+        }
+
+        std::mem::take(&mut self.state.lock().await.results)
     }
 
     /// Creates a push plan.
@@ -244,9 +294,8 @@ impl Pusher {
         cache: CacheName,
         mp: MultiProgress,
         config: PushConfig,
-    ) -> HashMap<StorePath, Result<()>> {
-        let mut results = HashMap::new();
-
+        state: Arc<Mutex<PusherState>>,
+    ) {
         loop {
             let path_info = match receiver.recv().await {
                 Ok(path_info) => path_info,
@@ -268,10 +317,18 @@ impl Pusher {
             )
             .await;
 
-            results.insert(store_path, r);
+            let mut state = state.lock().await;
+            state.in_flight.remove(&store_path.to_hash());
+            match r {
+                Ok(()) => {
+                    state.results.uploaded += 1;
+                    state.results.failed.remove(&store_path);
+                }
+                Err(e) => {
+                    state.results.failed.insert(store_path, e);
+                }
+            }
         }
-
-        results
     }
 }
 
@@ -279,6 +336,7 @@ impl PushSession {
     pub fn with_pusher(pusher: Pusher, config: PushSessionConfig) -> Self {
         let (sender, receiver) = channel::unbounded();
         let (result_sender, result_receiver) = mpsc::channel(1);
+        let (failure_sender, failure_receiver) = watch::channel(None);
 
         let known_paths_mutex = Arc::new(Mutex::new(HashSet::new()));
 
@@ -292,6 +350,7 @@ impl PushSession {
             )
             .await
             {
+                let _ = failure_sender.send(Some(format!("{e:#}")));
                 let _ = result_sender.send(Err(e)).await;
             }
         });
@@ -299,6 +358,7 @@ impl PushSession {
         Self {
             sender,
             result_receiver,
+            failure_receiver,
         }
     }
 
@@ -307,7 +367,7 @@ impl PushSession {
         config: PushSessionConfig,
         known_paths_mutex: Arc<Mutex<HashSet<StorePathHash>>>,
         receiver: channel::Receiver<SessionQueueCommand>,
-        result_sender: mpsc::Sender<Result<HashMap<StorePath, Result<()>>>>,
+        result_sender: mpsc::Sender<Result<PushResults>>,
     ) -> Result<()> {
         let mut roots = HashSet::new();
 
@@ -356,6 +416,12 @@ impl PushSession {
                     .collect()
             };
 
+            let roots_vec = if config.keep_going {
+                Self::retain_valid_roots(&pusher.store, roots_vec).await?
+            } else {
+                roots_vec
+            };
+
             let mut plan = pusher
                 .plan(
                     roots_vec,
@@ -364,7 +430,8 @@ impl PushSession {
                     config.include_derivers,
                     config.ignore_upstream_cache_filter,
                 )
-                .await?;
+                .await
+                .context("failed to create push plan")?;
 
             let mut known_paths = known_paths_mutex.lock().await;
             plan.store_path_map
@@ -372,10 +439,20 @@ impl PushSession {
 
             // Push everything
             for (store_path_hash, path_info) in plan.store_path_map.into_iter() {
-                pusher.queue(path_info).await?;
+                pusher
+                    .queue(path_info)
+                    .await
+                    .with_context(|| format!("failed to queue upload job for {store_path_hash}"))?;
                 known_paths.insert(store_path_hash);
             }
 
+            // Forgetting a path costs only a larger missing-paths query
+            // later, since the server filters what it already has.
+            forget_known_paths(
+                &mut known_paths,
+                &pusher.state.lock().await.in_flight,
+                MAX_KNOWN_PATHS,
+            );
             drop(known_paths);
 
             if done {
@@ -386,8 +463,27 @@ impl PushSession {
         }
     }
 
-    /// Waits for all workers to terminate, returning all results.
-    pub async fn wait(mut self) -> Result<HashMap<StorePath, Result<()>>> {
+    /// Returns the roots that are valid store paths.
+    async fn retain_valid_roots(store: &NixStore, roots: Vec<StorePath>) -> Result<Vec<StorePath>> {
+        let mut valid = Vec::with_capacity(roots.len());
+
+        for root in roots {
+            if store.is_valid_path(root.clone()).await? {
+                valid.push(root);
+            } else {
+                tracing::debug!(
+                    "Skipping {}: not a valid store path",
+                    root.as_os_str().to_string_lossy()
+                );
+            }
+        }
+
+        Ok(valid)
+    }
+
+    /// Waits for all workers to terminate, returning the number of uploads
+    /// and the paths whose last upload failed.
+    pub async fn wait(mut self) -> Result<PushResults> {
         // The worker might have died, in which case these sends fail and its
         // error is waiting in the result channel.
         let _ = self.flush();
@@ -399,18 +495,49 @@ impl PushSession {
             .expect("Nothing in result channel")
     }
 
+    /// Subscribes to background worker failures.
+    ///
+    /// Long-running commands can use this to notice failures immediately
+    /// without consuming the normal completion result used by `wait`.
+    pub fn failure_receiver(&self) -> watch::Receiver<Option<String>> {
+        self.failure_receiver.clone()
+    }
+
     /// Queues multiple store paths to be pushed.
+    ///
+    /// Fails with the worker's error if the session has failed.
     pub fn queue_many(&self, store_paths: Vec<StorePath>) -> Result<()> {
-        self.sender
-            .send_blocking(SessionQueueCommand::Paths(store_paths))
-            .map_err(|e| anyhow!(e))
+        self.send(SessionQueueCommand::Paths(store_paths))
     }
 
     /// Flushes the worker queue.
+    ///
+    /// Fails with the worker's error if the session has failed.
     pub fn flush(&self) -> Result<()> {
-        self.sender
-            .send_blocking(SessionQueueCommand::Flush)
-            .map_err(|e| anyhow!(e))
+        self.send(SessionQueueCommand::Flush)
+    }
+
+    fn send(&self, command: SessionQueueCommand) -> Result<()> {
+        if self.sender.send_blocking(command).is_ok() {
+            return Ok(());
+        }
+
+        // The queue stays open until the worker's task has published its
+        // failure, so a closed queue with no failure means the worker panicked.
+        match self.failure_receiver.borrow().as_ref() {
+            Some(failure) => Err(anyhow!("push session failed: {failure}")),
+            None => Err(anyhow!("push session worker stopped unexpectedly")),
+        }
+    }
+}
+
+impl PushResults {
+    /// Returns an error if any path failed to upload.
+    pub fn into_result(self) -> Result<()> {
+        match self.failed.into_values().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -432,9 +559,11 @@ impl PushPlan {
         let closure = if no_closure {
             roots
         } else {
+            let num_roots = roots.len();
             store
                 .compute_fs_closure_multi(roots, false, include_outputs, include_derivers)
-                .await?
+                .await
+                .with_context(|| format!("failed to compute closure for {num_roots} roots"))?
         };
 
         let mut store_path_map: HashMap<StorePathHash, ValidPathInfo> = {
@@ -446,13 +575,20 @@ impl PushPlan {
                     let path_hash = path.to_hash();
 
                     async move {
-                        let path_info = store.query_path_info(path).await?;
+                        let path_name = path.as_os_str().to_string_lossy().into_owned();
+                        let path_info = store.query_path_info(path).await.with_context(|| {
+                            format!("failed to query path info for {path_name}")
+                        })?;
                         Ok((path_hash, path_info))
                     }
                 })
                 .collect::<Vec<_>>();
 
-            join_all(futures).await.into_iter().collect::<Result<_>>()?
+            join_all(futures)
+                .await
+                .into_iter()
+                .collect::<Result<_>>()
+                .context("failed to query path info for push plan")?
         };
 
         let num_all_paths = store_path_map.len();
@@ -489,7 +625,12 @@ impl PushPlan {
         let mut missing_path_hashes: HashSet<StorePathHash> = HashSet::new();
         let store_path_hashes: Vec<StorePathHash> = store_path_map.keys().cloned().collect();
         for batch in store_path_hashes.chunks(get_missing_paths::MAX_STORE_PATH_HASHES) {
-            let res = api.get_missing_paths(cache, batch.to_vec()).await?;
+            let res = api
+                .get_missing_paths(cache, batch.to_vec())
+                .await
+                .with_context(|| {
+                    format!("failed to query missing paths for cache {}", cache.as_str())
+                })?;
             missing_path_hashes.extend(res.missing_paths);
         }
         store_path_map.retain(|sph, _| missing_path_hashes.contains(sph));
@@ -635,7 +776,7 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>>> NarStreamProgress<S> {
 impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgress<S> {
     type Item = AtticResult<Vec<u8>>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.stream).as_mut().poll_next(cx) {
             Poll::Ready(Some(data)) => {
                 if let Ok(data) = &data {
@@ -646,6 +787,19 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
             }
             other => other,
         }
+    }
+}
+
+/// Clears `known_paths` once it holds more than `max` paths, except those in
+/// `in_flight`: a path still queued or uploading must stay known, or a later
+/// batch could queue it again and upload it twice.
+fn forget_known_paths(
+    known_paths: &mut HashSet<StorePathHash>,
+    in_flight: &HashSet<StorePathHash>,
+    max: usize,
+) {
+    if known_paths.len() > max {
+        known_paths.retain(|sph| in_flight.contains(sph));
     }
 }
 

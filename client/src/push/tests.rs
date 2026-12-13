@@ -187,6 +187,20 @@ async fn test_nar_stream_progress() {
 }
 
 #[test]
+fn test_forget_known_paths() {
+    let hash = |c: char| StorePathHash::new(c.to_string().repeat(32)).unwrap();
+    let all = HashSet::from([hash('a'), hash('b'), hash('c')]);
+    let in_flight = HashSet::from([hash('b'), hash('d')]);
+
+    let mut known_paths = all.clone();
+    forget_known_paths(&mut known_paths, &in_flight, 3);
+    assert_eq!(all, known_paths);
+
+    forget_known_paths(&mut known_paths, &in_flight, 2);
+    assert_eq!(HashSet::from([hash('b')]), known_paths);
+}
+
+#[test]
 fn test_is_signed_by_upstream() {
     let upstream = vec!["cache.nixos.org-1".to_string()];
     let sigs = |sigs: &[&str]| sigs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -408,10 +422,8 @@ async fn test_push() {
         }
         let results = pusher.wait().await;
 
-        assert_eq!(3, results.len());
-        for (path, result) in &results {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        assert_eq!(3, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
 
         let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
         assert_eq!(3, uploads.len());
@@ -461,15 +473,90 @@ async fn test_push_failure_is_per_path() {
         assert_eq!(3, uploaded.len());
         assert_eq!(3, uploaded.iter().collect::<HashSet<_>>().len());
 
-        for (path, result) in results {
-            if path.to_hash() == uploaded[0] {
-                let err = result.unwrap_err();
-                assert!(err.to_string().contains("boom"), "{err}");
-            } else {
-                result.unwrap();
-            }
-        }
+        assert_eq!(2, results.uploaded);
+        assert_eq!(1, results.failed.len(), "{:?}", results.failed);
+        let (path, err) = results.failed.into_iter().next().unwrap();
+        assert_eq!(uploaded[0], path.to_hash());
+        assert!(err.to_string().contains("boom"), "{err}");
     })
+    .await;
+}
+
+/// A path that fails and is then uploaded is not reported as failed.
+#[tokio::test]
+async fn test_push_success_clears_earlier_failure() {
+    with_store(
+        "push::tests::test_push_success_clears_earlier_failure",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
+            respond_uploaded(&fake);
+
+            let pusher = pusher(store.clone(), &fake, 1);
+            for info in path_infos(&store, &[&NO_DEPS, &NO_DEPS]).await {
+                pusher.queue(info).await.unwrap();
+            }
+            let results = pusher.wait().await;
+
+            assert_eq!(2, uploaded_hashes(&fake).len());
+            assert_eq!(1, results.uploaded);
+            assert!(results.failed.is_empty(), "{:?}", results.failed);
+        },
+    )
+    .await;
+}
+
+/// A path is in flight from when it is queued until its upload ends.
+#[tokio::test]
+async fn test_push_in_flight() {
+    with_store("push::tests::test_push_in_flight", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_uploaded(&fake);
+        fake.hold();
+
+        let pusher = pusher(store.clone(), &fake, 1);
+        for info in path_infos(&store, &[&NO_DEPS]).await {
+            pusher.queue(info).await.unwrap();
+        }
+        fake.wait_in_flight(1).await;
+        assert_eq!(
+            HashSet::from([hash_of(&NO_DEPS)]),
+            pusher.state.lock().await.in_flight
+        );
+
+        fake.release();
+        eventually("the upload to end", || {
+            pusher
+                .state
+                .try_lock()
+                .is_ok_and(|s| s.in_flight.is_empty())
+        })
+        .await;
+        pusher.wait().await.into_result().unwrap();
+    })
+    .await;
+}
+
+/// A path that cannot be queued is not left in flight.
+#[tokio::test]
+async fn test_push_queue_failure_is_not_in_flight() {
+    with_store(
+        "push::tests::test_push_queue_failure_is_not_in_flight",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+
+            // Without workers, nothing receives the jobs.
+            let pusher = pusher(store.clone(), &fake, 0);
+            for info in path_infos(&store, &[&NO_DEPS]).await {
+                pusher.queue(info).await.unwrap_err();
+            }
+
+            assert!(pusher.state.lock().await.in_flight.is_empty());
+        },
+    )
     .await;
 }
 
@@ -493,7 +580,7 @@ async fn test_push_concurrency() {
             fake.release();
             let results = pusher.wait().await;
 
-            assert_eq!(3, results.len());
+            assert_eq!(3, results.uploaded);
             assert_eq!(num_workers, fake.max_in_flight());
         }
     })
@@ -508,7 +595,8 @@ async fn test_push_nothing() {
 
         let results = pusher(store.clone(), &fake, 2).wait().await;
 
-        assert!(results.is_empty());
+        assert_eq!(0, results.uploaded);
+        assert!(results.failed.is_empty());
         assert!(fake.requests().is_empty());
     })
     .await;
@@ -538,9 +626,9 @@ async fn test_push_result_kinds() {
             pusher.queue(info).await.unwrap();
         }
 
-        for (path, result) in pusher.wait().await {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        let results = pusher.wait().await;
+        assert_eq!(2, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
         assert_eq!(2, uploaded_hashes(&fake).len());
     })
     .await;
@@ -569,9 +657,7 @@ async fn test_push_force_preamble() {
             .await
             .unwrap();
         pusher.queue(info).await.unwrap();
-        for (_, result) in pusher.wait().await {
-            result.unwrap();
-        }
+        pusher.wait().await.into_result().unwrap();
 
         let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
         assert_eq!(1, uploads.len());
@@ -592,11 +678,21 @@ async fn test_push_force_preamble() {
 }
 
 fn session(store: Arc<NixStore>, fake: &FakeServer, no_closure: bool) -> PushSession {
+    session_with(store, fake, no_closure, false)
+}
+
+fn session_with(
+    store: Arc<NixStore>,
+    fake: &FakeServer,
+    no_closure: bool,
+    keep_going: bool,
+) -> PushSession {
     pusher(store.clone(), fake, 2).into_push_session(PushSessionConfig {
         no_closure,
         include_outputs: false,
         include_derivers: false,
         ignore_upstream_cache_filter: false,
+        keep_going,
     })
 }
 
@@ -614,10 +710,8 @@ async fn test_session() {
             .unwrap();
         let results = session.wait().await.unwrap();
 
-        assert_eq!(3, results.len());
-        for (path, result) in &results {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        assert_eq!(3, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
         let uploaded: HashSet<_> = uploaded_hashes(&fake).into_iter().collect();
         let closure: HashSet<_> = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]
             .into_iter()
@@ -688,7 +782,8 @@ async fn test_session_retries_failed_path() {
         let results = session.wait().await.unwrap();
 
         assert_eq!(2, uploaded_hashes(&fake).len());
-        assert!(results[&path_of(&store, &NO_DEPS)].is_ok());
+        assert_eq!(1, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
     })
     .await;
 }
@@ -706,13 +801,106 @@ async fn test_session_reports_server_error() {
         );
 
         let session = session(store.clone(), &fake, true);
+        let failure = session.failure_receiver();
         session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
-        // Once the worker has died, sending to it fails.
-        eventually("the session worker to stop", || session.flush().is_err()).await;
+        eventually("the session failure", || failure.borrow().is_some()).await;
+        let message = failure.borrow().clone().unwrap();
+        assert!(message.contains("boom"), "{message}");
+
+        // Sending to the dead worker reports its error, without consuming it.
+        let err = session
+            .queue_many(vec![path_of(&store, &NO_DEPS)])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        let err = session.flush().unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
 
         let err = session.wait().await.unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
     })
+    .await;
+}
+
+/// With `keep_going`, a queued root that is not valid is skipped and the
+/// rest of its batch is still pushed.
+#[tokio::test]
+async fn test_session_keep_going_skips_invalid_root() {
+    with_store(
+        "push::tests::test_session_keep_going_skips_invalid_root",
+        async {
+            let store = store();
+            let absent = store.parse_store_path(ABSENT_PATH).unwrap();
+
+            for no_closure in [false, true] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&NO_DEPS]);
+                respond_uploaded(&fake);
+
+                let session = session_with(store.clone(), &fake, no_closure, true);
+                session
+                    .queue_many(vec![absent.clone(), path_of(&store, &NO_DEPS)])
+                    .unwrap();
+                let results = session.wait().await.unwrap();
+
+                assert_eq!(1, results.uploaded, "no_closure {no_closure}");
+                assert!(results.failed.is_empty(), "{:?}", results.failed);
+                assert_eq!(vec![hash_of(&NO_DEPS)], uploaded_hashes(&fake));
+            }
+        },
+    )
+    .await;
+}
+
+/// Without `keep_going`, a queued root that is not valid ends the session.
+#[tokio::test]
+async fn test_session_invalid_root_is_fatal() {
+    with_store("push::tests::test_session_invalid_root_is_fatal", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+
+        let session = session(store.clone(), &fake, false);
+        session
+            .queue_many(vec![store.parse_store_path(ABSENT_PATH).unwrap()])
+            .unwrap();
+        let err = session.wait().await.unwrap_err();
+
+        assert!(
+            matches!(
+                err.root_cause().downcast_ref::<AtticError>(),
+                Some(AtticError::CxxError { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(fake.requests().is_empty());
+    })
+    .await;
+}
+
+/// `keep_going` only skips invalid roots: a server error still ends the
+/// session.
+#[tokio::test]
+async fn test_session_keep_going_server_error_is_fatal() {
+    with_store(
+        "push::tests::test_session_keep_going_server_error_is_fatal",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond_json(
+                Method::POST,
+                MISSING_PATHS,
+                500,
+                &json!({"code": 500, "error": "InternalServerError", "message": "boom"}),
+            );
+
+            let session = session_with(store.clone(), &fake, true, true);
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            eventually("the session failure", || failure.borrow().is_some()).await;
+
+            let err = session.wait().await.unwrap_err();
+            assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        },
+    )
     .await;
 }
 
@@ -724,7 +912,8 @@ async fn test_session_nothing() {
 
         let results = session(store.clone(), &fake, false).wait().await.unwrap();
 
-        assert!(results.is_empty());
+        assert_eq!(0, results.uploaded);
+        assert!(results.failed.is_empty());
         assert!(fake.requests().is_empty());
     })
     .await;
@@ -781,9 +970,7 @@ async fn test_push_to_real_server() {
         for (_, info) in plan.store_path_map {
             pusher.queue(info).await.unwrap();
         }
-        for (path, result) in pusher.wait().await {
-            assert!(result.is_ok(), "{path:?}: {result:?}");
-        }
+        pusher.wait().await.into_result().unwrap();
 
         let closure: Vec<_> = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]
             .into_iter()
