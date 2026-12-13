@@ -98,19 +98,13 @@ impl NixNetrc {
             .as_ref()
             .ok_or_else(|| anyhow!("Don't know how to save the netrc"))?;
 
-        // Replace the file a symlink points to, not the symlink. A dangling
-        // symlink has no such file, so it is replaced itself.
-        let target = match fs::canonicalize(path).await {
-            Ok(target) => target,
-            Err(e) if e.kind() == ErrorKind::NotFound => path.clone(),
-            Err(e) => return Err(e.into()),
-        };
+        let target = replacement_target(path).await?;
 
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir).await?;
         }
 
-        match write_replacing(&target, &self.text).await {
+        match write_replacing(&target, &self.text, FILE_MODE, false).await {
             Ok(()) => Ok(()),
             // The atomic replacement needs to create a file in the directory.
             // When only the file itself is writable, write it in place,
@@ -225,8 +219,37 @@ pub fn machine_name(url: &Url) -> Option<&str> {
     )
 }
 
+/// Returns the file that saving to `path` replaces: the file a symlink
+/// points to, not the symlink. A dangling symlink has no such file, so it is
+/// replaced itself.
+pub(crate) async fn replacement_target(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::canonicalize(path).await {
+        Ok(target) => Ok(target),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes `text` to a new file next to `path` and renames it over `path`.
-async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+///
+/// The new file gets the mode of the file at `path` if `keep_mode` is set
+/// and that file exists, or else `mode` less the umask.
+pub(crate) async fn write_replacing(
+    path: &Path,
+    text: &str,
+    mode: u32,
+    keep_mode: bool,
+) -> std::io::Result<()> {
+    let old_permissions = if keep_mode {
+        match fs::metadata(path).await {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let nanos = SystemTime::now()
@@ -235,14 +258,24 @@ async fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
         .as_nanos();
     let temp = dir.join(format!(".{name}.atticus-{}-{nanos}", std::process::id()));
 
+    // Owner-only until it has the old mode, so no one else can open it and
+    // read what is written next.
+    let create_mode = if old_permissions.is_some() {
+        0o600
+    } else {
+        mode
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(FILE_MODE)
+        .mode(create_mode)
         .open(&temp)
         .await?;
 
     let result = async {
+        if let Some(permissions) = old_permissions {
+            file.set_permissions(permissions).await?;
+        }
         file.write_all(text.as_bytes()).await?;
         // tokio reports a failed background write on flush, not on sync_all.
         file.flush().await?;

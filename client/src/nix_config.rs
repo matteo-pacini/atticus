@@ -4,6 +4,7 @@
 //! binary caches while trying to keep the formatting intact.
 
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
@@ -11,6 +12,8 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use tokio::fs;
 use xdg::BaseDirectories;
+
+use crate::nix_netrc::{replacement_target, write_replacing};
 
 lazy_static! {
     static ref COMMENT_LINE: Regex = {
@@ -24,6 +27,9 @@ lazy_static! {
         Regex::new(r"^(?P<whitespace_s>\s*)(?P<key>[^\s]+)(?P<whitespace_l>\s+)=(?P<whitespace_r>\s+)(?P<value>[^#]+)(?P<comment>#.*)?$").unwrap()
     };
 }
+
+/// The permission a new nix.conf gets, less the umask.
+const FILE_MODE: u32 = 0o666;
 
 /// The server of cache.nixos.org.
 const CACHE_NIXOS_ORG_SUBSTITUTER: &str = "https://cache.nixos.org";
@@ -75,12 +81,30 @@ impl NixConfig {
     }
 
     /// Saves the modified configuration file.
+    ///
+    /// The new contents are written to a temporary file next to nix.conf,
+    /// which then replaces it, so a failed write leaves the old file intact.
+    /// An existing nix.conf keeps its mode, and one that can't be written in
+    /// place is refused. If nix.conf is a symlink, the file it points to is
+    /// replaced; a dangling symlink is replaced by a regular file. The
+    /// directory is created if it doesn't exist.
     pub async fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
+            let target = replacement_target(path).await?;
+
+            // Refuse what a write in place would refuse, such as a read-only
+            // file or one in a read-only Nix store, rather than replacing it
+            // through a writable directory.
+            match fs::OpenOptions::new().write(true).open(&target).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            if let Some(dir) = target.parent() {
                 fs::create_dir_all(dir).await?;
             }
-            fs::write(path, self.to_string()).await?;
+            write_replacing(&target, &self.to_string(), FILE_MODE, true).await?;
             Ok(())
         } else {
             Err(anyhow!("Don't know how to save the nix.conf"))
@@ -213,7 +237,12 @@ impl fmt::Display for Line {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    use crate::testing::child::{CHILD_ENV, is_child};
 
     #[test]
     fn test_nix_config_parse_line() {
@@ -392,5 +421,149 @@ mod tests {
 
         config.path = None;
         assert!(config.save().await.is_err());
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A new nix.conf gets the usual mode for a new file; an existing one
+    /// keeps its mode.
+    #[tokio::test]
+    async fn test_nix_config_save_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nix.conf");
+        let reference = dir.path().join("reference");
+        std::fs::write(&reference, "").unwrap();
+
+        let mut config = NixConfig::load(Some(path.clone())).await.unwrap();
+        config.add_substituter("https://a.example");
+        config.save().await.unwrap();
+        assert_eq!(mode(&reference), mode(&path));
+
+        for existing in [0o640, 0o664] {
+            std::fs::set_permissions(&path, Permissions::from_mode(existing)).unwrap();
+            config.save().await.unwrap();
+            assert_eq!(existing, mode(&path));
+        }
+    }
+
+    /// Saving through a symlinked nix.conf replaces the file it points to
+    /// and keeps the symlink.
+    #[tokio::test]
+    async fn test_nix_config_save_through_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles/nix.conf");
+        std::fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        std::fs::write(&target, "cores = 4\n").unwrap();
+        let link = dir.path().join("nix.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut config = NixConfig::load(Some(link.clone())).await.unwrap();
+        config.add_substituter("https://a.example");
+        config.save().await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            config.to_string(),
+            std::fs::read_to_string(&target).unwrap()
+        );
+    }
+
+    /// A dangling symlink is replaced by a regular file; its target is not
+    /// created.
+    #[tokio::test]
+    async fn test_nix_config_save_through_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing");
+        let link = dir.path().join("nix.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut config = NixConfig::load(Some(link.clone())).await.unwrap();
+        config.add_substituter("https://a.example");
+        config.save().await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(config.to_string(), std::fs::read_to_string(&link).unwrap());
+        assert!(!target.exists());
+    }
+
+    /// A nix.conf that can't be written in place is left alone, even in a
+    /// writable directory and through a symlink.
+    #[tokio::test]
+    async fn test_nix_config_save_refuses_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nix.conf");
+        let old = "cores = 4\n";
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o444)).unwrap();
+
+        // Permissions don't stop root: there is no read-only file to test.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        for config_path in [&path, &link] {
+            let mut config = NixConfig::load(Some(config_path.clone())).await.unwrap();
+            config.add_substituter("https://a.example");
+            assert!(config.save().await.is_err());
+            assert_eq!(old, std::fs::read_to_string(&path).unwrap());
+        }
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(0o444, mode(&path));
+    }
+
+    /// Saves a nix.conf at `ATTICUS_TEST_NIX_CONF` in a child process that
+    /// may not grow any file, and checks that the save fails; does nothing in
+    /// a normal test run.
+    #[tokio::test]
+    async fn child_save_without_room() {
+        if !is_child("nix_config::tests::child_save_without_room") {
+            return;
+        }
+
+        let path = PathBuf::from(std::env::var_os("ATTICUS_TEST_NIX_CONF").unwrap());
+        let mut config = NixConfig::load(Some(path)).await.unwrap();
+        config.add_substituter("https://b.example");
+        assert!(
+            config.save().await.is_err(),
+            "the save should run out of room"
+        );
+    }
+
+    /// A save that fails part-way, as on a full disk or over quota, leaves
+    /// nix.conf as it was.
+    #[test]
+    fn test_nix_config_failed_save_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nix.conf");
+        let old = "substituters = https://a.example\n";
+        std::fs::write(&path, old).unwrap();
+
+        // RLIMIT_FSIZE 0 makes every write that grows a file fail with EFBIG;
+        // SIGXFSZ is ignored so that it doesn't kill the child instead.
+        let test = "nix_config::tests::child_save_without_room";
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test)
+            .env("ATTICUS_TEST_NIX_CONF", &path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert_eq!(old, std::fs::read_to_string(&path).unwrap());
+        // The temporary file is gone.
+        assert_eq!(1, std::fs::read_dir(dir.path()).unwrap().count());
     }
 }
