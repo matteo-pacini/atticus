@@ -9,7 +9,7 @@ use crate::cache::CacheRef;
 use crate::cli::Opts;
 use crate::config::Config;
 use crate::nix_config::NixConfig;
-use crate::nix_netrc::NixNetrc;
+use crate::nix_netrc::{NixNetrc, machine_name};
 use attic::netrc::netrc_token_problem;
 
 #[cfg(test)]
@@ -115,15 +115,13 @@ pub async fn run(
         eprintln!("+ Access Token");
 
         let mut nix_netrc = NixNetrc::load(netrc).await?;
-        let host = Url::parse(&substituter)?
-            .host()
-            .map(|h| h.to_string())
-            .ok_or_else(|| {
-                anyhow!(
-                    "The binary cache endpoint {substituter} has no host to give the access token for."
-                )
-            })?;
-        nix_netrc.add_token(host, token.to_string(), sub.allow_long_token)?;
+        let url = Url::parse(&substituter)?;
+        let host = machine_name(&url).ok_or_else(|| {
+            anyhow!(
+                "The binary cache endpoint {substituter} has no host to give the access token for."
+            )
+        })?;
+        nix_netrc.add_token(host.to_string(), token.to_string(), sub.allow_long_token)?;
         nix_netrc
             .save()
             .await
@@ -160,7 +158,7 @@ fn render(format: PrintFormat, substituter: &str, public_key: &str, is_private: 
     if is_private {
         let host = Url::parse(substituter)
             .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
+            .and_then(|url| machine_name(&url).map(str::to_string))
             .unwrap_or_else(|| "<HOST>".to_string());
         let machine = format!("  machine {host} password <TOKEN>");
         token_note = match format {

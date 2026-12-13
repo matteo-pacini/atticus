@@ -12,6 +12,7 @@ use crate::api::{ApiClient, parse_endpoint};
 use crate::cache::ServerName;
 use crate::cli::Opts;
 use crate::config::{Config, Redacted, ServerConfig, ServerTokenConfig};
+use crate::nix_netrc::machine_name;
 
 #[cfg(test)]
 mod tests;
@@ -128,7 +129,7 @@ fn run_with(
         (None, None) => None,
     };
 
-    let mut config_m = config.as_mut();
+    let config_m = config.as_mut();
 
     if let Some(server) = config_m.servers.get_mut(&sub.name) {
         eprintln!("✍️ Overwriting server \"{}\"", sub.name.as_str());
@@ -154,7 +155,9 @@ fn run_with(
         config_m.default_server = Some(sub.name.to_owned());
     }
 
-    Ok(())
+    config
+        .save()
+        .context("Could not save the modified configuration")
 }
 
 /// Reads a token from standard input, without surrounding whitespace.
@@ -222,8 +225,7 @@ fn login_ephemeral(
                     token: token.clone(),
                 },
             )?;
-            let host = endpoint
-                .host_str()
+            let host = machine_name(&endpoint)
                 .ok_or_else(|| anyhow!("The endpoint {endpoint} has no host"))?;
             let nix_config = var("NIX_CONFIG")
                 .map(|value| {

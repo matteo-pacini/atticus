@@ -74,6 +74,28 @@ async fn test_use() {
     assert_eq!(fake.requests()[0].headers["authorization"], "bearer secret");
 }
 
+/// For an IPv6 substituter, the netrc entry names the address without the
+/// URL's brackets, the host name curl (and so Nix) looks up in the netrc.
+#[tokio::test]
+async fn test_use_ipv6_substituter() {
+    let fake = FakeServer::start().await;
+    fake.respond_json(
+        Method::GET,
+        CACHE_CONFIG,
+        200,
+        &cache_config("http://[::1]:8080/demo", Some("demo:key")),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = client_config(dir.path(), fake.url(), Some("secret"));
+
+    use_demo(config, dir.path()).await.unwrap();
+
+    assert_eq!(
+        "machine ::1\npassword secret\n",
+        fs::read_to_string(dir.path().join("nix/netrc")).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn test_use_twice() {
     let fake = FakeServer::start().await;
@@ -379,6 +401,20 @@ fn test_render_substituter_without_host() {
     assert!(
         render(PrintFormat::NixConf, "file:///srv/cache", "demo:key", true)
             .contains("#   machine <HOST> password <TOKEN>\n")
+    );
+}
+
+/// The hint for an IPv6 substituter names the address without brackets.
+#[test]
+fn test_render_ipv6_substituter() {
+    assert!(
+        render(
+            PrintFormat::NixConf,
+            "http://[::1]:8080/demo",
+            "demo:key",
+            true
+        )
+        .contains("#   machine ::1 password <TOKEN>\n")
     );
 }
 
