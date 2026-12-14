@@ -52,9 +52,15 @@ atticusadm make-token --sub alice --validity '3 months' \
 
 The [Tutorial](https://github.com/matteo-pacini/atticus/wiki/Tutorial) walks through this in about 15 minutes, and it works on macOS too.
 
+### Releases
+
+To pin a release, add its tag to the flake reference, for example `nix shell github:matteo-pacini/atticus/v2026.12.13` or the input `atticus.url = "github:matteo-pacini/atticus/v2026.12.13";`.
+Without a tag you get the latest `main`.
+Each [release](https://github.com/matteo-pacini/atticus/releases) also has static Linux binaries (x86_64 and aarch64) with SHA-256 checksums.
+
 ### NixOS
 
-Add the flake input `atticus.url = "github:matteo-pacini/atticus";`, then:
+Add the flake input `atticus.url = "github:matteo-pacini/atticus";` (or pin a [release](#releases)), then:
 
 ```nix
 {

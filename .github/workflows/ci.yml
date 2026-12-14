@@ -242,27 +242,14 @@ jobs:
       - uses: ./.github/actions/setup-nix
       - name: nix build
         run: nix build -L --no-link .#atticus-client-static .#atticus-server-static
-      # On aarch64 a broken static link can still succeed, with an FHS
-      # interpreter that does not exist at run time.
+      # The same check as the release workflow's.
       - name: Check the binaries are static
         shell: bash
         run: |
           set -eu
           for attr in atticus-client-static atticus-server-static; do
             out=$(nix build --no-link --print-out-paths ".#$attr")
-            for bin in "$out"/bin/*; do
-              headers=$(readelf -lW "$bin")
-              if grep -q INTERP <<<"$headers"; then
-                echo "::error::$bin has an ELF interpreter"
-                exit 1
-              fi
-              dynamic=$(readelf -dW "$bin")
-              if grep -q '(NEEDED)' <<<"$dynamic"; then
-                echo "::error::$bin needs shared libraries"
-                exit 1
-              fi
-              "$bin" --version
-            done
+            .ci/check-static.sh "$out"/bin/*
           done
 
   unit-tests:

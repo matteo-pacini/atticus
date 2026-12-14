@@ -148,7 +148,7 @@ safe: an error runs them. A macOS failure on `main` gets a prompt fix PR.
 | `build (aarch64-darwin)` | the packages | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
 | `unit-tests (<runner>, nix <key>)` | builds `attic-tests` for `<key>` and runs every test binary, on the Linux runners | no | yes, unless docs-only |
 | `unit-tests (macos-latest, nix 2.34)` | the same on macOS | no | on a push; in a PR only for macOS paths, unless docs-only; not in `ci-ok`'s `needs`, informational |
-| `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
+| `build-static (<system>)` | the static client and server on x86_64-linux and aarch64-linux, then checks for no INTERP or NEEDED and runs `--version` (`.ci/check-static.sh`, shared with the release workflow) | no | on a push to `main` or a `v*` tag only; not in `ci-ok`'s `needs`, informational |
 | `deny` | `cargo deny check advisories bans licenses sources` | yes, if deps changed | yes, if deps changed |
 
 | System | Coverage |
@@ -226,6 +226,42 @@ unmaintained and unsound advisories are warnings. Run it locally with
 isn't a PR check. On failure it opens an issue labelled `cargo-deny`, or
 comments on the open one. It never closes the issue. GitHub disables
 scheduled workflows after 60 days without repository activity.
+
+## Releases
+
+Only the maintainer cuts a release, by pushing a `v<YYYY>.<MM>.<DD>` tag on
+a commit on `main`. A tag ruleset restricts creating, moving and deleting
+`v*` tags to repository admins. Agents never create tags or releases.
+
+`.github/workflows/release.yml` runs on the tag push. It refuses to go on
+unless `.github/release-notes/<tag>.md` exists and is non-empty at the tagged
+commit, the commit is on `main`, and no release or draft for the tag exists.
+It then builds the static client and server on x86_64-linux and
+aarch64-linux, checks them with `.ci/check-static.sh`, packages each system
+with `.ci/release-package.sh` into `atticus-<tag>-<system>.tar.gz`
+(`atticus`, `atticusd`, `atticusadm` and `LICENSE`), writes `SHA256SUMS`
+with `.ci/release-checksums.sh` and attests each tarball's build provenance
+(Sigstore, `gh attestation verify`). Last, it creates a draft release with
+the notes file as its body and every asset attached, checks the assets
+(`.ci/release-verify-assets.sh`) and that the tag has not moved, publishes the
+draft, and checks again. It uses only `GITHUB_TOKEN`, and only the release
+job can write.
+
+Releases are immutable (a repository setting): publishing locks the tag and
+the assets, though the title and notes stay editable. A published release
+can be deleted, but its tag name can never be used again. A run that fails
+before publishing leaves at most a draft. Delete it with
+`gh release delete <tag>` (never `--cleanup-tag`) and re-run the workflow. A
+mistake found after publishing costs the tag: fix it on `main` and tag a new
+version.
+
+A manual run (`workflow_dispatch`, with a `tag` input) is a dry run: it does
+everything up to the release on the selected ref, and uploads the tarballs and
+`SHA256SUMS` as one workflow artifact instead. It is read-only, so the
+draft, publish and attestation steps run only on the real tag push. Run a
+dry run on `main` before tagging. To dry-run the packaging locally, run
+`.ci/release-package.sh <tag> x86_64-linux <dir>`, then
+`.ci/release-checksums.sh <dir> <tag> x86_64-linux`.
 
 ## Pull requests
 
@@ -392,7 +428,9 @@ the same style, and the issue is updated from it after merge.
   server.
 - **User docs.** User and admin documentation lives in the GitHub wiki
   (https://github.com/matteo-pacini/atticus/wiki), not in the repo. Do not add
-  docs files to the repo, and never edit the wiki from a PR. A PR that changes
+  docs files to the repo, and never edit the wiki from a PR. The one exception
+  is `.github/release-notes/<tag>.md`, the body of each release (see
+  **Releases**). A PR that changes
   documented behaviour (CLI, config keys, the NixOS module, deployment,
   migration from attic) ends its description with a `## Wiki` section of
   wiki-ready markdown: for each page touched, the page name and either its full
