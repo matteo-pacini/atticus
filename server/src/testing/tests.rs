@@ -1,7 +1,8 @@
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
+use futures::FutureExt;
 use sea_orm::ActiveValue::Set;
-use sea_orm::EntityTrait;
+use sea_orm::{ConnectionTrait, EntityTrait};
 
 use super::{Signing, TestServer, TokenSpec};
 use crate::access::SigningKey;
@@ -138,4 +139,25 @@ async fn seeded_rows_are_found_by_object_lookup() {
     assert_eq!(found_cache.id, cache.id);
     assert_eq!(found_nar.id, nar.id);
     assert_eq!(chunks, vec![Some(chunk), None]);
+}
+
+/// A query cancelled while the pool hands out its idle connection leaves the
+/// in-memory database in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_query_keeps_the_in_memory_database() {
+    let server = TestServer::new().await;
+    server.seed_cache("demo", |_| {}).await;
+    let pool = server.db().get_sqlite_connection_pool();
+
+    // A single cancellation rarely lands during the ping in `acquire`, so
+    // try many.
+    for _ in 0..2000 {
+        // Each attempt must find the connection idle in the pool.
+        while pool.size() == 1 && pool.num_idle() != 1 {
+            tokio::task::yield_now().await;
+        }
+        let _ = server.db().execute_unprepared("SELECT 1").now_or_never();
+    }
+
+    assert_eq!(Cache::find().all(server.db()).await.unwrap().len(), 1);
 }

@@ -369,6 +369,12 @@ pub async fn connect_database(config: &DatabaseConfig) -> ServerResult<DatabaseC
             .busy_timeout(busy_timeout)
     });
 
+    // The ping before handing out an idle connection is an await inside
+    // `acquire`: a query cancelled there closes the pool's only SQLite
+    // connection, and for `sqlite::memory:` that is the whole database.
+    #[cfg(any(test, feature = "testing"))]
+    options.map_sqlx_sqlite_pool_opts(|opts| opts.test_before_acquire(false));
+
     Database::connect(options)
         .await
         .map_err(ServerError::database_error)
