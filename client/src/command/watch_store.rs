@@ -58,8 +58,8 @@ impl WatchStore {
             num_workers: self.jobs,
             force_preamble: self.force_preamble,
             retry: self.retry.policy(config.push.as_ref()),
-            // Later builds bring more paths, which deserve all their tries
-            limit_tries: false,
+            // Nothing looks later for paths that were missed
+            wait_for_server: true,
         }
     }
 }
@@ -170,7 +170,7 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
             }
             _ = &mut ctrl_c => {
                 let results = tokio::select! {
-                    results = session.wait() => {
+                    results = session.finish() => {
                         results.context("failed to shut down push session")?
                     }
                     _ = tokio::signal::ctrl_c() => {

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,7 +74,7 @@ fn push_config(num_workers: usize) -> PushConfig {
             tries: 1,
             first_wait: Duration::from_millis(1),
         },
-        limit_tries: true,
+        wait_for_server: false,
     }
 }
 
@@ -226,6 +227,33 @@ fn test_forget_known_paths() {
 
     forget_known_paths(&mut known_paths, &in_flight, 2);
     assert_eq!(HashSet::from([hash('b')]), known_paths);
+}
+
+/// A path that failed on all its tries is forgotten, unless it is queued again.
+#[test]
+fn test_forget_failed_paths() {
+    let path = |c: char| {
+        let path = format!("/nix/store/{}-x", c.to_string().repeat(32));
+        StorePath::parse_store_path(Path::new("/nix/store"), Path::new(&path)).unwrap()
+    };
+    let mut state = PusherState::default();
+    for (c, error) in [
+        ('a', gave_up(Step::Upload).into()),
+        ('b', gave_up(Step::Upload).into()),
+        ('d', anyhow!("failed for good")),
+    ] {
+        let at = Instant::now();
+        let failed = &mut state.results.failed;
+        failed.insert(path(c), FailedUpload { at, error });
+    }
+    state.in_flight.insert(path('b').to_hash());
+
+    let mut known_paths = ['a', 'b', 'c', 'd'].map(|c| path(c).to_hash()).into();
+    forget_failed_paths(&mut known_paths, &state);
+    assert_eq!(
+        HashSet::from(['b', 'c', 'd'].map(|c| path(c).to_hash())),
+        known_paths
+    );
 }
 
 #[test]
@@ -722,6 +750,52 @@ fn session_with(
     })
 }
 
+const SHORT_WAIT: Duration = Duration::from_millis(1);
+
+/// A wait that only a finishing session ends within a test.
+const LONG_WAIT: Duration = Duration::from_secs(3600);
+
+/// A session that waits for the server, which has already answered it once,
+/// and its uploader.
+fn waiting_session(
+    store: &Arc<NixStore>,
+    fake: &FakeServer,
+    num_workers: usize,
+    tries: u32,
+    first_wait: Duration,
+) -> (PushSession, Uploader) {
+    let mut config = push_config(num_workers);
+    config.retry = RetryPolicy { tries, first_wait };
+    config.wait_for_server = true;
+    let pusher = pusher_with(store.clone(), fake, config);
+    let uploader = pusher.uploader.clone();
+    uploader.state.try_lock().unwrap().contacted = true;
+    let session = pusher.into_push_session(PushSessionConfig {
+        no_closure: true,
+        include_outputs: false,
+        include_derivers: false,
+        ignore_upstream_cache_filter: false,
+        keep_going: true,
+    });
+    (session, uploader)
+}
+
+/// The error of a request that failed twice at `step`.
+fn gave_up(step: Step) -> GaveUp {
+    GaveUp {
+        cause: "boom".to_string(),
+        tries: 2,
+        step,
+        new_uploads: 0,
+    }
+}
+
+/// Polls until `n` requests of `uploader` are waiting for their next try.
+async fn wait_for_waits(uploader: &Uploader, n: usize) {
+    // Only a waiting request listens for the end of the waits.
+    eventually("the waits", || uploader.finishing.receiver_count() == n).await;
+}
+
 #[tokio::test]
 async fn test_session() {
     with_store("push::tests::test_session", async {
@@ -789,27 +863,37 @@ async fn test_session_dedup_across_batches() {
     .await;
 }
 
+/// A path whose upload failed on all its tries is uploaded by a later batch that
+/// includes it. One that failed for good is not, nor with retrying turned off.
 #[tokio::test]
-#[ignore = "a path whose upload failed is never retried within the same push session"]
 async fn test_session_retries_failed_path() {
     with_store("push::tests::test_session_retries_failed_path", async {
         let store = store();
-        let fake = FakeServer::start().await;
-        respond_missing(&fake, &[&NO_DEPS]);
-        fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
-        respond_uploaded(&fake);
 
-        let session = session(store.clone(), &fake, true);
-        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
-        session.flush().unwrap();
-        eventually("the first upload", || uploaded_hashes(&fake).len() == 1).await;
+        for (status, tries, uploads, retried) in [(500, 1, 1, 0), (500, 2, 2, 1), (400, 2, 1, 0)] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS]);
+            for _ in 0..uploads {
+                fake.respond(Method::PUT, UPLOAD_PATH, status, "boom");
+            }
+            respond_uploaded(&fake);
 
-        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
-        let results = session.wait().await.unwrap();
+            let (session, uploader) = waiting_session(&store, &fake, 1, tries, SHORT_WAIT);
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            eventually("the failure", || {
+                let state = uploader.state.try_lock();
+                state.is_ok_and(|s| s.results.failed.len() == 1)
+            })
+            .await;
 
-        assert_eq!(2, uploaded_hashes(&fake).len());
-        assert_eq!(1, results.uploaded);
-        assert!(results.failed.is_empty(), "{:?}", results.failed);
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            let results = session.wait().await.unwrap();
+
+            assert_eq!(uploads + retried, uploaded_hashes(&fake).len());
+            assert_eq!(retried, results.uploaded);
+            assert_eq!(1 - retried, results.failed.len());
+        }
     })
     .await;
 }
@@ -902,31 +986,30 @@ async fn test_session_invalid_root_is_fatal() {
     .await;
 }
 
-/// `keep_going` only skips invalid roots: a server error still ends the
-/// session.
+/// A session that waits for the server still ends if the first question
+/// fails.
 #[tokio::test]
-async fn test_session_keep_going_server_error_is_fatal() {
-    with_store(
-        "push::tests::test_session_keep_going_server_error_is_fatal",
-        async {
-            let store = store();
-            let fake = FakeServer::start().await;
-            fake.respond_json(
-                Method::POST,
-                MISSING_PATHS,
-                500,
-                &json!({"code": 500, "error": "InternalServerError", "message": "boom"}),
-            );
+async fn test_session_first_contact_is_fatal() {
+    with_store("push::tests::test_session_first_contact_is_fatal", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        fake.respond_json(
+            Method::POST,
+            MISSING_PATHS,
+            500,
+            &json!({"code": 500, "error": "InternalServerError", "message": "boom"}),
+        );
 
-            let session = session_with(store.clone(), &fake, true, true);
-            let failure = session.failure_receiver();
-            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
-            eventually("the session failure", || failure.borrow().is_some()).await;
+        let (session, uploader) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+        uploader.state.lock().await.contacted = false;
+        let failure = session.failure_receiver();
+        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+        eventually("the session failure", || failure.borrow().is_some()).await;
 
-            let err = session.wait().await.unwrap_err();
-            assert!(format!("{err:#}").contains("boom"), "{err:#}");
-        },
-    )
+        let err = session.wait().await.unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        assert_eq!(1, fake.requests().len());
+    })
     .await;
 }
 
@@ -1554,6 +1637,538 @@ async fn test_session_finishes_uploads_before_failing() {
     .await;
 }
 
+/// Uploads wait for a server that is gone for longer than all the tries, and
+/// each path is then uploaded once.
+#[tokio::test]
+async fn test_outage_during_upload() {
+    with_store("push::tests::test_outage_during_upload", async {
+        let store = store();
+        let nars = [&WITH_DEPS_C, &NO_DEPS];
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &nars);
+        for _ in 0..8 {
+            fake.fail(Method::POST, MISSING_PATHS, Fault::DropRequest);
+        }
+        respond_missing(&fake, &nars);
+        for _ in nars {
+            fake.fail(Method::PUT, UPLOAD_PATH, Fault::DropReply);
+        }
+        respond_uploaded(&fake);
+
+        let (session, _) = waiting_session(&store, &fake, 2, 2, SHORT_WAIT);
+        fake.hold_route(Method::PUT, UPLOAD_PATH);
+        session
+            .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+            .unwrap();
+        session.flush().unwrap();
+        // Both first tries fail before the outage goes on.
+        eventually("the uploads", || uploaded_hashes(&fake).len() == 2).await;
+        fake.hold_route(Method::POST, MISSING_PATHS);
+        eventually("the questions", || {
+            requests_to(&fake, Method::POST, MISSING_PATHS).len() == 3
+        })
+        .await;
+        fake.release();
+
+        let results = session.wait().await.unwrap();
+        assert_eq!(2, results.uploaded);
+        results.into_result().unwrap();
+        let uploads = uploaded_hashes(&fake);
+        assert_eq!(4, uploads.len());
+        assert_eq!(
+            HashSet::from(nars.map(hash_of)),
+            uploads[2..].iter().cloned().collect()
+        );
+    })
+    .await;
+}
+
+/// Planning waits for the server too. Rejections in between don't end the
+/// session as long as fewer than the number of tries follow each other.
+#[tokio::test]
+async fn test_outage_during_planning() {
+    with_store("push::tests::test_outage_during_planning", async {
+        let store = store();
+
+        for outage in [
+            [502, 502, 502, 502, 502, 502],
+            [500, 500, 500, 500, 401, 403],
+            [401, 401, 500, 401, 401, 500],
+        ] {
+            let fake = FakeServer::start().await;
+            for status in outage {
+                fake.respond(Method::POST, MISSING_PATHS, status, "down");
+            }
+            respond_missing(&fake, &[&NO_DEPS]);
+            respond_uploaded(&fake);
+
+            let (session, _) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            let results = session.wait().await.unwrap();
+
+            assert_eq!(1, results.uploaded, "{outage:?}");
+            results.into_result().unwrap();
+            assert_eq!(7, queried_hashes(&fake).len(), "{outage:?}");
+            assert_eq!(1, uploaded_hashes(&fake).len(), "{outage:?}");
+        }
+    })
+    .await;
+}
+
+/// A session ends when the server rejects its token as many times in a row as
+/// there are tries, while planning or uploading.
+#[tokio::test]
+async fn test_repeated_rejection_ends_session() {
+    with_store("push::tests::test_repeated_rejection_ends_session", async {
+        let store = store();
+
+        for uploading in [false, true] {
+            let fake = FakeServer::start().await;
+            if uploading {
+                respond_missing(&fake, &[&NO_DEPS]);
+                fake.respond(Method::PUT, UPLOAD_PATH, 401, "no");
+            }
+            fake.respond(Method::POST, MISSING_PATHS, 500, "down");
+            fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+
+            let (session, _) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            eventually("the session failure", || failure.borrow().is_some()).await;
+
+            let err = format!("{:#}", session.wait().await.unwrap_err());
+            // The 500 and the 401s. When uploading, there is also the plan's
+            // question, which succeeds, and the upload, which fails.
+            let count = usize::from(uploading) + 1 + 3;
+            let cause = format!("HTTP 401 Unauthorized (gave up after {count} tries)");
+            assert!(err.ends_with(&cause), "{err}");
+            assert_eq!(count, queried_hashes(&fake).len());
+        }
+    })
+    .await;
+}
+
+/// While the server answers but uploads fail, a waiting session gives each
+/// path all its tries, and goes on.
+#[tokio::test]
+async fn test_waiting_session_survives_failed_uploads() {
+    with_store(
+        "push::tests::test_waiting_session_survives_failed_uploads",
+        async {
+            let store = store();
+            let nars = [&WITH_DEPS_C, &NO_DEPS];
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &nars);
+            // The first path fails twice, the second once.
+            for _ in 0..3 {
+                fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+            }
+            respond_uploaded(&fake);
+
+            let (session, _) = waiting_session(&store, &fake, 1, 2, SHORT_WAIT);
+            session
+                .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+                .unwrap();
+            let results = session.wait().await.unwrap();
+
+            assert_eq!(1, results.uploaded);
+            assert_eq!(1, results.failed.len());
+            assert_eq!(4, uploaded_hashes(&fake).len());
+        },
+    )
+    .await;
+}
+
+/// With one try, a session doesn't wait for the server.
+#[tokio::test]
+async fn test_waiting_session_single_try() {
+    with_store("push::tests::test_waiting_session_single_try", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        fake.respond(Method::POST, MISSING_PATHS, 502, "a page");
+        fake.respond(Method::PUT, UPLOAD_PATH, 502, "a page");
+
+        let (session, uploader) = waiting_session(&store, &fake, 1, 1, LONG_WAIT);
+        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+        session.flush().unwrap();
+        eventually("the failed upload", || {
+            let state = uploader.state.try_lock();
+            state.is_ok_and(|s| s.results.failed.len() == 1)
+        })
+        .await;
+        session
+            .queue_many(vec![path_of(&store, &WITH_DEPS_C)])
+            .unwrap();
+
+        let err = session.finish().await.unwrap_err();
+        assert!(err.root_cause().is::<ApiError>(), "{err:?}");
+        assert_eq!(3, fake.requests().len());
+    })
+    .await;
+}
+
+/// With one try, finishing doesn't hold back a planning error for the uploads
+/// that are running.
+#[tokio::test]
+async fn test_finish_single_try() {
+    with_store("push::tests::test_finish_single_try", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        fake.respond(Method::POST, MISSING_PATHS, 502, "a page");
+        fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+        let (session, _) = waiting_session(&store, &fake, 1, 1, LONG_WAIT);
+        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+        session.flush().unwrap();
+        eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+        session
+            .queue_many(vec![path_of(&store, &WITH_DEPS_C)])
+            .unwrap();
+
+        session.finish().await.unwrap_err();
+        assert_eq!(1, fake.in_flight());
+    })
+    .await;
+}
+
+/// The wait between questions keeps growing during an outage.
+#[tokio::test]
+async fn test_outage_waits_grow() {
+    with_store("push::tests::test_outage_waits_grow", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        let (_session, uploader) = waiting_session(&store, &fake, 1, 2, SHORT_WAIT);
+
+        let start = Instant::now();
+        let mut questions = 0;
+        let ask = |_| {
+            questions += 1;
+            let answer = if questions > 8 {
+                Ok(())
+            } else {
+                Err(FailedTry {
+                    step: Step::Question,
+                    temporary: true,
+                    error: anyhow!("down"),
+                })
+            };
+            async { answer }
+        };
+        uploader.retry("Asking", 2, ask).await.unwrap();
+
+        // 1 + 2 + 4 + ... + 128
+        assert!(start.elapsed() >= Duration::from_millis(255));
+    })
+    .await;
+}
+
+/// A failed upload ends a row of rejections, and questions that failed before
+/// it don't count as tries of the upload.
+#[tokio::test]
+async fn test_outage_failed_upload_ends_rejections() {
+    with_store(
+        "push::tests::test_outage_failed_upload_ends_rejections",
+        async {
+            let store = store();
+
+            for works in [true, false] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&NO_DEPS]);
+                for _ in 0..2 {
+                    fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
+                    fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+                    fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+                    respond_missing(&fake, &[&NO_DEPS]);
+                }
+                if works {
+                    respond_uploaded(&fake);
+                }
+
+                let (session, _) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+                session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+                let result = session.wait().await.unwrap().into_result();
+                if works {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        "HTTP 500 Internal Server Error (gave up after 3 tries)",
+                        result.unwrap_err().root_cause().to_string()
+                    );
+                }
+            }
+        },
+    )
+    .await;
+}
+
+/// Repeated rejections stop a waiting session although uploads that were
+/// accepted earlier finish in between.
+#[tokio::test]
+async fn test_repeated_rejection_despite_uploads() {
+    with_store(
+        "push::tests::test_repeated_rejection_despite_uploads",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+            let (_session, uploader) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+
+            let ask = |_| async {
+                uploader.state.lock().await.rules.uploaded();
+                uploader.ask(Vec::new()).await
+            };
+            let err = uploader.retry("Asking", 3, ask).await.unwrap_err();
+
+            let mut state = uploader.state.lock().await;
+            uploader.apply_stop_rules(&mut state, err.downcast_ref().unwrap(), 0);
+            assert!(state.rules.stopped().is_some());
+        },
+    )
+    .await;
+}
+
+/// A session stopped by a rejected plan doesn't wait for a server that goes
+/// down while an upload is running.
+#[tokio::test]
+async fn test_stopped_session_does_not_wait_to_upload() {
+    with_store(
+        "push::tests::test_stopped_session_does_not_wait_to_upload",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS]);
+            for _ in 0..2 {
+                fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+            }
+            fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+            fake.respond(Method::PUT, UPLOAD_PATH, 502, "down");
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+            let (session, uploader) = waiting_session(&store, &fake, 1, 2, SHORT_WAIT);
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+            session
+                .queue_many(vec![path_of(&store, &WITH_DEPS_C)])
+                .unwrap();
+            session.flush().unwrap();
+            eventually("the stop", || {
+                let state = uploader.state.try_lock();
+                state.is_ok_and(|s| s.rules.stopped().is_some())
+            })
+            .await;
+
+            fake.release();
+            eventually("the session failure", || failure.borrow().is_some()).await;
+            assert!(failure.borrow().as_ref().unwrap().contains("HTTP 401"));
+        },
+    )
+    .await;
+}
+
+/// A session stopped by an upload doesn't wait to plan either.
+#[tokio::test]
+async fn test_stopped_session_does_not_wait_to_plan() {
+    with_store(
+        "push::tests::test_stopped_session_does_not_wait_to_plan",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+
+            let (session, uploader) = waiting_session(&store, &fake, 1, 2, LONG_WAIT);
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            wait_for_waits(&uploader, 1).await;
+
+            let mut state = uploader.state.lock().await;
+            uploader.apply_stop_rules(&mut state, &gave_up(Step::Question), 0);
+            drop(state);
+            eventually("the session failure", || failure.borrow().is_some()).await;
+        },
+    )
+    .await;
+}
+
+/// A path that failed and is then queued again, but not tried because the push
+/// has stopped, counts once.
+#[tokio::test]
+async fn test_stops_counting_failed_path_once() {
+    with_store("push::tests::test_stops_counting_failed_path_once", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+        fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
+
+        let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+        let state = pusher.uploader.state.clone();
+        let mut infos = path_infos(&store, &[&NO_DEPS, &WITH_DEPS_C, &NO_DEPS]).await;
+        pusher.queue(infos.remove(0)).await.unwrap();
+        eventually("the first failure", || {
+            state.try_lock().is_ok_and(|s| s.results.failed.len() == 1)
+        })
+        .await;
+
+        // The second path stops the push while the first is queued again.
+        fake.hold_route(Method::PUT, UPLOAD_PATH);
+        for info in infos {
+            pusher.queue(info).await.unwrap();
+        }
+        fake.release();
+        let err = pusher.wait().await.into_result().unwrap_err();
+        assert_eq!("2 of 2 paths were not pushed", err.to_string());
+        assert_eq!(3, uploaded_hashes(&fake).len());
+    })
+    .await;
+}
+
+/// Finishing during a planning wait asks once more, and uploads what is
+/// missing.
+#[tokio::test]
+async fn test_finish_while_planning() {
+    with_store("push::tests::test_finish_while_planning", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+        respond_missing(&fake, &[&NO_DEPS]);
+        respond_uploaded(&fake);
+
+        let (session, uploader) = waiting_session(&store, &fake, 1, 2, LONG_WAIT);
+        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+        session.flush().unwrap();
+        wait_for_waits(&uploader, 1).await;
+
+        let results = session.finish().await.unwrap();
+        assert_eq!(1, results.uploaded);
+        results.into_result().unwrap();
+        assert_eq!(2, queried_hashes(&fake).len());
+    })
+    .await;
+}
+
+/// When the last planning question fails, for whatever reason, running and
+/// queued uploads are still done before the session ends.
+#[tokio::test]
+async fn test_finish_when_planning_fails() {
+    with_store("push::tests::test_finish_when_planning_fails", async {
+        let store = store();
+        let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+
+        for status in [502, 404] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &nars);
+            fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+            fake.respond(Method::POST, MISSING_PATHS, status, "down");
+            respond_uploaded(&fake);
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+            let (session, uploader) = waiting_session(&store, &fake, 1, 2, LONG_WAIT);
+            session
+                .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+                .unwrap();
+            session.flush().unwrap();
+            eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            wait_for_waits(&uploader, 1).await;
+
+            let finish = tokio::spawn(session.finish());
+            eventually("the last question", || queried_hashes(&fake).len() == 3).await;
+            fake.release();
+
+            let err = finish.await.unwrap().unwrap_err();
+            assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
+            assert_eq!(
+                HashSet::from(nars.map(hash_of)),
+                uploaded_hashes(&fake).into_iter().collect(),
+                "{status}"
+            );
+        }
+    })
+    .await;
+}
+
+/// Finishing during an upload wait asks once more and uploads the path if the
+/// server is back. Queued paths get one try, also when it isn't.
+#[tokio::test]
+async fn test_finish_while_upload_waits() {
+    with_store("push::tests::test_finish_while_upload_waits", async {
+        let store = store();
+        let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+
+        for back in [true, false] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &nars);
+            fake.respond(Method::PUT, UPLOAD_PATH, 502, "down");
+            if back {
+                respond_uploaded(&fake);
+            } else {
+                fake.respond(Method::POST, MISSING_PATHS, 502, "down");
+            }
+
+            let (session, uploader) = waiting_session(&store, &fake, 1, 3, LONG_WAIT);
+            session
+                .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+                .unwrap();
+            session.flush().unwrap();
+            wait_for_waits(&uploader, 1).await;
+
+            let results = session.finish().await.unwrap();
+            assert_eq!(2, queried_hashes(&fake).len());
+            assert_eq!(0, results.not_tried);
+            if back {
+                assert_eq!(3, results.uploaded);
+                assert_eq!(4, uploaded_hashes(&fake).len());
+            } else {
+                assert_eq!(3, results.failed.len());
+                assert_eq!(3, uploaded_hashes(&fake).len());
+            }
+        }
+    })
+    .await;
+}
+
+/// An upload that is running when the session finishes ends normally, and is
+/// not tried again if it fails.
+#[tokio::test]
+async fn test_finish_while_uploading() {
+    with_store("push::tests::test_finish_while_uploading", async {
+        let store = store();
+
+        for works in [true, false] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS]);
+            if works {
+                respond_uploaded(&fake);
+            } else {
+                fake.respond(Method::PUT, UPLOAD_PATH, 502, "down");
+            }
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+            let (session, uploader) = waiting_session(&store, &fake, 1, 3, LONG_WAIT);
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+
+            let finish = tokio::spawn(session.finish());
+            eventually("the signal", || uploader.is_finishing()).await;
+            fake.release();
+
+            let results = finish.await.unwrap().unwrap();
+            assert_eq!(usize::from(works), results.uploaded);
+            assert_eq!(usize::from(!works), results.failed.len());
+            assert_eq!(1, uploaded_hashes(&fake).len());
+        }
+    })
+    .await;
+}
+
 /// Runs in a re-executed copy of the test binary, so that its messages can be
 /// read; does nothing in a normal test run.
 #[tokio::test]
@@ -1581,6 +2196,23 @@ async fn child_messages() {
         }
         push_retrying(&store, &fake, 2, &nars).await;
     }
+
+    // An outage during planning, then two during the upload.
+    let fake = FakeServer::start().await;
+    for status in [504, 504, 401, 504, 200, 429, 429, 200, 429, 429, 200] {
+        if status == 200 {
+            respond_missing(&fake, &[&NO_DEPS]);
+        } else {
+            fake.respond(Method::POST, MISSING_PATHS, status, "down");
+        }
+    }
+    for _ in 0..2 {
+        fake.respond(Method::PUT, UPLOAD_PATH, 502, "down");
+    }
+    respond_uploaded(&fake);
+    let (session, _) = waiting_session(&store, &fake, 1, 3, SHORT_WAIT);
+    session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+    session.wait().await.unwrap().into_result().unwrap();
 }
 
 /// The messages reach standard error although it is not a terminal.
@@ -1595,7 +2227,11 @@ fn test_messages() {
 
     let (a, b, d) = (name(&WITH_DEPS_A), name(&WITH_DEPS_B), name(&NO_DEPS));
     for line in [
+        "⏳ Asking which paths are missing: HTTP 504 Gateway Timeout; waiting until the server answers".to_string(),
+        "⏳ Asking which paths are missing: HTTP 401 Unauthorized; trying again in 0 s (try 1 of 3 failed)".to_string(),
         format!("⏳ {d}: HTTP 502 Bad Gateway; trying again in 0 s (try 1 of 2 failed)"),
+        format!("⏳ {d}: HTTP 502 Bad Gateway; trying again in 0 s (try 1 of 3 failed)"),
+        format!("⏳ {d}: HTTP 502 Bad Gateway; trying again in 0 s (try 2 of 3 failed)"),
         format!("✅ {d} (already on the server)"),
         format!("❌ {a}: HTTP 500 Internal Server Error (gave up after 2 tries)"),
         "⚠️ Uploads keep failing. The remaining paths get one try each.".to_string(),
@@ -1606,4 +2242,7 @@ fn test_messages() {
         let count = stderr.lines().filter(|l| *l == line).count();
         assert_eq!(1, count, "{line}\nin:\n{stderr}");
     }
+    // Once per outage.
+    let line = format!("⏳ {d}: HTTP 429 Too Many Requests; waiting until the server answers");
+    assert_eq!(2, stderr.lines().filter(|l| *l == line).count(), "{stderr}");
 }

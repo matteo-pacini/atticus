@@ -52,7 +52,7 @@ fn test_strip_lock_file() {
     }
 }
 
-/// The `[push]` table applies, and every path gets all its tries.
+/// The `[push]` table applies, and an outage is waited out.
 #[test]
 fn test_push_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -61,5 +61,5 @@ fn test_push_config() {
     let opts = Opts::try_parse_from(["atticus", "watch-store", "demo"]).unwrap();
     let push_config = opts.command.as_watch_store().unwrap().push_config(&config);
     assert_eq!(1, push_config.retry.tries);
-    assert!(!push_config.limit_tries);
+    assert!(push_config.wait_for_server);
 }
