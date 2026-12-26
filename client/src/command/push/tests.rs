@@ -166,7 +166,8 @@ async fn test_push_failure() {
         .await
         .unwrap_err();
 
-        assert_eq!("InternalServerError: boom", err.to_string());
+        assert_eq!("1 of 3 paths were not pushed", err.to_string());
+        assert_eq!("InternalServerError: boom", err.root_cause().to_string());
         let uploaded = uploads(&fake);
         assert_eq!(3, uploaded.len());
         assert_eq!(closure_a(), uploaded.into_iter().collect());
@@ -255,6 +256,36 @@ async fn test_push_path_outside_store() {
     .await;
 }
 
+/// With `--stdin`, a token that may not push is an error before any input is
+/// read, and is not tried again.
+#[tokio::test]
+async fn test_push_stdin_checks_access_first() {
+    with_store(
+        "command::push::tests::test_push_stdin_checks_access_first",
+        async {
+            let fake = FakeServer::start().await;
+            respond_cache_config(&fake, None);
+            fake.respond(Method::POST, MISSING_PATHS, 401, "no");
+            let dir = tempfile::tempdir().unwrap();
+
+            let err = push(
+                client_config(dir.path(), fake.url(), None),
+                &["demo", "--stdin", "--tries", "5"],
+            )
+            .await
+            .unwrap_err();
+
+            assert!(format!("{err:#}").contains("HTTP 401"), "{err:#}");
+            let requests = fake.requests();
+            assert_eq!(2, requests.len(), "{requests:?}");
+            assert_eq!(MISSING_PATHS, requests[1].path);
+            let question: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(json!([]), question["store_path_hashes"]);
+        },
+    )
+    .await;
+}
+
 /// Runs in a re-executed copy of the test binary with a controlled
 /// environment; does nothing in a normal test run.
 #[tokio::test]
@@ -315,14 +346,16 @@ async fn child_push_stdin_invalid_path() {
 
             let fake = FakeServer::start().await;
             respond_cache_config(&fake, None);
+            respond_missing(&fake, &[]);
             let dir = tempfile::tempdir().unwrap();
 
-            push(
+            let err = push(
                 client_config(dir.path(), fake.url(), None),
                 &["demo", "--stdin"],
             )
             .await
             .unwrap_err();
+            assert!(format!("{err:#}").contains("No such file"), "{err:#}");
 
             assert!(uploads(&fake).is_empty());
         },
@@ -388,4 +421,16 @@ async fn test_push_to_real_server() {
         assert!(missing.missing_paths.is_empty(), "{missing:?}");
     })
     .await;
+}
+
+/// The `[push]` table applies, and a long queue is cut short.
+#[test]
+fn test_push_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = client_config(dir.path(), "http://localhost/", None);
+
+    let opts = Opts::try_parse_from(["atticus", "push", "demo"]).unwrap();
+    let push_config = opts.command.as_push().unwrap().push_config(&config);
+    assert_eq!(1, push_config.retry.tries);
+    assert!(push_config.limit_tries);
 }

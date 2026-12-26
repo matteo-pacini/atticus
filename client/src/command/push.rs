@@ -12,6 +12,7 @@ use crate::cache::{CacheName, CacheRef, ServerName};
 use crate::cli::Opts;
 use crate::config::Config;
 use crate::push::{PushConfig, PushSessionConfig, Pusher};
+use crate::retry::RetrySettings;
 use attic::nix_store::NixStore;
 
 #[cfg(test)]
@@ -53,9 +54,23 @@ pub struct Push {
     #[clap(short = 'j', long, default_value = "5")]
     jobs: usize,
 
+    #[clap(flatten)]
+    retry: RetrySettings,
+
     /// Always send the upload info as part of the payload.
     #[clap(long, hide = true)]
     force_preamble: bool,
+}
+
+impl Push {
+    fn push_config(&self, config: &Config) -> PushConfig {
+        PushConfig {
+            num_workers: self.jobs,
+            force_preamble: self.force_preamble,
+            retry: self.retry.policy(config.push.as_ref()),
+            limit_tries: true,
+        }
+    }
 }
 
 struct PushContext {
@@ -130,6 +145,8 @@ impl PushContext {
     }
 
     async fn push_stdin(self) -> Result<()> {
+        self.pusher.check_access().await?;
+
         let session = self.pusher.into_push_session(PushSessionConfig {
             no_closure: self.no_closure,
             include_outputs: self.include_outputs,
@@ -179,11 +196,6 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
         api.set_endpoint(api_endpoint)?;
     }
 
-    let push_config = PushConfig {
-        num_workers: sub.jobs,
-        force_preamble: sub.force_preamble,
-    };
-
     let mp = MultiProgress::new();
 
     let pusher = Pusher::new(
@@ -192,7 +204,7 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
         cache_name.to_owned(),
         cache_config,
         mp,
-        push_config,
+        sub.push_config(&config),
     );
 
     let push_ctx = PushContext {

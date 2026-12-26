@@ -119,7 +119,7 @@ async fn round_trip_against_real_server() {
         let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
         let body = stream::once(futures::future::ok::<_, std::io::Error>(nar.clone()));
         let result = api
-            .upload_path(info, body, force_preamble)
+            .upload_path(&info, body, force_preamble)
             .await
             .unwrap()
             .expect("the server returns an upload result");
@@ -134,7 +134,7 @@ async fn round_trip_against_real_server() {
         .await
         .unwrap_err();
     match err.downcast_ref::<ApiError>() {
-        Some(ApiError::Structured(e)) => assert_eq!(e.code, 401, "{e}"),
+        Some(ApiError::Structured(_, e)) => assert_eq!(e.code, 401, "{e}"),
         other => panic!("expected a structured 401, got {other:?}"),
     }
 }
@@ -168,7 +168,7 @@ async fn error_bodies_from_fake() {
 
     let err = api.get_cache_config(&cache).await.unwrap_err();
     match err.downcast_ref::<ApiError>() {
-        Some(ApiError::Structured(e)) => assert_eq!(e.to_string(), "AccessError: denied"),
+        Some(ApiError::Structured(_, e)) => assert_eq!(e.to_string(), "AccessError: denied"),
         other => panic!("expected a structured error, got {other:?}"),
     }
 
@@ -298,7 +298,9 @@ async fn endpoint_path_prefix_is_kept() {
 
         let _ = api.get_cache_config(&demo()).await;
         let _ = api.get_missing_paths(&demo(), vec![]).await;
-        let _ = api.upload_path(upload_info(), nar_stream(&[]), false).await;
+        let _ = api
+            .upload_path(&upload_info(), nar_stream(&[]), false)
+            .await;
 
         let paths: Vec<_> = fake.requests().into_iter().map(|r| r.path).collect();
         assert_eq!(
@@ -401,7 +403,7 @@ async fn upload_path_header_and_preamble_modes() {
 
     for force_preamble in [false, true] {
         api.upload_path(
-            upload_info(),
+            &upload_info(),
             nar_stream(&[b"first ", b"second"]),
             force_preamble,
         )
@@ -441,7 +443,7 @@ async fn upload_path_preamble_threshold() {
         let base = serde_json::to_string(&info).unwrap().len();
         info.sigs[0] = "s".repeat(len - base);
         assert_eq!(serde_json::to_string(&info).unwrap().len(), len);
-        let _ = api.upload_path(info, nar_stream(&[b"nar"]), false).await;
+        let _ = api.upload_path(&info, nar_stream(&[b"nar"]), false).await;
     }
 
     let requests = fake.requests();
@@ -474,7 +476,7 @@ async fn upload_path_success_bodies() {
     let api = client_with_token(fake.url(), None);
 
     let result = api
-        .upload_path(upload_info(), nar_stream(&[b"nar"]), false)
+        .upload_path(&upload_info(), nar_stream(&[b"nar"]), false)
         .await
         .unwrap()
         .unwrap();
@@ -483,7 +485,7 @@ async fn upload_path_success_bodies() {
     assert_eq!(result.frac_deduplicated, Some(0.5));
 
     let result = api
-        .upload_path(upload_info(), nar_stream(&[b"nar"]), false)
+        .upload_path(&upload_info(), nar_stream(&[b"nar"]), false)
         .await
         .unwrap();
     assert!(result.is_none());
@@ -506,14 +508,15 @@ async fn upload_path_failures() {
         Ok(Bytes::from_static(b"partial")),
         Err(std::io::Error::other("read failed")),
     ]);
-    let upload = api.upload_path(upload_info(), failing, false);
+    let info = upload_info();
+    let upload = api.upload_path(&info, failing, false);
     tokio::time::timeout(Duration::from_secs(5), upload)
         .await
         .expect("the upload hangs")
         .unwrap_err();
 
     let err = api
-        .upload_path(upload_info(), nar_stream(&[b"nar"]), false)
+        .upload_path(&upload_info(), nar_stream(&[b"nar"]), false)
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "RequestError: bad");
@@ -728,7 +731,9 @@ fn test_pin_endpoints() {
 /// a server with pins answers a missing pin or cache with other errors.
 #[test]
 fn test_unknown_url_error() {
-    let structured = |json: &str| ApiError::Structured(serde_json::from_str(json).unwrap());
+    let structured = |json: &str| {
+        ApiError::Structured(StatusCode::NOT_FOUND, serde_json::from_str(json).unwrap())
+    };
 
     let unknown = structured(
         r#"{"code":404,"error":"NotFound","message":"The URL you requested was not found."}"#,

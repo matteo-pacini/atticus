@@ -12,6 +12,7 @@ use crate::cache::CacheRef;
 use crate::cli::Opts;
 use crate::config::Config;
 use crate::push::{PushConfig, PushSessionConfig, Pusher};
+use crate::retry::RetrySettings;
 use attic::nix_store::{NixStore, StorePath};
 
 /// Watch the Nix Store for new paths and upload them to a binary cache.
@@ -43,9 +44,24 @@ pub struct WatchStore {
     #[clap(short = 'j', long, default_value = "5")]
     jobs: usize,
 
+    #[clap(flatten)]
+    retry: RetrySettings,
+
     /// Always send the upload info as part of the payload.
     #[clap(long, hide = true)]
     force_preamble: bool,
+}
+
+impl WatchStore {
+    fn push_config(&self, config: &Config) -> PushConfig {
+        PushConfig {
+            num_workers: self.jobs,
+            force_preamble: self.force_preamble,
+            retry: self.retry.policy(config.push.as_ref()),
+            // Later builds bring more paths, which deserve all their tries
+            limit_tries: false,
+        }
+    }
 }
 
 /// Runs the command, loading the configuration with `load_config` once the
@@ -72,11 +88,6 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
         api.set_endpoint(api_endpoint)?;
     }
 
-    let push_config = PushConfig {
-        num_workers: sub.jobs,
-        force_preamble: sub.force_preamble,
-    };
-
     let push_session_config = PushSessionConfig {
         no_closure: sub.no_closure,
         include_outputs: sub.include_outputs,
@@ -87,15 +98,16 @@ pub async fn run(opts: Opts, load_config: impl FnOnce() -> Result<Config>) -> Re
     };
 
     let mp = MultiProgress::new();
-    let session = Pusher::new(
+    let pusher = Pusher::new(
         store.clone(),
         api,
         cache.to_owned(),
         cache_config,
         mp,
-        push_config,
-    )
-    .into_push_session(push_session_config);
+        sub.push_config(&config),
+    );
+    pusher.check_access().await?;
+    let session = pusher.into_push_session(push_session_config);
     let mut session_failure = session.failure_receiver();
 
     let (tx, mut rx) = mpsc::unbounded_channel();

@@ -18,6 +18,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use futures::stream::{self, StreamExt};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -27,7 +28,7 @@ pub mod child;
 
 /// Writes a client configuration with the single server `demo-server` at
 /// `endpoint` (with `token`, if any) as the default to `dir/config.toml`,
-/// and loads it from there.
+/// and loads it from there. Retrying is turned off.
 pub fn client_config(dir: &Path, endpoint: &str, token: Option<&str>) -> Config {
     let mut toml = format!(
         "default-server = \"demo-server\"\n\n[servers.demo-server]\nendpoint = \"{endpoint}\"\n"
@@ -35,6 +36,7 @@ pub fn client_config(dir: &Path, endpoint: &str, token: Option<&str>) -> Config 
     if let Some(token) = token {
         toml += &format!("token = \"{token}\"\n");
     }
+    toml += "\n[push]\ntries = 1\n";
 
     let path = dir.join("config.toml");
     std::fs::write(&path, toml).unwrap();
@@ -60,21 +62,57 @@ pub struct RecordedRequest {
     pub body: Bytes,
 }
 
+/// How a [`FakeServer`] breaks a connection instead of answering.
+#[derive(Clone, Copy, Debug)]
+pub enum Fault {
+    /// Closes it without reading the request body, which is recorded empty.
+    DropRequest,
+
+    /// Reads the whole request, then closes it without an answer.
+    DropReply,
+
+    /// Closes it after the start of an answer with this status.
+    CutReply(u16),
+}
+
 #[derive(Debug, Clone)]
-struct Canned {
-    status: StatusCode,
-    content_type: Option<&'static str>,
-    body: Bytes,
+enum Canned {
+    Response {
+        status: StatusCode,
+        content_type: Option<&'static str>,
+        body: Bytes,
+    },
+    Fault(Fault),
+}
+
+type Route = (Method, String);
+
+/// The requests that block before they are answered.
+#[derive(Debug, Clone)]
+enum Hold {
+    None,
+    All,
+    Route(Route),
+}
+
+impl Hold {
+    fn holds(&self, route: &Route) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Route(held) => held == route,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct FakeState {
     /// Responses per route, served front to back; the last one repeats.
-    routes: Mutex<HashMap<(Method, String), VecDeque<Canned>>>,
+    routes: Mutex<HashMap<Route, VecDeque<Canned>>>,
     requests: Mutex<Vec<RecordedRequest>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
-    hold: watch::Sender<bool>,
+    hold: watch::Sender<Hold>,
 }
 
 /// A fake HTTP server on 127.0.0.1 with an OS-assigned port.
@@ -95,7 +133,7 @@ impl FakeServer {
             requests: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
-            hold: watch::Sender::new(false),
+            hold: watch::Sender::new(Hold::None),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -134,6 +172,11 @@ impl FakeServer {
         );
     }
 
+    /// Appends a broken connection to the responses for `method` and `path`.
+    pub fn fail(&self, method: Method, path: &str, fault: Fault) {
+        self.push_canned(method, path, Canned::Fault(fault));
+    }
+
     /// Returns every request received so far, in arrival order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.state.requests.lock().unwrap().clone()
@@ -142,12 +185,18 @@ impl FakeServer {
     /// Makes new and waiting requests block before they are answered, until
     /// [`Self::release`]. Requests are recorded on arrival.
     pub fn hold(&self) {
-        self.state.hold.send_replace(true);
+        self.state.hold.send_replace(Hold::All);
+    }
+
+    /// Like [`Self::hold`], for the requests of one route only.
+    pub fn hold_route(&self, method: Method, path: &str) {
+        let route = (method, path.to_string());
+        self.state.hold.send_replace(Hold::Route(route));
     }
 
     /// Lets held requests complete.
     pub fn release(&self) {
-        self.state.hold.send_replace(false);
+        self.state.hold.send_replace(Hold::None);
     }
 
     /// Returns the number of requests currently being handled.
@@ -185,17 +234,25 @@ impl FakeServer {
         body: Bytes,
     ) {
         let status = StatusCode::from_u16(status).expect("invalid status code");
+        self.push_canned(
+            method,
+            path,
+            Canned::Response {
+                status,
+                content_type,
+                body,
+            },
+        );
+    }
+
+    fn push_canned(&self, method: Method, path: &str, canned: Canned) {
         self.state
             .routes
             .lock()
             .unwrap()
             .entry((method, path.to_string()))
             .or_default()
-            .push_back(Canned {
-                status,
-                content_type,
-                body,
-            });
+            .push_back(canned);
     }
 }
 
@@ -206,10 +263,23 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request) -> Response {
     let _in_flight = InFlight(&state.in_flight);
 
     let (parts, body) = req.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .unwrap_or_default();
     let key = (parts.method.clone(), parts.uri.path().to_string());
+    let drop_request = matches!(
+        state
+            .routes
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|queue| queue.front()),
+        Some(Canned::Fault(Fault::DropRequest))
+    );
+    let body = if drop_request {
+        Bytes::new()
+    } else {
+        axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap_or_default()
+    };
     state.requests.lock().unwrap().push(RecordedRequest {
         method: parts.method,
         path: parts.uri.path().to_string(),
@@ -219,7 +289,7 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request) -> Response {
     });
 
     let mut hold = state.hold.subscribe();
-    let _ = hold.wait_for(|held| !held).await;
+    let _ = hold.wait_for(|hold| !hold.holds(&key)).await;
 
     let canned = {
         let mut routes = state.routes.lock().unwrap();
@@ -234,12 +304,33 @@ async fn handle(State(state): State<Arc<FakeState>>, req: Request) -> Response {
 
     let mut builder = Response::builder();
     match canned {
-        Some(canned) => {
-            builder = builder.status(canned.status);
-            if let Some(content_type) = canned.content_type {
+        Some(Canned::Response {
+            status,
+            content_type,
+            body,
+        }) => {
+            builder = builder.status(status);
+            if let Some(content_type) = content_type {
                 builder = builder.header("Content-Type", content_type);
             }
-            builder.body(Body::from(canned.body)).unwrap()
+            builder.body(Body::from(body)).unwrap()
+        }
+        // Unwinding ends the task that serves the connection, which closes it.
+        // Unlike `panic!`, this prints nothing.
+        Some(Canned::Fault(Fault::DropRequest | Fault::DropReply)) => {
+            std::panic::resume_unwind(Box::new("dropped connection"))
+        }
+        Some(Canned::Fault(Fault::CutReply(status))) => {
+            let start = stream::once(async { Ok(Bytes::from_static(b"{")) });
+            let end = stream::once(async {
+                // Lets hyper send the start first.
+                tokio::task::yield_now().await;
+                Err(std::io::Error::other("cut reply"))
+            });
+            builder
+                .status(status)
+                .body(Body::from_stream(start.chain(end)))
+                .unwrap()
         }
         None => builder
             .status(StatusCode::NOT_FOUND)

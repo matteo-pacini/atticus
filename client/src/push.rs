@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ use tokio::task::{JoinHandle, spawn};
 use tokio::time;
 
 use crate::api::ApiClient;
+use crate::retry::{self, GaveUp, RetryPolicy, Step, StopRules};
 use attic::api::v1::cache_config::CacheConfig;
 use attic::api::v1::get_missing_paths;
 use attic::api::v1::upload_path::{UploadPathNarInfo, UploadPathResult, UploadPathResultKind};
@@ -59,6 +61,13 @@ pub struct PushConfig {
 
     /// Whether to always include the upload info in the PUT payload.
     pub force_preamble: bool,
+
+    /// How often to try each upload.
+    pub retry: RetryPolicy,
+
+    /// Whether paths not yet started get a single try while uploads keep
+    /// failing, so that a long queue fails in reasonable time.
+    pub limit_tries: bool,
 }
 
 /// Configuration for a push session.
@@ -93,11 +102,24 @@ pub struct PushSessionConfig {
 #[derive(Debug, Default)]
 pub struct PushResults {
     /// The number of successful uploads, including those the server
-    /// deduplicated.
+    /// deduplicated or already had.
     pub uploaded: usize,
 
-    /// The paths whose last upload attempt failed, with the error.
-    pub failed: HashMap<StorePath, anyhow::Error>,
+    /// The paths that failed on their last try.
+    pub failed: HashMap<StorePath, FailedUpload>,
+
+    /// The number of paths never tried because the push had stopped.
+    pub not_tried: usize,
+}
+
+/// Why and when a path failed.
+#[derive(Debug)]
+pub struct FailedUpload {
+    /// When its last try ended.
+    pub at: Instant,
+
+    /// The error of its last try.
+    pub error: anyhow::Error,
 }
 
 /// A handle to push store paths to a cache.
@@ -106,12 +128,21 @@ pub struct PushResults {
 /// checking for paths that already exist on the remote
 /// cache.
 pub struct Pusher {
-    api: ApiClient,
-    store: Arc<NixStore>,
-    cache: CacheName,
+    uploader: Uploader,
     cache_config: CacheConfig,
     workers: Vec<JoinHandle<()>>,
     sender: JobSender,
+}
+
+/// Talks to the server for a `Pusher` and its workers, retrying requests that
+/// fail for a temporary reason.
+#[derive(Clone)]
+struct Uploader {
+    api: ApiClient,
+    store: Arc<NixStore>,
+    cache: CacheName,
+    mp: MultiProgress,
+    config: PushConfig,
 
     /// Shared by all workers, so that a later success clears an earlier
     /// failure of the same path whichever worker handled each.
@@ -126,6 +157,19 @@ struct PusherState {
 
     /// Paths queued and not yet done uploading.
     in_flight: HashSet<StorePathHash>,
+
+    /// Whether the server has answered a question about missing paths.
+    contacted: bool,
+
+    /// How many tries the paths not yet started get.
+    rules: StopRules,
+}
+
+/// A failed try.
+struct FailedTry {
+    step: Step,
+    temporary: bool,
+    error: anyhow::Error,
 }
 
 /// A wrapper over a `Pusher` that accepts a stream of `StorePath`s.
@@ -194,6 +238,10 @@ pub struct PushPlan {
 struct NarStreamProgress<S> {
     stream: S,
     bar: ProgressBar,
+
+    /// Set when the NAR can't be read. The HTTP client reports that like a
+    /// network error, over HTTP/2 without any trace of the cause.
+    failed: Arc<AtomicBool>,
 }
 
 impl Pusher {
@@ -206,38 +254,45 @@ impl Pusher {
         config: PushConfig,
     ) -> Self {
         let (sender, receiver) = channel::unbounded();
-        let state = Arc::new(Mutex::new(PusherState::default()));
-        let mut workers = Vec::new();
-
-        for _ in 0..config.num_workers {
-            workers.push(spawn(Self::worker(
-                receiver.clone(),
-                store.clone(),
-                api.clone(),
-                cache.clone(),
-                mp.clone(),
-                config,
-                state.clone(),
-            )));
-        }
-
-        Self {
+        let uploader = Uploader {
             api,
             store,
             cache,
+            mp,
+            config,
+            state: Arc::new(Mutex::new(PusherState::default())),
+        };
+        let mut workers = Vec::new();
+
+        for _ in 0..config.num_workers {
+            workers.push(spawn(Self::worker(receiver.clone(), uploader.clone())));
+        }
+
+        Self {
+            uploader,
             cache_config,
             workers,
             sender,
-            state,
         }
+    }
+
+    /// Asks the server about no paths at all, which it answers only if the
+    /// token may push to the cache.
+    ///
+    /// The first question is never retried, so a wrong address or token fails
+    /// at once. Requests after it are.
+    pub async fn check_access(&self) -> Result<()> {
+        self.uploader.missing_paths(Vec::new()).await?;
+        Ok(())
     }
 
     /// Queues a store path to be pushed.
     pub async fn queue(&self, path_info: ValidPathInfo) -> Result<()> {
         let path_hash = path_info.path.to_hash();
-        self.state.lock().await.in_flight.insert(path_hash.clone());
+        let state = &self.uploader.state;
+        state.lock().await.in_flight.insert(path_hash.clone());
         if let Err(e) = self.sender.send(path_info).await {
-            self.state.lock().await.in_flight.remove(&path_hash);
+            state.lock().await.in_flight.remove(&path_hash);
             return Err(anyhow!(e));
         }
         Ok(())
@@ -252,7 +307,7 @@ impl Pusher {
             joinresult.unwrap();
         }
 
-        std::mem::take(&mut self.state.lock().await.results)
+        std::mem::take(&mut self.uploader.state.lock().await.results)
     }
 
     /// Creates a push plan.
@@ -265,9 +320,7 @@ impl Pusher {
         ignore_upstream_filter: bool,
     ) -> Result<PushPlan> {
         PushPlan::plan(
-            self.store.clone(),
-            &self.api,
-            &self.cache,
+            &self.uploader,
             &self.cache_config,
             roots,
             no_closure,
@@ -287,15 +340,7 @@ impl Pusher {
         PushSession::with_pusher(self, config)
     }
 
-    async fn worker(
-        receiver: JobReceiver,
-        store: Arc<NixStore>,
-        api: ApiClient,
-        cache: CacheName,
-        mp: MultiProgress,
-        config: PushConfig,
-        state: Arc<Mutex<PusherState>>,
-    ) {
+    async fn worker(receiver: JobReceiver, uploader: Uploader) {
         loop {
             let path_info = match receiver.recv().await {
                 Ok(path_info) => path_info,
@@ -307,25 +352,41 @@ impl Pusher {
 
             let store_path = path_info.path.clone();
 
-            let r = upload_path(
-                path_info,
-                store.clone(),
-                api.clone(),
-                &cache,
-                mp.clone(),
-                config.force_preamble,
-            )
-            .await;
+            let tries = {
+                let mut state = uploader.state.lock().await;
+                if state.rules.stopped().is_some() {
+                    state.in_flight.remove(&store_path.to_hash());
+                    state.results.not_tried += 1;
+                    continue;
+                }
+                if state.rules.one_try() {
+                    1
+                } else {
+                    uploader.config.retry.tries
+                }
+            };
 
-            let mut state = state.lock().await;
+            let r = uploader.upload_path(path_info, tries).await;
+
+            let mut state = uploader.state.lock().await;
             state.in_flight.remove(&store_path.to_hash());
             match r {
-                Ok(()) => {
+                Ok(new) => {
+                    if new {
+                        state.rules.uploaded();
+                    }
                     state.results.uploaded += 1;
                     state.results.failed.remove(&store_path);
                 }
-                Err(e) => {
-                    state.results.failed.insert(store_path, e);
+                Err(error) => {
+                    if let Some(gave_up) = error.downcast_ref() {
+                        uploader.apply_stop_rules(&mut state, gave_up, receiver.len());
+                    }
+                    let at = Instant::now();
+                    state
+                        .results
+                        .failed
+                        .insert(store_path, FailedUpload { at, error });
                 }
             }
         }
@@ -407,6 +468,13 @@ impl PushSession {
                 },
             };
 
+            let stopped = pusher.uploader.state.lock().await.rules.stopped().cloned();
+            if let Some(gave_up) = stopped {
+                // Uploads that are running or waiting still finish their tries.
+                pusher.wait().await;
+                return Err(gave_up.into());
+            }
+
             // Compute push plan
             let roots_vec: Vec<StorePath> = {
                 let known_paths = known_paths_mutex.lock().await;
@@ -417,12 +485,12 @@ impl PushSession {
             };
 
             let roots_vec = if config.keep_going {
-                Self::retain_valid_roots(&pusher.store, roots_vec).await?
+                Self::retain_valid_roots(&pusher.uploader.store, roots_vec).await?
             } else {
                 roots_vec
             };
 
-            let mut plan = pusher
+            let plan = pusher
                 .plan(
                     roots_vec,
                     config.no_closure,
@@ -431,7 +499,22 @@ impl PushSession {
                     config.ignore_upstream_cache_filter,
                 )
                 .await
-                .context("failed to create push plan")?;
+                .context("failed to create push plan");
+            let mut plan = match plan {
+                Ok(plan) => plan,
+                Err(e) => {
+                    if let Some(gave_up) = e.downcast_ref() {
+                        let mut state = pusher.uploader.state.lock().await;
+                        let queued = pusher.sender.len();
+                        pusher
+                            .uploader
+                            .apply_stop_rules(&mut state, gave_up, queued);
+                        drop(state);
+                        pusher.wait().await;
+                    }
+                    return Err(e);
+                }
+            };
 
             let mut known_paths = known_paths_mutex.lock().await;
             plan.store_path_map
@@ -450,7 +533,7 @@ impl PushSession {
             // later, since the server filters what it already has.
             forget_known_paths(
                 &mut known_paths,
-                &pusher.state.lock().await.in_flight,
+                &pusher.uploader.state.lock().await.in_flight,
                 MAX_KNOWN_PATHS,
             );
             drop(known_paths);
@@ -532,22 +615,29 @@ impl PushSession {
 }
 
 impl PushResults {
-    /// Returns an error if any path failed to upload.
+    /// Returns an error if any path was not pushed: how many, caused by the
+    /// earliest failure.
     pub fn into_result(self) -> Result<()> {
-        match self.failed.into_values().next() {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let not_pushed = self.failed.len() + self.not_tried;
+        if not_pushed == 0 {
+            return Ok(());
         }
+
+        let summary = format!(
+            "{not_pushed} of {} paths were not pushed",
+            self.uploaded + not_pushed
+        );
+        Err(match self.failed.into_values().min_by_key(|f| f.at) {
+            Some(earliest) => earliest.error.context(summary),
+            None => anyhow!(summary),
+        })
     }
 }
 
 impl PushPlan {
     /// Creates a plan.
-    #[allow(clippy::too_many_arguments)]
     async fn plan(
-        store: Arc<NixStore>,
-        api: &ApiClient,
-        cache: &CacheName,
+        uploader: &Uploader,
         cache_config: &CacheConfig,
         roots: Vec<StorePath>,
         no_closure: bool,
@@ -555,6 +645,8 @@ impl PushPlan {
         include_derivers: bool,
         ignore_upstream_filter: bool,
     ) -> Result<Self> {
+        let store = &uploader.store;
+
         // Compute closure
         let closure = if no_closure {
             roots
@@ -625,13 +717,7 @@ impl PushPlan {
         let mut missing_path_hashes: HashSet<StorePathHash> = HashSet::new();
         let store_path_hashes: Vec<StorePathHash> = store_path_map.keys().cloned().collect();
         for batch in store_path_hashes.chunks(get_missing_paths::MAX_STORE_PATH_HASHES) {
-            let res = api
-                .get_missing_paths(cache, batch.to_vec())
-                .await
-                .with_context(|| {
-                    format!("failed to query missing paths for cache {}", cache.as_str())
-                })?;
-            missing_path_hashes.extend(res.missing_paths);
+            missing_path_hashes.extend(uploader.missing_paths(batch.to_vec()).await?);
         }
         store_path_map.retain(|sph, _| missing_path_hashes.contains(sph));
         let num_missing_paths = store_path_map.len();
@@ -645,131 +731,281 @@ impl PushPlan {
     }
 }
 
-/// Uploads a single path to a cache.
-pub async fn upload_path(
-    path_info: ValidPathInfo,
-    store: Arc<NixStore>,
-    api: ApiClient,
-    cache: &CacheName,
-    mp: MultiProgress,
-    force_preamble: bool,
-) -> Result<()> {
-    let path = &path_info.path;
-    let upload_info = {
-        let full_path = store
-            .get_full_path(path)
-            .to_str()
-            .ok_or_else(|| anyhow!("Path contains non-UTF-8"))?
-            .to_string();
-
-        let references = path_info
-            .references
-            .into_iter()
-            .map(|pb| {
-                pb.to_str()
-                    .ok_or_else(|| anyhow!("Reference contains non-UTF-8"))
-                    .map(|s| s.to_owned())
-            })
-            .collect::<Result<Vec<String>, anyhow::Error>>()?;
-
-        UploadPathNarInfo {
-            cache: cache.to_owned(),
-            store_path_hash: path.to_hash(),
-            store_path: full_path,
-            references,
-            system: None,  // TODO
-            deriver: None, // TODO
-            sigs: path_info.sigs,
-            ca: path_info.ca,
-            nar_hash: path_info.nar_hash.to_owned(),
-            nar_size: path_info.nar_size as usize,
+impl Uploader {
+    /// Returns which of `hashes` the cache doesn't have.
+    ///
+    /// The first call is not retried, and neither are later ones until one has
+    /// succeeded.
+    async fn missing_paths(&self, hashes: Vec<StorePathHash>) -> Result<Vec<StorePathHash>> {
+        let contacted = self.state.lock().await.contacted;
+        let missing = if contacted {
+            self.retry(
+                "Asking which paths are missing",
+                self.config.retry.tries,
+                |_| self.ask(hashes.clone()),
+            )
+            .await
+        } else {
+            self.ask(hashes).await.map_err(|e| e.error)
         }
-    };
+        .with_context(|| {
+            format!(
+                "failed to query missing paths for cache {}",
+                self.cache.as_str()
+            )
+        })?;
 
-    let template = format!(
-        "{{spinner}} {: <20.20} {{bar:40.green/blue}} {{human_bytes:10}} ({{average_speed}})",
-        path.name(),
-    );
-    let style = ProgressStyle::with_template(&template)
-        .unwrap()
-        .tick_chars("🕛🕐🕑🕒🕓🕔🕕🕖🕗🕘🕙🕚✅")
-        .progress_chars("██ ")
-        .with_key("human_bytes", |state: &ProgressState, w: &mut dyn Write| {
-            write!(w, "{}", HumanBytes(state.pos())).unwrap();
-        })
-        // Adapted from
-        // <https://github.com/console-rs/indicatif/issues/394#issuecomment-1309971049>
-        .with_key(
-            "average_speed",
-            |state: &ProgressState, w: &mut dyn Write| match (state.pos(), state.elapsed()) {
-                (pos, elapsed) if elapsed > Duration::ZERO => {
-                    write!(w, "{}", average_speed(pos, elapsed)).unwrap();
-                }
-                _ => write!(w, "-").unwrap(),
-            },
-        );
-    let bar = mp.add(ProgressBar::new(path_info.nar_size));
-    bar.set_style(style);
-    let nar_stream = NarStreamProgress::new(store.nar_from_path(path.to_owned()), bar.clone())
-        .map_ok(Bytes::from);
+        self.state.lock().await.contacted = true;
+        Ok(missing)
+    }
 
-    let start = Instant::now();
-    match api
-        .upload_path(upload_info, nar_stream, force_preamble)
-        .await
-    {
-        Ok(r) => {
-            let r = r.unwrap_or(UploadPathResult {
-                kind: UploadPathResultKind::Uploaded,
-                file_size: None,
-                frac_deduplicated: None,
-            });
+    /// Asks once which of `hashes` the cache doesn't have.
+    async fn ask(&self, hashes: Vec<StorePathHash>) -> Result<Vec<StorePathHash>, FailedTry> {
+        match self.api.get_missing_paths(&self.cache, hashes).await {
+            Ok(res) => Ok(res.missing_paths),
+            Err(error) => Err(FailedTry {
+                step: Step::Question,
+                temporary: retry::is_temporary(&error),
+                error,
+            }),
+        }
+    }
 
-            let info_string: String = match r.kind {
-                UploadPathResultKind::Deduplicated => "deduplicated".to_string(),
-                _ => {
-                    let elapsed = start.elapsed();
-                    let seconds = elapsed.as_secs_f64();
-                    let speed = (path_info.nar_size as f64 / seconds) as u64;
+    /// Calls `attempt` until it succeeds, fails for good, or has failed `tries`
+    /// times, which is a [`GaveUp`] error. `attempt` is told whether it is a
+    /// retry. `what` names the request in the messages.
+    ///
+    /// With retrying turned off in the configuration, errors are returned as
+    /// they are.
+    async fn retry<T, F: Future<Output = Result<T, FailedTry>>>(
+        &self,
+        what: &str,
+        tries: u32,
+        mut attempt: impl FnMut(bool) -> F,
+    ) -> Result<T> {
+        let mut failed = 0;
+        let mut new_uploads = 0;
 
-                    let mut s = format!("{}/s", HumanBytes(speed));
-
-                    if let Some(frac_deduplicated) = r.frac_deduplicated
-                        && frac_deduplicated > 0.01f64
-                    {
-                        s += &format!(", {:.1}% deduplicated", frac_deduplicated * 100.0);
-                    }
-
-                    s
-                }
+        loop {
+            let FailedTry {
+                step,
+                temporary,
+                error,
+            } = match attempt(failed > 0).await {
+                Ok(r) => return Ok(r),
+                Err(e) => e,
             };
+            if !temporary || self.config.retry.tries == 1 {
+                return Err(error);
+            }
 
-            mp.suspend(|| {
+            failed += 1;
+            if failed == 1 {
+                new_uploads = self.state.lock().await.rules.new_uploads();
+            }
+
+            let cause = retry::describe(&error);
+            if failed == tries {
+                return Err(GaveUp {
+                    cause,
+                    tries,
+                    step,
+                    new_uploads,
+                }
+                .into());
+            }
+
+            let wait = self.config.retry.wait_after(failed);
+            self.mp.suspend(|| {
                 eprintln!(
-                    "✅ {} ({})",
-                    path.as_os_str().to_string_lossy(),
-                    info_string
+                    "⏳ {what}: {cause}; trying again in {:.0} s (try {failed} of {tries} failed)",
+                    wait.as_secs_f64()
                 );
             });
-            bar.finish_and_clear();
-            mp.remove(&bar);
-
-            Ok(())
+            time::sleep(wait).await;
         }
-        Err(e) => {
-            mp.suspend(|| {
-                eprintln!("❌ {}: {}", path.as_os_str().to_string_lossy(), e);
+    }
+
+    /// Applies the stop rules after a request has failed on all its tries,
+    /// while `queued` paths were waiting to be started.
+    fn apply_stop_rules(&self, state: &mut PusherState, gave_up: &GaveUp, queued: usize) {
+        // Without a queue there is nothing to keep short.
+        let one_try = self.config.limit_tries && queued > 0;
+        if state.rules.gave_up(gave_up, one_try) && queued > 0 {
+            self.mp.suspend(|| match gave_up.step {
+                Step::Question => {
+                    eprintln!("⚠️ Every try failed. Stopping; {queued} paths were not tried.");
+                }
+                Step::Upload => {
+                    eprintln!("⚠️ Uploads keep failing. The remaining paths get one try each.");
+                }
             });
-            bar.finish_and_clear();
-            mp.remove(&bar);
-            Err(e)
+        }
+    }
+
+    /// Uploads a single path, with up to `tries` tries, and prints the result.
+    ///
+    /// Returns whether the server got something new, rather than a path or NAR
+    /// it already had.
+    async fn upload_path(&self, path_info: ValidPathInfo, tries: u32) -> Result<bool> {
+        let path = &path_info.path;
+        let upload_info = {
+            let full_path = self
+                .store
+                .get_full_path(path)
+                .to_str()
+                .ok_or_else(|| anyhow!("Path contains non-UTF-8"))?
+                .to_string();
+
+            let references = path_info
+                .references
+                .into_iter()
+                .map(|pb| {
+                    pb.to_str()
+                        .ok_or_else(|| anyhow!("Reference contains non-UTF-8"))
+                        .map(|s| s.to_owned())
+                })
+                .collect::<Result<Vec<String>, anyhow::Error>>()?;
+
+            UploadPathNarInfo {
+                cache: self.cache.to_owned(),
+                store_path_hash: path.to_hash(),
+                store_path: full_path,
+                references,
+                system: None,  // TODO
+                deriver: None, // TODO
+                sigs: path_info.sigs,
+                ca: path_info.ca,
+                nar_hash: path_info.nar_hash.to_owned(),
+                nar_size: path_info.nar_size as usize,
+            }
+        };
+
+        let template = format!(
+            "{{spinner}} {: <20.20} {{bar:40.green/blue}} {{human_bytes:10}} ({{average_speed}})",
+            path.name(),
+        );
+        let style = ProgressStyle::with_template(&template)
+            .unwrap()
+            .tick_chars("🕛🕐🕑🕒🕓🕔🕕🕖🕗🕘🕙🕚✅")
+            .progress_chars("██ ")
+            .with_key("human_bytes", |state: &ProgressState, w: &mut dyn Write| {
+                write!(w, "{}", HumanBytes(state.pos())).unwrap();
+            })
+            // Adapted from
+            // <https://github.com/console-rs/indicatif/issues/394#issuecomment-1309971049>
+            .with_key(
+                "average_speed",
+                |state: &ProgressState, w: &mut dyn Write| match (state.pos(), state.elapsed()) {
+                    (pos, elapsed) if elapsed > Duration::ZERO => {
+                        write!(w, "{}", average_speed(pos, elapsed)).unwrap();
+                    }
+                    _ => write!(w, "-").unwrap(),
+                },
+            );
+
+        let path_name = path.as_os_str().to_string_lossy();
+        let result = self
+            .retry(&path_name, tries, |retrying| {
+                let (hash, upload_info, style) = (path.to_hash(), &upload_info, style.clone());
+                async move {
+                    if retrying && !self.ask(vec![hash.clone()]).await?.contains(&hash) {
+                        return Ok(None);
+                    }
+                    self.send_nar(path, upload_info, style).await.map(Some)
+                }
+            })
+            .await;
+
+        match result {
+            Ok(Some((r, elapsed))) => {
+                let info_string: String = match r.kind {
+                    UploadPathResultKind::Deduplicated => "deduplicated".to_string(),
+                    _ => {
+                        let seconds = elapsed.as_secs_f64();
+                        let speed = (path_info.nar_size as f64 / seconds) as u64;
+
+                        let mut s = format!("{}/s", HumanBytes(speed));
+
+                        if let Some(frac_deduplicated) = r.frac_deduplicated
+                            && frac_deduplicated > 0.01f64
+                        {
+                            s += &format!(", {:.1}% deduplicated", frac_deduplicated * 100.0);
+                        }
+
+                        s
+                    }
+                };
+
+                self.mp
+                    .suspend(|| eprintln!("✅ {path_name} ({info_string})"));
+                Ok(!matches!(r.kind, UploadPathResultKind::Deduplicated))
+            }
+            Ok(None) => {
+                self.mp
+                    .suspend(|| eprintln!("✅ {path_name} (already on the server)"));
+                Ok(false)
+            }
+            Err(e) => {
+                self.mp.suspend(|| eprintln!("❌ {path_name}: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends the NAR of `path` once, behind a progress bar of its own.
+    ///
+    /// Returns the server's result and how long the upload took.
+    async fn send_nar(
+        &self,
+        path: &StorePath,
+        upload_info: &UploadPathNarInfo,
+        style: ProgressStyle,
+    ) -> Result<(UploadPathResult, Duration), FailedTry> {
+        let bar = self.mp.add(ProgressBar::new(upload_info.nar_size as u64));
+        bar.set_style(style);
+        let nar_stream =
+            NarStreamProgress::new(self.store.nar_from_path(path.to_owned()), bar.clone());
+        let nar_failed = nar_stream.failed.clone();
+
+        let start = Instant::now();
+        let result = self
+            .api
+            .upload_path(
+                upload_info,
+                nar_stream.map_ok(Bytes::from),
+                self.config.force_preamble,
+            )
+            .await;
+        let elapsed = start.elapsed();
+        bar.finish_and_clear();
+        self.mp.remove(&bar);
+
+        match result {
+            Ok(r) => Ok((
+                r.unwrap_or(UploadPathResult {
+                    kind: UploadPathResultKind::Uploaded,
+                    file_size: None,
+                    frac_deduplicated: None,
+                }),
+                elapsed,
+            )),
+            Err(error) => Err(FailedTry {
+                step: Step::Upload,
+                temporary: !nar_failed.load(Ordering::Relaxed) && retry::is_temporary(&error),
+                error,
+            }),
         }
     }
 }
 
 impl<S: Stream<Item = AtticResult<Vec<u8>>>> NarStreamProgress<S> {
     fn new(stream: S, bar: ProgressBar) -> Self {
-        Self { stream, bar }
+        Self {
+            stream,
+            bar,
+            failed: Arc::default(),
+        }
     }
 }
 
@@ -779,8 +1015,9 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.stream).as_mut().poll_next(cx) {
             Poll::Ready(Some(data)) => {
-                if let Ok(data) = &data {
-                    self.bar.inc(data.len() as u64);
+                match &data {
+                    Ok(data) => self.bar.inc(data.len() as u64),
+                    Err(_) => self.failed.store(true, Ordering::Relaxed),
                 }
 
                 Poll::Ready(Some(data))
