@@ -68,7 +68,7 @@ impl Push {
             num_workers: self.jobs,
             force_preamble: self.force_preamble,
             retry: self.retry.policy(config.push.as_ref()),
-            limit_tries: true,
+            wait_for_server: false,
         }
     }
 }

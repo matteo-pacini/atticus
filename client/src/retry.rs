@@ -153,6 +153,13 @@ pub fn is_temporary(error: &Error) -> bool {
     !permanent
 }
 
+/// Returns whether `error` is the server rejecting the token.
+pub fn is_rejection(error: &Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| matches!(e.status().as_u16(), 401 | 403))
+}
+
 /// Describes the cause of a temporary error in a few plain words.
 pub fn describe(error: &Error) -> String {
     if let Some(error) = error.downcast_ref::<ApiError>() {

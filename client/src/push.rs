@@ -65,9 +65,13 @@ pub struct PushConfig {
     /// How often to try each upload.
     pub retry: RetryPolicy,
 
-    /// Whether paths not yet started get a single try while uploads keep
-    /// failing, so that a long queue fails in reasonable time.
-    pub limit_tries: bool,
+    /// Whether to wait for a server that stops answering, however long that
+    /// takes, and to give every path all its tries.
+    ///
+    /// Otherwise the push stops when the server doesn't answer, and paths not
+    /// yet started get a single try while uploads keep failing, so that a long
+    /// queue fails in reasonable time.
+    pub wait_for_server: bool,
 }
 
 /// Configuration for a push session.
@@ -90,8 +94,7 @@ pub struct PushSessionConfig {
     ///
     /// This suits long-lived sessions fed by a watcher, where a queued path
     /// may never have become valid or may have been deleted since. Any other
-    /// error, such as a failure to plan or to reach the server, still ends
-    /// the session.
+    /// failure to plan still ends the session.
     pub keep_going: bool,
 }
 
@@ -147,6 +150,9 @@ struct Uploader {
     /// Shared by all workers, so that a later success clears an earlier
     /// failure of the same path whichever worker handled each.
     state: Arc<Mutex<PusherState>>,
+
+    /// Turns true when everything gets one last try, without waiting.
+    finishing: watch::Sender<bool>,
 }
 
 /// The state that the workers of a `Pusher` share.
@@ -203,6 +209,9 @@ pub struct PushSession {
 
     /// Receiver of background worker failures.
     failure_receiver: watch::Receiver<Option<String>>,
+
+    /// The `finishing` signal of the pusher.
+    finishing: watch::Sender<bool>,
 }
 
 enum SessionQueueCommand {
@@ -261,6 +270,7 @@ impl Pusher {
             mp,
             config,
             state: Arc::new(Mutex::new(PusherState::default())),
+            finishing: watch::Sender::new(false),
         };
         let mut workers = Vec::new();
 
@@ -356,7 +366,10 @@ impl Pusher {
                 let mut state = uploader.state.lock().await;
                 if state.rules.stopped().is_some() {
                     state.in_flight.remove(&store_path.to_hash());
-                    state.results.not_tried += 1;
+                    // A path that had failed before is already counted.
+                    if !state.results.failed.contains_key(&store_path) {
+                        state.results.not_tried += 1;
+                    }
                     continue;
                 }
                 if state.rules.one_try() {
@@ -398,6 +411,7 @@ impl PushSession {
         let (sender, receiver) = channel::unbounded();
         let (result_sender, result_receiver) = mpsc::channel(1);
         let (failure_sender, failure_receiver) = watch::channel(None);
+        let finishing = pusher.uploader.finishing.clone();
 
         let known_paths_mutex = Arc::new(Mutex::new(HashSet::new()));
 
@@ -420,6 +434,7 @@ impl PushSession {
             sender,
             result_receiver,
             failure_receiver,
+            finishing,
         }
     }
 
@@ -477,39 +492,45 @@ impl PushSession {
 
             // Compute push plan
             let roots_vec: Vec<StorePath> = {
-                let known_paths = known_paths_mutex.lock().await;
+                let mut known_paths = known_paths_mutex.lock().await;
+                forget_failed_paths(&mut known_paths, &*pusher.uploader.state.lock().await);
                 roots
                     .drain()
                     .filter(|root| !known_paths.contains(&root.to_hash()))
                     .collect()
             };
 
-            let roots_vec = if config.keep_going {
-                Self::retain_valid_roots(&pusher.uploader.store, roots_vec).await?
-            } else {
-                roots_vec
-            };
+            let plan = async {
+                let roots_vec = if config.keep_going {
+                    Self::retain_valid_roots(&pusher.uploader.store, roots_vec).await?
+                } else {
+                    roots_vec
+                };
 
-            let plan = pusher
-                .plan(
-                    roots_vec,
-                    config.no_closure,
-                    config.include_outputs,
-                    config.include_derivers,
-                    config.ignore_upstream_cache_filter,
-                )
-                .await
-                .context("failed to create push plan");
+                pusher
+                    .plan(
+                        roots_vec,
+                        config.no_closure,
+                        config.include_outputs,
+                        config.include_derivers,
+                        config.ignore_upstream_cache_filter,
+                    )
+                    .await
+                    .context("failed to create push plan")
+            }
+            .await;
             let mut plan = match plan {
                 Ok(plan) => plan,
                 Err(e) => {
-                    if let Some(gave_up) = e.downcast_ref() {
+                    let gave_up = e.downcast_ref();
+                    if let Some(gave_up) = gave_up {
                         let mut state = pusher.uploader.state.lock().await;
                         let queued = pusher.sender.len();
                         pusher
                             .uploader
                             .apply_stop_rules(&mut state, gave_up, queued);
-                        drop(state);
+                    }
+                    if gave_up.is_some() || pusher.uploader.is_finishing() {
                         pusher.wait().await;
                     }
                     return Err(e);
@@ -576,6 +597,16 @@ impl PushSession {
             .recv()
             .await
             .expect("Nothing in result channel")
+    }
+
+    /// Like [`Self::wait`], but without waiting for a server that fails:
+    /// uploads that are running, waiting or queued, and paths still to be
+    /// planned, get one last try each.
+    ///
+    /// With retrying turned off, this is the same as `wait`.
+    pub async fn finish(self) -> Result<PushResults> {
+        self.finishing.send_replace(true);
+        self.wait().await
     }
 
     /// Subscribes to background worker failures.
@@ -732,6 +763,12 @@ impl PushPlan {
 }
 
 impl Uploader {
+    /// Returns whether everything gets one last try now. Always false with
+    /// retrying turned off.
+    fn is_finishing(&self) -> bool {
+        self.config.retry.tries > 1 && *self.finishing.borrow()
+    }
+
     /// Returns which of `hashes` the cache doesn't have.
     ///
     /// The first call is not retried, and neither are later ones until one has
@@ -775,6 +812,11 @@ impl Uploader {
     /// times, which is a [`GaveUp`] error. `attempt` is told whether it is a
     /// retry. `what` names the request in the messages.
     ///
+    /// When waiting for the server, a failed question doesn't count as a try,
+    /// unless the server rejects the token `tries` times in a row. Once the
+    /// pusher is finishing, there are no more waits, and only a request that
+    /// was not uploading yet gets another try.
+    ///
     /// With retrying turned off in the configuration, errors are returned as
     /// they are.
     async fn retry<T, F: Future<Output = Result<T, FailedTry>>>(
@@ -784,9 +826,15 @@ impl Uploader {
         mut attempt: impl FnMut(bool) -> F,
     ) -> Result<T> {
         let mut failed = 0;
+        // Failed questions since the last counted try, and how many of them,
+        // up to the latest, were rejections in a row.
+        let mut unanswered = 0;
+        let mut rejected = 0;
+        let mut told_waiting = false;
         let mut new_uploads = 0;
 
         loop {
+            let last = self.is_finishing();
             let FailedTry {
                 step,
                 temporary,
@@ -799,39 +847,81 @@ impl Uploader {
                 return Err(error);
             }
 
-            failed += 1;
-            if failed == 1 {
+            let waiting = self.config.wait_for_server && step == Step::Question;
+            if waiting {
+                unanswered += 1;
+                rejected = if retry::is_rejection(&error) {
+                    rejected + 1
+                } else {
+                    0
+                };
+            } else {
+                failed += 1;
+                unanswered = 0;
+                rejected = 0;
+                told_waiting = false;
+            }
+            // While waiting, an upload that finishes between two rejections
+            // may have been accepted long before, so it proves nothing.
+            if failed == 1 || waiting {
                 new_uploads = self.state.lock().await.rules.new_uploads();
             }
 
             let cause = retry::describe(&error);
-            if failed == tries {
+            let finishing = self.is_finishing();
+            if failed == tries || rejected == tries || last || (finishing && step == Step::Upload) {
                 return Err(GaveUp {
                     cause,
-                    tries,
+                    tries: failed + unanswered,
                     step,
                     new_uploads,
                 }
                 .into());
             }
 
-            let wait = self.config.retry.wait_after(failed);
-            self.mp.suspend(|| {
-                eprintln!(
-                    "⏳ {what}: {cause}; trying again in {:.0} s (try {failed} of {tries} failed)",
-                    wait.as_secs_f64()
-                );
-            });
-            time::sleep(wait).await;
+            if finishing {
+                continue;
+            }
+
+            let wait = self.config.retry.wait_after(failed + unanswered);
+            if !waiting || rejected > 0 {
+                let failed = if waiting { rejected } else { failed };
+                self.mp.suspend(|| {
+                    eprintln!(
+                        "⏳ {what}: {cause}; trying again in {:.0} s (try {failed} of {tries} failed)",
+                        wait.as_secs_f64()
+                    );
+                });
+            } else if !told_waiting {
+                told_waiting = true;
+                self.mp.suspend(|| {
+                    eprintln!("⏳ {what}: {cause}; waiting until the server answers");
+                });
+            }
+
+            let mut finishing = self.finishing.subscribe();
+            tokio::select! {
+                _ = time::sleep(wait) => {}
+                _ = finishing.wait_for(|finishing| *finishing) => {}
+            }
         }
     }
 
     /// Applies the stop rules after a request has failed on all its tries,
     /// while `queued` paths were waiting to be started.
     fn apply_stop_rules(&self, state: &mut PusherState, gave_up: &GaveUp, queued: usize) {
+        // Every queued path still gets its last try.
+        if self.is_finishing() {
+            return;
+        }
         // Without a queue there is nothing to keep short.
-        let one_try = self.config.limit_tries && queued > 0;
-        if state.rules.gave_up(gave_up, one_try) && queued > 0 {
+        let one_try = !self.config.wait_for_server && queued > 0;
+        let changed = state.rules.gave_up(gave_up, one_try);
+        if self.config.wait_for_server && state.rules.stopped().is_some() {
+            // Nothing may keep a session that has to end waiting.
+            self.finishing.send_replace(true);
+        }
+        if changed && queued > 0 {
             self.mp.suspend(|| match gave_up.step {
                 Step::Question => {
                     eprintln!("⚠️ Every try failed. Stopping; {queued} paths were not tried.");
@@ -1023,6 +1113,18 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
                 Poll::Ready(Some(data))
             }
             other => other,
+        }
+    }
+}
+
+/// Removes the paths that failed on all their tries from `known_paths`, so that
+/// a later batch can queue them again, except those that already are queued or
+/// uploading again. Paths that failed for good stay known.
+fn forget_failed_paths(known_paths: &mut HashSet<StorePathHash>, state: &PusherState) {
+    for (path, failure) in &state.results.failed {
+        let hash = path.to_hash();
+        if failure.error.is::<GaveUp>() && !state.in_flight.contains(&hash) {
+            known_paths.remove(&hash);
         }
     }
 }

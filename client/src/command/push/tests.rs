@@ -432,5 +432,5 @@ fn test_push_config() {
     let opts = Opts::try_parse_from(["atticus", "push", "demo"]).unwrap();
     let push_config = opts.command.as_push().unwrap().push_config(&config);
     assert_eq!(1, push_config.retry.tries);
-    assert!(push_config.limit_tries);
+    assert!(!push_config.wait_for_server);
 }
