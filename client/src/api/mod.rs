@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
@@ -38,6 +39,9 @@ const ATTIC_USER_AGENT: &str =
 
 /// The size threshold to send the upload info as part of the PUT body.
 const NAR_INFO_PREAMBLE_THRESHOLD: usize = 4 * 1024; // 4 KiB
+
+/// How long connecting to the server may take, name lookup and TLS included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The Atticus API client.
 #[derive(Debug, Clone)]
@@ -363,7 +367,9 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
         headers.insert(AUTHORIZATION, auth_header);
     }
 
-    let mut builder = HttpClient::builder().default_headers(headers);
+    let mut builder = HttpClient::builder()
+        .default_headers(headers)
+        .connect_timeout(CONNECT_TIMEOUT);
 
     // reqwest defaults to a 30-second TCP_USER_TIMEOUT, which kills an
     // upload whenever the server stops reading its body for that long,
