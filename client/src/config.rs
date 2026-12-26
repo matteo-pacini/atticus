@@ -20,6 +20,7 @@ use xdg::BaseDirectories;
 
 use crate::cache::{CacheName, CacheRef, ServerName};
 use crate::nix_netrc::check_writable;
+use crate::retry::RetrySettings;
 
 mod env;
 
@@ -58,6 +59,10 @@ pub struct ConfigData {
     #[serde(rename = "default-server")]
     pub default_server: Option<ServerName>,
 
+    /// How `push` and `watch-store` retry failed uploads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<RetrySettings>,
+
     /// A set of remote servers and access credentials.
     #[serde(default = "HashMap::new")]
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -94,10 +99,26 @@ struct ConfigKeys {
     #[serde(rename = "default-server")]
     _default_server: Option<IgnoredAny>,
 
+    push: Option<PushKeys>,
+
     #[serde(default)]
     servers: BTreeMap<String, ServerConfigEntry>,
 
     /// Top-level keys that are not part of the configuration.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// The keys of the `[push]` table, read to find unknown ones.
+#[derive(Deserialize)]
+struct PushKeys {
+    #[serde(rename = "tries")]
+    _tries: Option<IgnoredAny>,
+
+    #[serde(rename = "retry-wait")]
+    _retry_wait: Option<IgnoredAny>,
+
+    /// Keys that are not part of the table.
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -358,13 +379,18 @@ impl ConfigData {
     /// Parses the contents of the configuration file at `path`.
     ///
     /// Returns the configuration and the warnings to print. Unknown keys, at
-    /// the top level or in a server entry, are ignored with a warning, until
-    /// they are rejected in a future version; keys with a wrong type or value
-    /// are errors.
+    /// the top level, in `[push]` or in a server entry, are ignored with a
+    /// warning, until they are rejected in a future version; keys with a wrong
+    /// type or value are errors.
     fn parse(s: &str, path: &Path) -> Result<(Self, Vec<String>)> {
         let data: Self = toml::from_str(s)?;
 
         let keys: ConfigKeys = toml::from_str(s)?;
+        let push_keys = keys
+            .push
+            .into_iter()
+            .flat_map(|push| push.unknown.into_keys())
+            .map(|key| format!("push.{key}"));
         let server_keys = keys.servers.into_iter().flat_map(|(name, entry)| {
             entry
                 .unknown
@@ -374,6 +400,7 @@ impl ConfigData {
         let warnings: Vec<String> = keys
             .unknown
             .into_keys()
+            .chain(push_keys)
             .chain(server_keys)
             .map(|key| {
                 format!(
@@ -614,6 +641,40 @@ mod tests {
             data.default_server.as_deref().map(|s| s.as_str())
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The `[push]` table is checked when it is loaded, and its unknown keys
+    /// are reported.
+    #[test]
+    fn test_push_table() {
+        let path = Path::new("/c/atticus/config.toml");
+
+        let (data, warnings) =
+            ConfigData::parse("[push]\ntries = 8\nretry-wait = \"20s\"\n", path).unwrap();
+        let policy = RetrySettings::default().policy(data.push.as_ref());
+        assert_eq!(8, policy.tries);
+        assert_eq!(std::time::Duration::from_secs(20), policy.first_wait);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (_, warnings) = ConfigData::parse("[push]\nretries = 8\n", path).unwrap();
+        assert_eq!(
+            vec![
+                "warning: ignoring unknown key `push.retries` in /c/atticus/config.toml; unknown keys will be rejected in a future version"
+            ],
+            warnings
+        );
+
+        for entry in [
+            "tries = 0",
+            "tries = -1",
+            "tries = \"8\"",
+            "retry-wait = 20",
+            "retry-wait = \"999ms\"",
+            "retry-wait = \"soon\"",
+        ] {
+            let result = ConfigData::parse(&format!("[push]\n{entry}\n"), path);
+            assert!(result.is_err(), "{entry}: {result:?}");
+        }
     }
 
     /// What `save` writes, `load` reads back.

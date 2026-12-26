@@ -621,3 +621,25 @@ fn test_render_exports_in_shell() {
         );
     }
 }
+
+/// `login` keeps the `[push]` table as it is, and adds none.
+#[tokio::test]
+async fn test_login_keeps_push_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    login(&path, &["one", "https://one.example/"]).await;
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("push"), "{saved}");
+
+    for table in [
+        "[push]\ntries = 8\nretry-wait = \"1m 30s\"\n",
+        "[push]\ntries = 8\n",
+        "[push]\nretry-wait = \"20s\"\n",
+    ] {
+        fs::write(&path, table).unwrap();
+        login(&path, &["one", "https://one.example/"]).await;
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(&format!("{table}\n")), "{saved}");
+    }
+}

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
@@ -39,6 +40,9 @@ const ATTIC_USER_AGENT: &str =
 /// The size threshold to send the upload info as part of the PUT body.
 const NAR_INFO_PREAMBLE_THRESHOLD: usize = 4 * 1024; // 4 KiB
 
+/// How long connecting to the server may take, name lookup and TLS included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The Atticus API client.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -52,8 +56,8 @@ pub struct ApiClient {
 /// An API error.
 #[derive(Debug, Display)]
 pub enum ApiError {
-    /// {0}
-    Structured(StructuredApiError),
+    /// {1}
+    Structured(StatusCode, StructuredApiError),
 
     /// HTTP {0}: {1}
     Unstructured(StatusCode, String),
@@ -96,10 +100,10 @@ impl ApiClient {
             let response = res.json().await?;
             Ok(response)
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             match api_error {
                 // Servers without this route answer it with their generic NotFound.
-                ApiError::Structured(e) if e.error == "NotFound" => Err(anyhow!(
+                ApiError::Structured(_, e) if e.error == "NotFound" => Err(anyhow!(
                     "The server does not support listing caches; it may be older than this client"
                 )),
                 _ => Err(api_error.into()),
@@ -120,7 +124,7 @@ impl ApiClient {
             let cache_config = res.json().await?;
             Ok(cache_config)
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -137,7 +141,7 @@ impl ApiClient {
         if res.status().is_success() {
             Ok(())
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -154,7 +158,7 @@ impl ApiClient {
         if res.status().is_success() {
             Ok(())
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -171,7 +175,7 @@ impl ApiClient {
         if res.status().is_success() {
             Ok(())
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -194,7 +198,7 @@ impl ApiClient {
             let cache_config = res.json().await?;
             Ok(cache_config)
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -202,7 +206,7 @@ impl ApiClient {
     /// Uploads a path.
     pub async fn upload_path<S>(
         &self,
-        nar_info: UploadPathNarInfo,
+        nar_info: &UploadPathNarInfo,
         stream: S,
         force_preamble: bool,
     ) -> Result<Option<UploadPathResult>>
@@ -211,7 +215,7 @@ impl ApiClient {
         S::Error: Into<Box<dyn StdError + Send + Sync>> + Send + Sync,
     {
         let endpoint = self.endpoint.join("_api/v1/upload-path")?;
-        let upload_info_json = serde_json::to_string(&nar_info)?;
+        let upload_info_json = serde_json::to_string(nar_info)?;
 
         let mut req = self.client.put(endpoint);
 
@@ -238,7 +242,7 @@ impl ApiClient {
                 Err(_) => Ok(None),
             }
         } else {
-            let api_error = ApiError::try_from_response(res).await?;
+            let api_error = ApiError::from_response(res).await;
             Err(api_error.into())
         }
     }
@@ -301,30 +305,38 @@ impl ApiClient {
 ///
 /// A server without pins answers these endpoints like any unknown URL.
 async fn pin_api_error(res: Response) -> anyhow::Error {
-    match ApiError::try_from_response(res).await {
-        Ok(api_error) if api_error.is_unknown_url() => {
-            anyhow!("The server does not support pins: {api_error}")
-        }
-        Ok(api_error) => api_error.into(),
-        Err(e) => e,
+    let api_error = ApiError::from_response(res).await;
+    if api_error.is_unknown_url() {
+        anyhow!("The server does not support pins: {api_error}")
+    } else {
+        api_error.into()
     }
 }
 
 impl StdError for ApiError {}
 
 impl ApiError {
-    async fn try_from_response(response: Response) -> Result<Self> {
+    /// Reads an error response. A body that can't be read counts as empty, so
+    /// that the status is never lost.
+    async fn from_response(response: Response) -> Self {
         let status = response.status();
-        let text = response.text().await?;
+        let text = response.text().await.unwrap_or_default();
         match serde_json::from_str(&text) {
-            Ok(s) => Ok(Self::Structured(s)),
-            Err(_) => Ok(Self::Unstructured(status, text)),
+            Ok(s) => Self::Structured(status, s),
+            Err(_) => Self::Unstructured(status, text),
+        }
+    }
+
+    /// Returns the HTTP status of the response.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Structured(status, _) | Self::Unstructured(status, _) => *status,
         }
     }
 
     /// Returns whether the server does not know the requested URL.
     fn is_unknown_url(&self) -> bool {
-        matches!(self, Self::Structured(e) if e.code == 404 && e.error == "NotFound")
+        matches!(self, Self::Structured(_, e) if e.code == 404 && e.error == "NotFound")
     }
 }
 
@@ -363,7 +375,9 @@ fn build_http_client(token: Option<&str>) -> Result<HttpClient> {
         headers.insert(AUTHORIZATION, auth_header);
     }
 
-    let mut builder = HttpClient::builder().default_headers(headers);
+    let mut builder = HttpClient::builder()
+        .default_headers(headers)
+        .connect_timeout(CONNECT_TIMEOUT);
 
     // reqwest defaults to a 30-second TCP_USER_TIMEOUT, which kills an
     // upload whenever the server stops reading its body for that long,

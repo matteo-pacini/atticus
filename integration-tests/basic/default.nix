@@ -1331,6 +1331,41 @@ in {
           client.succeed(f"nix-store --delete {test2_file}")
           client.succeed(f"nix-store -r {test2_file}")
 
+      ${lib.optionalString (config.storage == "local" && !config.cacheKeyEncryption) ''
+      with subtest("Check that a push survives atticd being killed"):
+          # atticd collects garbage when it starts, and would delete what `test` holds after 1 s.
+          client.succeed("atticus cache configure test --reset-retention-period")
+
+          client.succeed("head -c 16M /dev/urandom >outage.bin")
+          outage_path = client.succeed("nix-store --add outage.bin").strip()
+          before = server.succeed("systemctl show -p InvocationID --value atticd.service").strip()
+
+          # At this rate the upload takes over 30 s, so the kill lands in the middle of it.
+          client.succeed("${pkgs.iproute2}/bin/tc qdisc add dev eth1 root tbf rate 4mbit burst 32k latency 400ms")
+          client.succeed(f"(atticus push test {outage_path} >outage.log 2>&1 && echo 0 >outage.status || echo $? >outage.status) >/dev/null 2>&1 &")
+
+          # The upload is pending, and holds chunks that are already stored.
+          held_chunks = "SELECT count(*) FROM chunk WHERE state = 'V' AND holders_count > 0 AND EXISTS (SELECT 1 FROM nar WHERE state = 'P' AND nar_size > 16777216)"
+          server.wait_until_succeeds(f"test \"$(${databaseModules.${config.database}.query} \"{held_chunks}\")\" -ge 2", timeout=30)
+          server.succeed("systemctl kill --signal=KILL atticd.service")
+
+          server.wait_until_succeeds(f"systemctl is-active atticd.service && test \"$(systemctl show -p InvocationID --value atticd.service)\" != {before}", timeout=60)
+          server.wait_for_open_port(8080)
+          client.succeed("${pkgs.iproute2}/bin/tc qdisc del dev eth1 root")
+
+          client.wait_until_succeeds("grep -q . outage.status", timeout=240)
+          status = client.succeed("cat outage.status").strip()
+          output = client.succeed("cat outage.log")
+          print(output)
+          assert status == "0", f"the push exited with status {status}:\n{output}"
+          assert "trying again in" in output, f"the push did not report a retry:\n{output}"
+
+          client.succeed(f"nix-store --delete {outage_path}")
+          client.fail(f"ls {outage_path}")
+          client.succeed(f"nix-store -r {outage_path}")
+          client.succeed(f"cmp {outage_path} outage.bin")
+      ''}
+
       with subtest("Check that we can destroy the cache"):
           client.succeed(f"atticus pin test last {test2_file}")
           client.succeed("atticus cache info test")

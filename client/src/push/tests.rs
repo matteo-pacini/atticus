@@ -10,8 +10,9 @@ use serde_json::json;
 use super::*;
 use crate::api::ApiError;
 use crate::config::{ServerConfig, ServerTokenConfig};
-use crate::testing::store::with_store;
-use crate::testing::{FakeServer, RecordedRequest};
+use crate::testing::child::{is_child, run_child};
+use crate::testing::store::{with_store, with_store_blocking};
+use crate::testing::{FakeServer, Fault, RecordedRequest};
 use attic::api::v1::cache_config::{CreateCacheRequest, KeypairConfig};
 use attic::api::v1::get_missing_paths::{GetMissingPathsRequest, GetMissingPathsResponse};
 use attic::api::v1::upload_path::{ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE};
@@ -63,17 +64,43 @@ fn hash_of(nar: &TestNar) -> StorePathHash {
     StorePathHash::new(base_name[..32].to_string()).unwrap()
 }
 
+/// The configuration of a push that tries everything once.
+fn push_config(num_workers: usize) -> PushConfig {
+    PushConfig {
+        num_workers,
+        force_preamble: false,
+        retry: RetryPolicy {
+            tries: 1,
+            first_wait: Duration::from_millis(1),
+        },
+        limit_tries: true,
+    }
+}
+
 fn pusher(store: Arc<NixStore>, fake: &FakeServer, num_workers: usize) -> Pusher {
+    pusher_with(store, fake, push_config(num_workers))
+}
+
+/// A pusher that tries `tries` times, a few milliseconds apart.
+fn retrying_pusher(
+    store: Arc<NixStore>,
+    fake: &FakeServer,
+    num_workers: usize,
+    tries: u32,
+) -> Pusher {
+    let mut config = push_config(num_workers);
+    config.retry.tries = tries;
+    pusher_with(store, fake, config)
+}
+
+fn pusher_with(store: Arc<NixStore>, fake: &FakeServer, config: PushConfig) -> Pusher {
     Pusher::new(
-        store.clone(),
+        store,
         api(fake.url(), Some("secret")),
         cache_name(),
         CacheConfig::blank(),
         hidden_progress(),
-        PushConfig {
-            num_workers,
-            force_preamble: false,
-        },
+        config,
     )
 }
 
@@ -175,15 +202,16 @@ async fn test_nar_stream_progress() {
     ];
     let bar = ProgressBar::hidden();
 
-    let out: Vec<_> = NarStreamProgress::new(stream::iter(items), bar.clone())
-        .collect()
-        .await;
+    let progress = NarStreamProgress::new(stream::iter(items), bar.clone());
+    let failed = progress.failed.clone();
+    let out: Vec<_> = progress.collect().await;
 
     assert!(matches!(&out[0], Ok(v) if v == &[1, 2, 3]));
     assert!(matches!(&out[1], Err(AtticError::CxxError { exception }) if exception == "boom"));
     assert!(matches!(&out[2], Ok(v) if v == &[4]));
     assert_eq!(3, out.len());
     assert_eq!(4, bar.position());
+    assert!(failed.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -360,7 +388,7 @@ async fn test_plan_server_error() {
             .unwrap_err();
 
         match err.downcast_ref::<ApiError>() {
-            Some(ApiError::Structured(e)) => {
+            Some(ApiError::Structured(_, e)) => {
                 assert_eq!("Unauthorized: Unauthorized.", e.to_string())
             }
             other => panic!("expected a structured error, got {other:?}"),
@@ -475,7 +503,7 @@ async fn test_push_failure_is_per_path() {
 
         assert_eq!(2, results.uploaded);
         assert_eq!(1, results.failed.len(), "{:?}", results.failed);
-        let (path, err) = results.failed.into_iter().next().unwrap();
+        let (path, FailedUpload { error: err, .. }) = results.failed.into_iter().next().unwrap();
         assert_eq!(uploaded[0], path.to_hash());
         assert!(err.to_string().contains("boom"), "{err}");
     })
@@ -523,12 +551,13 @@ async fn test_push_in_flight() {
         fake.wait_in_flight(1).await;
         assert_eq!(
             HashSet::from([hash_of(&NO_DEPS)]),
-            pusher.state.lock().await.in_flight
+            pusher.uploader.state.lock().await.in_flight
         );
 
         fake.release();
         eventually("the upload to end", || {
             pusher
+                .uploader
                 .state
                 .try_lock()
                 .is_ok_and(|s| s.in_flight.is_empty())
@@ -554,7 +583,7 @@ async fn test_push_queue_failure_is_not_in_flight() {
                 pusher.queue(info).await.unwrap_err();
             }
 
-            assert!(pusher.state.lock().await.in_flight.is_empty());
+            assert!(pusher.uploader.state.lock().await.in_flight.is_empty());
         },
     )
     .await;
@@ -641,15 +670,12 @@ async fn test_push_force_preamble() {
         let fake = FakeServer::start().await;
         respond_uploaded(&fake);
 
-        let pusher = Pusher::new(
+        let pusher = pusher_with(
             store.clone(),
-            api(fake.url(), None),
-            cache_name(),
-            CacheConfig::blank(),
-            hidden_progress(),
+            &fake,
             PushConfig {
-                num_workers: 1,
                 force_preamble: true,
+                ..push_config(1)
             },
         );
         let info = store
@@ -951,10 +977,7 @@ async fn test_push_to_real_server() {
             cache.clone(),
             cache_config,
             hidden_progress(),
-            PushConfig {
-                num_workers: 2,
-                force_preamble: false,
-            },
+            push_config(2),
         );
         let plan = pusher
             .plan(
@@ -1007,4 +1030,580 @@ async fn test_push_to_real_server() {
         );
     })
     .await;
+}
+
+/// Pushes `nars` with one worker and up to `tries` tries, in order.
+async fn push_retrying(
+    store: &Arc<NixStore>,
+    fake: &FakeServer,
+    tries: u32,
+    nars: &[&TestNar],
+) -> PushResults {
+    let pusher = retrying_pusher(store.clone(), fake, 1, tries);
+    for info in path_infos(store, nars).await {
+        pusher.queue(info).await.unwrap();
+    }
+    pusher.wait().await
+}
+
+/// A temporary failure is retried after asking whether the path is still
+/// missing, and the second upload is complete.
+#[tokio::test]
+async fn test_retry() {
+    with_store("push::tests::test_retry", async {
+        let store = store();
+
+        for fault in [None, Some(Fault::DropRequest), Some(Fault::DropReply)] {
+            for force_preamble in [false, true] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&WITH_DEPS_A]);
+                match fault {
+                    None => fake.respond(Method::PUT, UPLOAD_PATH, 503, "busy"),
+                    Some(fault) => fake.fail(Method::PUT, UPLOAD_PATH, fault),
+                }
+                respond_uploaded(&fake);
+
+                let mut config = push_config(1);
+                config.force_preamble = force_preamble;
+                config.retry.tries = 2;
+                let pusher = pusher_with(store.clone(), &fake, config);
+                for info in path_infos(&store, &[&WITH_DEPS_A]).await {
+                    pusher.queue(info).await.unwrap();
+                }
+                let results = pusher.wait().await;
+
+                let case = format!("{fault:?}, preamble {force_preamble}");
+                assert_eq!(1, results.uploaded, "{case}");
+                results.into_result().unwrap();
+                assert_eq!(
+                    vec![HashSet::from([hash_of(&WITH_DEPS_A)])],
+                    queried_hashes(&fake),
+                    "{case}"
+                );
+
+                let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
+                assert_eq!(2, uploads.len(), "{case}");
+                let retried = &uploads[1];
+                let preamble = match retried.headers.get(ATTIC_NAR_INFO_PREAMBLE_SIZE) {
+                    Some(size) => size.to_str().unwrap().parse().unwrap(),
+                    None => 0,
+                };
+                assert_eq!(force_preamble, preamble > 0, "{case}");
+                assert!(retried.body[preamble..] == *WITH_DEPS_A.nar(), "{case}");
+            }
+        }
+    })
+    .await;
+}
+
+/// When only the reply was lost, the NAR is not sent again.
+#[tokio::test]
+async fn test_retry_finds_path_on_server() {
+    with_store("push::tests::test_retry_finds_path_on_server", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        fake.fail(Method::PUT, UPLOAD_PATH, Fault::DropReply);
+        respond_missing(&fake, &[]);
+
+        let results = push_retrying(&store, &fake, 3, &[&NO_DEPS]).await;
+
+        assert_eq!(1, results.uploaded);
+        assert!(results.failed.is_empty(), "{:?}", results.failed);
+        assert_eq!(1, uploaded_hashes(&fake).len());
+    })
+    .await;
+}
+
+/// A rejected upload is sent once, and its error is shown in full.
+#[tokio::test]
+async fn test_no_retry_of_permanent_error() {
+    with_store("push::tests::test_no_retry_of_permanent_error", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        fake.respond(Method::PUT, UPLOAD_PATH, 400, "bad hash");
+
+        let results = push_retrying(&store, &fake, 3, &[&NO_DEPS]).await;
+
+        assert_eq!(1, fake.requests().len());
+        let err = results.into_result().unwrap_err();
+        assert_eq!("1 of 1 paths were not pushed", err.to_string());
+        assert_eq!(
+            "HTTP 400 Bad Request: bad hash",
+            err.root_cause().to_string()
+        );
+    })
+    .await;
+}
+
+/// A path that can't be read fails at once, although the HTTP client reports
+/// it like a network error.
+#[tokio::test]
+async fn test_no_retry_of_local_error() {
+    with_store("push::tests::test_no_retry_of_local_error", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        respond_uploaded(&fake);
+
+        let mut info = path_infos(&store, &[&NO_DEPS]).await.remove(0);
+        info.path = store.parse_store_path(ABSENT_PATH).unwrap();
+        let pusher = retrying_pusher(store.clone(), &fake, 1, 3);
+        pusher.queue(info).await.unwrap();
+        let mut results = pusher.wait().await;
+
+        assert_eq!(1, results.failed.len());
+        let (_, failure) = results.failed.drain().next().unwrap();
+        assert!(!failure.error.is::<GaveUp>(), "{:?}", failure.error);
+        assert!(failure.error.is::<reqwest::Error>(), "{:?}", failure.error);
+        assert!(queried_hashes(&fake).is_empty());
+    })
+    .await;
+}
+
+/// When the question fails on the last try, paths not started are not tried.
+#[tokio::test]
+async fn test_stops_when_server_does_not_answer() {
+    with_store(
+        "push::tests::test_stops_when_server_does_not_answer",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            fake.respond(Method::PUT, UPLOAD_PATH, 502, "<html>a page</html>");
+            fake.respond(Method::POST, MISSING_PATHS, 502, "<html>a page</html>");
+
+            let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+            let results = push_retrying(&store, &fake, 3, &nars).await;
+
+            assert_eq!(1, uploaded_hashes(&fake).len());
+            assert_eq!(2, queried_hashes(&fake).len());
+            assert_eq!(1, results.failed.len());
+            assert_eq!(2, results.not_tried);
+            let err = results.into_result().unwrap_err();
+            assert_eq!("3 of 3 paths were not pushed", err.to_string());
+            assert_eq!(
+                "HTTP 502 Bad Gateway (gave up after 3 tries)",
+                err.root_cause().to_string()
+            );
+        },
+    )
+    .await;
+}
+
+/// When the server answers but uploads fail, each further path gets one try,
+/// until one is uploaded.
+#[tokio::test]
+async fn test_one_try_while_uploads_fail() {
+    with_store("push::tests::test_one_try_while_uploads_fail", async {
+        let store = store();
+        let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C, &NO_DEPS];
+        let hashes = nars.map(hash_of);
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &nars);
+        // A fails twice, B once; C succeeds; NO_DEPS fails, then succeeds.
+        for _ in 0..3 {
+            fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+        }
+        respond_uploaded(&fake);
+        fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+        respond_uploaded(&fake);
+
+        let results = push_retrying(&store, &fake, 2, &nars).await;
+
+        let [a, b, c, d] = hashes;
+        assert_eq!(
+            vec![a.clone(), a, b, c, d.clone(), d],
+            uploaded_hashes(&fake)
+        );
+        assert_eq!(2, results.uploaded);
+        assert_eq!(2, results.failed.len());
+        let err = results.into_result().unwrap_err();
+        assert_eq!("2 of 4 paths were not pushed", err.to_string());
+        // The earliest failure, of the path that had both tries.
+        assert_eq!(
+            "HTTP 500 Internal Server Error (gave up after 2 tries)",
+            err.root_cause().to_string()
+        );
+    })
+    .await;
+}
+
+/// A NAR the server already had doesn't show that it can store new ones.
+#[tokio::test]
+async fn test_deduplicated_upload_keeps_one_try() {
+    with_store(
+        "push::tests::test_deduplicated_upload_keeps_one_try",
+        async {
+            let store = store();
+            let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &nars);
+            // A fails twice, B is deduplicated, C fails.
+            for _ in 0..2 {
+                fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+            }
+            fake.respond_json(
+                Method::PUT,
+                UPLOAD_PATH,
+                200,
+                &UploadPathResult {
+                    kind: UploadPathResultKind::Deduplicated,
+                    file_size: None,
+                    frac_deduplicated: None,
+                },
+            );
+            fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+
+            let results = push_retrying(&store, &fake, 2, &nars).await;
+
+            let [a, b, c] = nars.map(hash_of);
+            assert_eq!(vec![a.clone(), a, b, c], uploaded_hashes(&fake));
+            assert_eq!(1, results.uploaded);
+            assert_eq!(2, results.failed.len());
+        },
+    )
+    .await;
+}
+
+/// A path found on the server doesn't show that uploads work, so it doesn't
+/// keep the push from stopping.
+#[tokio::test]
+async fn test_path_found_on_server_does_not_prevent_stop() {
+    with_store(
+        "push::tests::test_path_found_on_server_does_not_prevent_stop",
+        async {
+            let store = store();
+            let nars = [&WITH_DEPS_B, &WITH_DEPS_C];
+            let fake = FakeServer::start().await;
+            fake.respond(Method::PUT, UPLOAD_PATH, 502, "a page");
+            // One path is found, whichever asks first; the other is not, and
+            // its next question fails.
+            respond_missing(&fake, &[]);
+            respond_missing(&fake, &nars);
+            fake.respond(Method::POST, MISSING_PATHS, 502, "a page");
+
+            let pusher = retrying_pusher(store.clone(), &fake, 2, 3);
+            let state = pusher.uploader.state.clone();
+            fake.hold_route(Method::POST, MISSING_PATHS);
+            for info in path_infos(&store, &nars).await {
+                pusher.queue(info).await.unwrap();
+            }
+            eventually("both questions", || queried_hashes(&fake).len() == 2).await;
+
+            // The second upload of the missing path waits for the found one.
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+            eventually("the found path", || {
+                state.try_lock().is_ok_and(|s| s.results.uploaded == 1)
+            })
+            .await;
+            fake.release();
+
+            let results = pusher.wait().await;
+            assert_eq!(1, results.failed.len());
+            assert!(state.lock().await.rules.stopped().is_some());
+        },
+    )
+    .await;
+}
+
+/// Without a queue, a path that fails on all its tries costs the next one
+/// nothing.
+#[tokio::test]
+async fn test_session_lone_failure_does_not_limit_next_path() {
+    with_store(
+        "push::tests::test_session_lone_failure_does_not_limit_next_path",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&WITH_DEPS_C, &NO_DEPS]);
+            for _ in 0..3 {
+                fake.respond(Method::PUT, UPLOAD_PATH, 500, "boom");
+            }
+            respond_uploaded(&fake);
+
+            let pusher = retrying_pusher(store.clone(), &fake, 2, 2);
+            let state = pusher.uploader.state.clone();
+            let session = pusher.into_push_session(PushSessionConfig {
+                no_closure: true,
+                include_outputs: false,
+                include_derivers: false,
+                ignore_upstream_cache_filter: false,
+                keep_going: false,
+            });
+            session
+                .queue_many(vec![path_of(&store, &WITH_DEPS_C)])
+                .unwrap();
+            session.flush().unwrap();
+            eventually("the first path to fail", || {
+                state.try_lock().is_ok_and(|s| s.results.failed.len() == 1)
+            })
+            .await;
+
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            let results = session.wait().await.unwrap();
+            assert_eq!(1, results.uploaded);
+            assert_eq!(1, results.failed.len());
+        },
+    )
+    .await;
+}
+
+/// A path that fails on all its tries while another is uploaded changes
+/// nothing for the rest.
+#[tokio::test]
+async fn test_one_bad_path_does_not_limit_the_others() {
+    with_store(
+        "push::tests::test_one_bad_path_does_not_limit_the_others",
+        async {
+            let store = store();
+
+            for question_fails in [false, true] {
+                let fake = FakeServer::start().await;
+                if question_fails {
+                    fake.respond(Method::POST, MISSING_PATHS, 500, "boom");
+                }
+                respond_missing(&fake, &[&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]);
+                fake.respond(Method::PUT, UPLOAD_PATH, 500, "bad path");
+                respond_uploaded(&fake);
+                if !question_fails {
+                    fake.respond(Method::PUT, UPLOAD_PATH, 500, "bad path");
+                }
+                fake.respond(Method::PUT, UPLOAD_PATH, 500, "a blip");
+                respond_uploaded(&fake);
+
+                let pusher = retrying_pusher(store.clone(), &fake, 2, 2);
+                let state = pusher.uploader.state.clone();
+                let infos = path_infos(&store, &[&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]).await;
+                let [bad, good, late] = infos.try_into().unwrap();
+
+                // The bad path waits for its question while the good one is
+                // uploaded.
+                fake.hold_route(Method::POST, MISSING_PATHS);
+                pusher.queue(bad).await.unwrap();
+                eventually("the question", || queried_hashes(&fake).len() == 1).await;
+                pusher.queue(good).await.unwrap();
+                eventually("the good path", || {
+                    state.try_lock().is_ok_and(|s| s.results.uploaded == 1)
+                })
+                .await;
+                fake.release();
+                eventually("the bad path", || {
+                    state.try_lock().is_ok_and(|s| s.results.failed.len() == 1)
+                })
+                .await;
+
+                // The late path still gets its second try.
+                pusher.queue(late).await.unwrap();
+                let results = pusher.wait().await;
+                assert_eq!(2, results.uploaded, "question fails: {question_fails}");
+                assert_eq!(1, results.failed.len());
+                assert_eq!(0, results.not_tried);
+            }
+        },
+    )
+    .await;
+}
+
+/// With one try, every path is sent once whatever happens to the others, and
+/// the server is asked nothing in between.
+#[tokio::test]
+async fn test_single_try() {
+    with_store("push::tests::test_single_try", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        fake.respond(Method::PUT, UPLOAD_PATH, 502, "a page");
+
+        let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+        let results = push_retrying(&store, &fake, 1, &nars).await;
+
+        assert_eq!(3, fake.requests().len());
+        assert_eq!(3, results.failed.len());
+        assert_eq!(0, results.not_tried);
+        for failure in results.failed.values() {
+            assert_eq!("HTTP 502 Bad Gateway: a page", failure.error.to_string());
+        }
+    })
+    .await;
+}
+
+/// The first question is asked once. After it has succeeded, questions and
+/// uploads are retried, also when the token is rejected.
+#[tokio::test]
+async fn test_first_contact() {
+    with_store("push::tests::test_first_contact", async {
+        let store = store();
+
+        for status in [401, 503] {
+            let fake = FakeServer::start().await;
+            fake.respond(Method::POST, MISSING_PATHS, status, "no");
+            respond_missing(&fake, &[&NO_DEPS]);
+            fake.respond(Method::POST, MISSING_PATHS, status, "no");
+            respond_missing(&fake, &[&NO_DEPS]);
+            fake.respond(Method::PUT, UPLOAD_PATH, status, "no");
+            respond_uploaded(&fake);
+
+            let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+            let err = pusher.check_access().await.unwrap_err();
+            assert!(format!("{err:#}").ends_with(": no"), "{err:#}");
+            assert_eq!(1, fake.requests().len());
+
+            pusher.check_access().await.unwrap();
+            assert_eq!(2, fake.requests().len());
+
+            let plan = pusher
+                .plan(vec![path_of(&store, &NO_DEPS)], true, false, false, false)
+                .await
+                .unwrap();
+            assert_eq!(4, fake.requests().len());
+
+            for info in plan.store_path_map.into_values() {
+                pusher.queue(info).await.unwrap();
+            }
+            pusher.wait().await.into_result().unwrap();
+            assert_eq!(2, uploaded_hashes(&fake).len());
+        }
+    })
+    .await;
+}
+
+/// A session whose uploads find the server gone ends with the cause.
+#[tokio::test]
+async fn test_session_ends_when_stopped() {
+    with_store("push::tests::test_session_ends_when_stopped", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        fake.respond(Method::POST, MISSING_PATHS, 502, "a page");
+        fake.respond(Method::PUT, UPLOAD_PATH, 502, "a page");
+
+        let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+        let state = pusher.uploader.state.clone();
+        let session = pusher.into_push_session(PushSessionConfig {
+            no_closure: true,
+            include_outputs: false,
+            include_derivers: false,
+            ignore_upstream_cache_filter: false,
+            keep_going: false,
+        });
+        session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+        session.flush().unwrap();
+        eventually("the stop", || {
+            state.try_lock().is_ok_and(|s| s.rules.stopped().is_some())
+        })
+        .await;
+
+        let _ = session.queue_many(vec![path_of(&store, &WITH_DEPS_C)]);
+        let err = session.wait().await.unwrap_err();
+        assert_eq!(
+            "HTTP 502 Bad Gateway (gave up after 2 tries)",
+            format!("{err:#}")
+        );
+        // The batch after the stop is not even planned.
+        assert_eq!(2, queried_hashes(&fake).len());
+    })
+    .await;
+}
+
+/// A session that can't plan a batch lets its running uploads finish first.
+#[tokio::test]
+async fn test_session_finishes_uploads_before_failing() {
+    with_store(
+        "push::tests::test_session_finishes_uploads_before_failing",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS]);
+            fake.respond(Method::POST, MISSING_PATHS, 502, "a page");
+            respond_uploaded(&fake);
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+            let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+            let state = pusher.uploader.state.clone();
+            let session = pusher.into_push_session(PushSessionConfig {
+                no_closure: true,
+                include_outputs: false,
+                include_derivers: false,
+                ignore_upstream_cache_filter: false,
+                keep_going: true,
+            });
+            let failure = session.failure_receiver();
+            session.queue_many(vec![path_of(&store, &NO_DEPS)]).unwrap();
+            session.flush().unwrap();
+            eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+
+            session
+                .queue_many(vec![path_of(&store, &WITH_DEPS_C)])
+                .unwrap();
+            session.flush().unwrap();
+            eventually("the stop", || {
+                state.try_lock().is_ok_and(|s| s.rules.stopped().is_some())
+            })
+            .await;
+            assert!(failure.borrow().is_none());
+            assert_eq!(1, state.lock().await.in_flight.len());
+
+            fake.release();
+            let err = session.wait().await.unwrap_err();
+            assert!(
+                format!("{err:#}").ends_with("HTTP 502 Bad Gateway (gave up after 2 tries)"),
+                "{err:#}"
+            );
+            assert!(state.lock().await.in_flight.is_empty());
+        },
+    )
+    .await;
+}
+
+/// Runs in a re-executed copy of the test binary, so that its messages can be
+/// read; does nothing in a normal test run.
+#[tokio::test]
+async fn child_messages() {
+    if !is_child("push::tests::child_messages") {
+        return;
+    }
+    let store = store();
+    let nars = [&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C];
+
+    // On the server after a lost reply.
+    let fake = FakeServer::start().await;
+    fake.respond(Method::PUT, UPLOAD_PATH, 502, "<html>a page</html>");
+    respond_missing(&fake, &[]);
+    push_retrying(&store, &fake, 2, &[&NO_DEPS]).await;
+
+    // Uploads fail, then the server is gone.
+    for question in [200, 503] {
+        let fake = FakeServer::start().await;
+        fake.respond(Method::PUT, UPLOAD_PATH, 500, "full");
+        if question == 200 {
+            respond_missing(&fake, &nars);
+        } else {
+            fake.respond(Method::POST, MISSING_PATHS, question, "down");
+        }
+        push_retrying(&store, &fake, 2, &nars).await;
+    }
+}
+
+/// The messages reach standard error although it is not a terminal.
+#[test]
+fn test_messages() {
+    let output = with_store_blocking(|| run_child("push::tests::child_messages", b"", |_| {}));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let name = |nar: &TestNar| {
+        let name = nar.path().file_name().unwrap();
+        name.to_str().unwrap().to_string()
+    };
+
+    let (a, b, d) = (name(&WITH_DEPS_A), name(&WITH_DEPS_B), name(&NO_DEPS));
+    for line in [
+        format!("⏳ {d}: HTTP 502 Bad Gateway; trying again in 0 s (try 1 of 2 failed)"),
+        format!("✅ {d} (already on the server)"),
+        format!("❌ {a}: HTTP 500 Internal Server Error (gave up after 2 tries)"),
+        "⚠️ Uploads keep failing. The remaining paths get one try each.".to_string(),
+        format!("❌ {b}: HTTP 500 Internal Server Error (gave up after 1 try)"),
+        format!("❌ {a}: HTTP 503 Service Unavailable (gave up after 2 tries)"),
+        "⚠️ Every try failed. Stopping; 2 paths were not tried.".to_string(),
+    ] {
+        let count = stderr.lines().filter(|l| *l == line).count();
+        assert_eq!(1, count, "{line}\nin:\n{stderr}");
+    }
 }
