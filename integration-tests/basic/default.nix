@@ -1364,17 +1364,22 @@ in {
                 RETURN true;
               END'""")
           sql("CREATE POLICY gc_gate ON chunk USING (gc_gate()); ALTER TABLE chunk ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY")
-          server.succeed("systemd-run --unit=gc-gate psql attic -c 'SELECT pg_advisory_lock(1), pg_sleep(3600)'")
+          server.succeed("systemd-run --collect --unit=gc-gate psql attic -c 'SELECT pg_advisory_lock(1), pg_sleep(3600)'")
           gate = "FROM pg_locks WHERE locktype = 'advisory' AND granted"
           server.wait_until_succeeds(f"psql -tA attic -c \"SELECT count(*) {gate}\" | grep -qx 1", timeout=60)
 
           server.succeed(f"({base_admin} -- ${lib.getExe config.nodes.server.services.atticusd.package} -f ${serverConfigFile} --mode garbage-collector-once; echo $? >/tmp/gc.status) >/tmp/gc.log 2>&1 &")
           server.wait_until_succeeds(f"psql -tA attic -c \"SELECT count(*) {gate.replace('granted', 'NOT granted')}\" | grep -qx 1", timeout=60)
+          # The collector stops at the gate for any chunk, so check that the only one is unused, and
+          # that the push then reuses it: its state, holds and references.
+          chunks = "SELECT state || ' ' || holders_count || ' ' || (SELECT count(*) FROM chunkref WHERE chunk_id = chunk.id) FROM chunk"
+          assert sql(chunks) == "V 0 0", sql(chunks)
           client.succeed(f"timeout 60 atticus push test {second_path}")
-          server.wait_until_succeeds("psql -tA attic -c 'SELECT count(*) FROM chunk WHERE holders_count > 0' | grep -qx 0", timeout=60)
+          server.wait_until_succeeds(f"test \"$(psql -tA attic -c \"{chunks}\")\" = 'V 0 1'", timeout=60)
           sql(f"SELECT pg_terminate_backend(pid) {gate}")
           server.wait_until_succeeds("test -s /tmp/gc.status", timeout=60)
           print(server.succeed("cat /tmp/gc.log; grep -qx 0 /tmp/gc.status"))
+          server.fail("systemctl is-failed gc-gate.service")
           sql("ALTER TABLE chunk DISABLE ROW LEVEL SECURITY, NO FORCE ROW LEVEL SECURITY; DROP POLICY gc_gate ON chunk; DROP FUNCTION gc_gate")
 
           client.succeed(f"nix-store --delete {second_path}")
