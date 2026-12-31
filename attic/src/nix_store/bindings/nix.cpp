@@ -124,8 +124,8 @@ CNixStore::CNixStore() {
 	// 2.35 and later throws, but 2.34 remounts the store for the whole host.
 	// unshare(CLONE_NEWNS) only affects the calling thread, and the remount
 	// happens in openStore() below on this same thread, so this runs on
-	// every call rather than once. Other threads keep the host namespace and
-	// see the store read-only, which is enough for reading paths.
+	// every call rather than once. Existing threads keep the host namespace,
+	// ones this thread starts later inherit the private one; both can read paths.
 	if (nix::isRootUser()) {
 #if NIX_VERSION >= 235
 		nix::tryEnterPrivateMountNamespace();
