@@ -99,6 +99,12 @@ async fn test_status_and_body_per_kind() {
             "RequestError",
             "General request error: Upload info is too large",
         ),
+        (
+            ErrorKind::UploadInterrupted,
+            408,
+            "UploadInterrupted",
+            "The upload was cut off before all of it arrived",
+        ),
     ];
 
     for (kind, code, name, message) in cases {

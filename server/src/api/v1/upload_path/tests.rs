@@ -23,7 +23,8 @@ use crate::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::database::entity::object::Entity as Object;
 use crate::gc::{PENDING_UPLOAD_TIMEOUT, run_reap_stale_pending_uploads};
 use crate::testing::{
-    TestServer, body_bytes, body_string, connect_test_database, eventually, fake_nar_info,
+    TestServer, TokenSpec, body_bytes, body_string, connect_test_database, eventually,
+    fake_nar_info,
 };
 use attic::api::v1::upload_path::{
     ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
@@ -499,7 +500,7 @@ async fn test_rejects_wrong_nar_hash() {
 
     let (status, body) = put(&server, &info, &nar).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains("Bad chunk hash or size"), "{body}");
+    assert!(body.contains("Bad NAR Hash or Size"), "{body}");
     wait_cleaned_up(&server).await;
 }
 
@@ -696,7 +697,7 @@ async fn test_chunk_deduplication_requires_possession() {
     let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
     let (status, body) = put(&server, &info, &random_bytes(4096, 2)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains("Bad chunk hash or size"), "{body}");
+    assert!(body.contains("Bad NAR Hash or Size"), "{body}");
 
     let (status, body) = put(&server, &info, &nar).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -889,25 +890,54 @@ async fn test_empty_nar() {
     assert!(body_bytes(res).await.is_empty());
 }
 
-/// Uploads the first half of a `len`-byte NAR, then fails the request body,
-/// and returns the response status and body.
-async fn upload_interrupted(server: &TestServer, len: usize) -> (StatusCode, String) {
+/// Uploads a NAR of `len` bytes in a body that fails after `sent` bytes, and
+/// checks the answer and that no error is logged.
+///
+/// With `preamble`, the body starts with the upload info.
+async fn upload_interrupted(server: &TestServer, len: usize, sent: usize, preamble: bool) {
     let nar = random_bytes(len, 1);
-    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
-    let parts: Vec<Result<Bytes, io::Error>> = vec![
-        Ok(Bytes::copy_from_slice(&nar[..len / 2])),
-        Err(io::Error::other("client went away")),
-    ];
+    let info = serde_json::to_string(&fake_nar_info("demo", &nar, STORE_PATH_HASH)).unwrap();
     let req = TestServer::req(
         Method::PUT,
         "/_api/v1/upload-path",
         Some(&server.admin_token()),
-    )
-    .header(ATTIC_NAR_INFO, serde_json::to_string(&info).unwrap())
-    .body(Body::from_stream(futures::stream::iter(parts)))
-    .unwrap();
-    let res = server.send(req).await;
-    (res.status(), body_string(res).await)
+    );
+    let (req, mut body) = if preamble {
+        let req = req.header(ATTIC_NAR_INFO_PREAMBLE_SIZE, info.len());
+        (req, [info.as_bytes(), &nar].concat())
+    } else {
+        (req.header(ATTIC_NAR_INFO, info), nar)
+    };
+    body.truncate(sent);
+    let parts = [
+        Ok(Bytes::from(body)),
+        Err(io::Error::other("client went away")),
+    ];
+    let req = req
+        .body(Body::from_stream(futures::stream::iter(parts)))
+        .unwrap();
+
+    let logs = LogBuffer::default();
+    let (status, body) = {
+        let _default = logs.capture();
+        let res = server.send(req).await;
+        (res.status(), body_string(res).await)
+    };
+
+    let label = format!("{len} bytes, {sent} sent, preamble: {preamble}");
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{label}: {body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "code": 408,
+            "error": "UploadInterrupted",
+            "message": "The upload was cut off before all of it arrived",
+        }),
+        "{label}"
+    );
+    let logs = logs.contents();
+    assert!(!logs.contains("ERROR"), "{label}: {logs}");
 }
 
 #[tokio::test]
@@ -915,8 +945,7 @@ async fn test_interrupted_chunked_body() {
     let server = TestServer::new().await;
     server.create_cache("demo", false).await;
 
-    let (status, body) = upload_interrupted(&server, 256 * 1024).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    upload_interrupted(&server, 256 * 1024, 128 * 1024, false).await;
     eventually("the interrupted upload to be cleaned up", || async {
         count::<Nar>(&server).await == 0
             && count::<ChunkRef>(&server).await == 0
@@ -927,14 +956,47 @@ async fn test_interrupted_chunked_body() {
 }
 
 #[tokio::test]
-#[ignore = "a request body that fails mid-upload of an unchunked NAR is reported as a 500 storage error instead of a 400"]
 async fn test_interrupted_unchunked_body() {
-    let server = TestServer::new().await;
-    server.create_cache("demo", false).await;
+    for compression in ["none", "brotli", "zstd", "xz"] {
+        let config = format!("[compression]\ntype = \"{compression}\"\n");
+        let server = TestServer::with_config(&config).await;
+        server.create_cache("demo", false).await;
 
-    let (status, body) = upload_interrupted(&server, 4096).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    wait_cleaned_up(&server).await;
+        upload_interrupted(&server, 4096, 2048, false).await;
+        wait_cleaned_up(&server).await;
+    }
+}
+
+#[tokio::test]
+async fn test_interrupted_body_gives_one_answer() {
+    for (config, stored, hidden) in [
+        (UNCHUNKED, false, false),
+        (CHUNKED, false, false),
+        (UNCHUNKED, true, false),
+        (CHUNKED, true, false),
+        (UNCHUNKED, true, true),
+    ] {
+        let server = TestServer::with_config(config).await;
+        server.create_cache("demo", false).await;
+        server.create_cache("other", false).await;
+        if stored {
+            let nar = random_bytes(16 * 1024, 1);
+            server.upload("other", &nar, STORE_PATH_HASH).await;
+        }
+        if hidden {
+            hide_nars(&server).await;
+        }
+
+        // Before the first byte, and in the NAR.
+        for sent in [0, 10_000] {
+            upload_interrupted(&server, 16 * 1024, sent, false).await;
+        }
+        // In the preamble, and in the NAR.
+        for sent in [10, 10_000] {
+            upload_interrupted(&server, 16 * 1024, sent, true).await;
+        }
+        server.wait_holders_zero().await;
+    }
 }
 
 #[cfg(unix)]
@@ -1106,6 +1168,31 @@ async fn heartbeat_refreshes_only_pending_rows() {
 #[derive(Clone, Default)]
 struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
+impl LogBuffer {
+    /// Collects this thread's logs until the returned guard is dropped.
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn contents(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Returns the logged lines about rejected uploads.
+    fn rejections(&self) -> Vec<String> {
+        self.contents()
+            .lines()
+            .filter(|line| line.contains("Rejected upload"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 impl io::Write for LogBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().write(bytes)
@@ -1121,14 +1208,9 @@ async fn failed_heartbeat_is_logged_and_retried() {
     // A database without tables: every refresh fails.
     let database = connect_test_database("sqlite::memory:").await;
     let buffer = LogBuffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
 
     {
-        let _default = tracing::subscriber::set_default(subscriber);
+        let _default = buffer.capture();
         refresh_pending_row(
             database,
             PendingRow::Nar(1),
@@ -1137,7 +1219,7 @@ async fn failed_heartbeat_is_logged_and_retried() {
         .await;
     }
 
-    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let output = buffer.contents();
     let warnings: Vec<&str> = output
         .lines()
         .filter(|line| line.contains("Failed to refresh pending upload Nar(1)"))
@@ -1203,4 +1285,278 @@ async fn test_successful_uploads_release_the_storage_backend() {
         "{} handles on the storage backend were kept after the upload",
         after - before
     );
+}
+
+/// Stores every NAR as a single chunk.
+const UNCHUNKED: &str = "[chunking]\nnar-size-threshold = 0\n";
+
+/// Splits every NAR into chunks.
+const CHUNKED: &str = "[chunking]\nnar-size-threshold = 1\n";
+
+/// Returns the body of a 400 response with `message`.
+fn request_error(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "code": 400,
+        "error": "RequestError",
+        "message": format!("General request error: {message}"),
+    })
+}
+
+fn base32(data: &[u8]) -> String {
+    Hash::sha256_from_bytes(data).to_typed_base32()
+}
+
+/// Hides every NAR from NAR-level deduplication, leaving its chunks.
+async fn hide_nars(server: &TestServer) {
+    Nar::update_many()
+        .set(nar::ActiveModel {
+            state: Set(NarState::ConfirmedDeduplicated),
+            ..Default::default()
+        })
+        .exec(server.db())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_mismatch_gives_one_message_and_one_log_line() {
+    let nar = random_bytes(16 * 1024, 1);
+    let other = random_bytes(16 * 1024, 2);
+    let longer = [other.as_slice(), &[0; 100]].concat();
+    let declared = base32(&nar);
+
+    // (what, declared size, body, message, received data)
+    let cases = [
+        (
+            "same size",
+            16384,
+            other.as_slice(),
+            format!(
+                "the first 16384 bytes received have hash {}, not the declared {declared}",
+                base32(&other)
+            ),
+            other.as_slice(),
+        ),
+        (
+            "too short",
+            16384,
+            &nar[..10000],
+            "the upload ended after 10000 of the declared 16384 bytes".to_string(),
+            &nar[..10000],
+        ),
+        (
+            "too long",
+            16384,
+            longer.as_slice(),
+            format!(
+                "the first 16384 bytes received have hash {}, not the declared {declared}",
+                base32(&other)
+            ),
+            other.as_slice(),
+        ),
+        (
+            "size declared too small",
+            12000,
+            nar.as_slice(),
+            format!(
+                "the first 12000 bytes received have hash {}, not the declared {declared}",
+                base32(&nar[..12000])
+            ),
+            &nar[..12000],
+        ),
+        (
+            "size declared too large",
+            20000,
+            nar.as_slice(),
+            "the upload ended after 16384 of the declared 20000 bytes".to_string(),
+            nar.as_slice(),
+        ),
+    ];
+
+    for (config, stored, hidden) in [
+        (UNCHUNKED, false, false),
+        (CHUNKED, false, false),
+        (UNCHUNKED, true, false),
+        (CHUNKED, true, false),
+        (UNCHUNKED, true, true),
+    ] {
+        let server = TestServer::with_config(config).await;
+        server.create_cache("a", false).await;
+        server.create_cache("b", false).await;
+        if stored {
+            server.upload("a", &nar, STORE_PATH_HASH).await;
+        }
+        if hidden {
+            hide_nars(&server).await;
+        }
+
+        for (what, declared_size, body, message, received) in &cases {
+            let label = format!("{what}, {config:?}, stored: {stored}, hidden: {hidden}");
+            let mut info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+            info.nar_size = *declared_size;
+
+            let logs = LogBuffer::default();
+            let (status, response) = {
+                let _default = logs.capture();
+                put(&server, &info, body).await
+            };
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                response,
+                request_error(&format!("Bad NAR Hash or Size: {message}")),
+                "{label}"
+            );
+
+            let lines = logs.rejections();
+            assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+            assert!(lines[0].contains("ERROR"), "{label}: {}", lines[0]);
+            let expected = format!(
+                "Rejected upload: bad NAR hash or size cache=\"b\" \
+                 store_path_hash=\"{STORE_PATH_HASH}\" sub=\"tester\" \
+                 declared=\"{declared} ({declared_size} bytes)\" \
+                 received=\"{} ({} bytes)\"",
+                base32(received),
+                received.len()
+            );
+            assert!(lines[0].ends_with(&expected), "{label}: {}", lines[0]);
+        }
+        server.wait_holders_zero().await;
+    }
+}
+
+#[tokio::test]
+async fn test_mismatch_log_line_without_a_token_subject() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let mut claims = server.claims(TokenSpec::default().grant("demo", |p| p.push = true));
+    claims.subject = None;
+    let token = server.sign_claims(claims);
+    let nar = random_bytes(4096, 1);
+    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+
+    let logs = LogBuffer::default();
+    let _default = logs.capture();
+    let (status, body) = put_as(&server, Some(&token), &info, &nar[1..]).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let lines = logs.rejections();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].contains("sub="), "{}", lines[0]);
+}
+
+#[tokio::test]
+async fn test_unauthorised_mismatch_is_not_logged() {
+    let server = TestServer::new().await;
+    server.create_cache("demo", false).await;
+    let pull_only = server.token("demo", |p| p.pull = true);
+    let push_elsewhere = server.token("other", |p| p.push = true);
+    let pull_here_push_elsewhere = server.token_with(
+        TokenSpec::default()
+            .grant("demo", |p| p.pull = true)
+            .grant("other", |p| p.push = true),
+    );
+    let nar = random_bytes(4096, 1);
+    let info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+
+    let logs = LogBuffer::default();
+    let _default = logs.capture();
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(&pull_only), StatusCode::FORBIDDEN),
+        (Some(&push_elsewhere), StatusCode::UNAUTHORIZED),
+        (Some(&pull_here_push_elsewhere), StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = put_as(&server, token.map(String::as_str), &info, &nar[1..]).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert!(logs.rejections().is_empty(), "{}", logs.contents());
+}
+
+/// A stored row that records the wrong size fails correct uploads too.
+#[tokio::test]
+async fn test_damaged_row_gives_the_bare_message() {
+    const DAMAGED_SIZE: i64 = 987_654_321;
+
+    let nar = random_bytes(4096, 1);
+    for hidden in [false, true] {
+        let server = TestServer::new().await;
+        server.create_cache("a", false).await;
+        server.create_cache("b", false).await;
+        server.upload("a", &nar, STORE_PATH_HASH).await;
+        let nar_id = Nar::find().one(server.db()).await.unwrap().unwrap().id;
+        let chunk_id = Chunk::find().one(server.db()).await.unwrap().unwrap().id;
+        let row = if hidden {
+            hide_nars(&server).await;
+            chunk::ActiveModel {
+                id: Set(chunk_id),
+                chunk_size: Set(DAMAGED_SIZE),
+                ..Default::default()
+            }
+            .update(server.db())
+            .await
+            .unwrap();
+            format!("chunk_id={chunk_id}")
+        } else {
+            nar::ActiveModel {
+                id: Set(nar_id),
+                nar_size: Set(DAMAGED_SIZE),
+                ..Default::default()
+            }
+            .update(server.db())
+            .await
+            .unwrap();
+            format!("nar_id={nar_id}")
+        };
+        let info = fake_nar_info("b", &nar, STORE_PATH_HASH);
+
+        let logs = LogBuffer::default();
+        let _default = logs.capture();
+        let (status, response) = put(&server, &info, &nar).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response, request_error("Bad NAR Hash or Size"));
+        let lines = logs.rejections();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let expected = format!(
+            "Rejected upload: bad NAR hash or size cache=\"b\" \
+             store_path_hash=\"{STORE_PATH_HASH}\" sub=\"tester\" {row}"
+        );
+        assert!(lines[0].ends_with(&expected), "{}", lines[0]);
+
+        // Data that doesn't match the declaration gets the usual message.
+        let (_, response) = put(&server, &info, &nar[..1000]).await;
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response,
+            request_error(
+                "Bad NAR Hash or Size: the upload ended after 1000 of the declared 4096 bytes"
+            )
+        );
+        assert!(!logs.contents().contains(&DAMAGED_SIZE.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn test_rejects_nar_size_that_does_not_fit_in_the_database() {
+    let nar = random_bytes(4096, 1);
+    for config in [UNCHUNKED, CHUNKED] {
+        let server = TestServer::with_config(config).await;
+        server.create_cache("demo", false).await;
+        let mut info = fake_nar_info("demo", &nar, STORE_PATH_HASH);
+        info.nar_size = 1 << 63;
+        let expected =
+            request_error("Invalid upload info: nar_size is larger than 9223372036854775807");
+
+        for stored in [false, true] {
+            if stored {
+                server.upload("demo", &nar, STORE_PATH_HASH).await;
+            }
+            let (status, response) = put(&server, &info, &nar).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response, expected, "{config:?}, stored: {stored}");
+        }
+    }
 }
