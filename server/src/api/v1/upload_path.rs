@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::marker::Unpin;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -16,6 +17,7 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
+use displaydoc::Display;
 use futures::future::join_all;
 use futures::{Stream, StreamExt};
 use sea_orm::ActiveValue::Set;
@@ -117,6 +119,36 @@ struct UploadChunkResult {
     deduplicated: bool,
 }
 
+/// Why the NAR of an upload was rejected.
+///
+/// Displays as the message for the client.
+#[derive(Debug, Display)]
+enum BadNar {
+    /// Bad NAR Hash or Size: the upload ended after {received_size} of the declared {declared_size} bytes
+    TooShort {
+        declared_hash: String,
+        declared_size: usize,
+        received_hash: String,
+        received_size: usize,
+    },
+
+    /// Bad NAR Hash or Size: the first {received_size} bytes received have hash {received_hash}, not the declared {declared_hash}
+    WrongHash {
+        declared_hash: String,
+        declared_size: usize,
+        received_hash: String,
+        received_size: usize,
+    },
+
+    /// Bad NAR Hash or Size
+    NarRowSize { nar_id: i64 },
+
+    /// Bad NAR Hash or Size
+    ChunkRowSize { chunk_id: i64 },
+}
+
+impl std::error::Error for BadNar {}
+
 trait UploadPathNarInfoExt {
     fn to_active_model(&self) -> object::ActiveModel;
 }
@@ -147,10 +179,37 @@ pub(crate) async fn upload_path(
         Some(_) => {}
     }
 
-    let stream = body.into_data_stream();
-    let mut stream =
-        StreamReader::new(stream.map(|r| r.map_err(|e| io::Error::other(e.to_string()))));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let stream = body.into_data_stream().map({
+        let interrupted = interrupted.clone();
+        move |r| {
+            r.map_err(|e| {
+                interrupted.store(true, Ordering::Relaxed);
+                io::Error::other(e.to_string())
+            })
+        }
+    });
 
+    // Where the body broke off decides which error the upload fails with, and
+    // storage backends wrap it in their own.
+    upload_path_from_stream(state, req_state, headers, StreamReader::new(stream))
+        .await
+        .map_err(|e| {
+            if interrupted.load(Ordering::Relaxed) {
+                ErrorKind::UploadInterrupted.into()
+            } else {
+                e
+            }
+        })
+}
+
+/// Uploads the object in `stream`, the body of a request with `headers`.
+async fn upload_path_from_stream(
+    state: State,
+    req_state: RequestState,
+    headers: HeaderMap,
+    mut stream: impl AsyncBufRead + Send + Unpin + 'static,
+) -> ServerResult<Json<UploadPathResult>> {
     let upload_info: UploadPathNarInfo = {
         if let Some(preamble_size_bytes) = headers.get(ATTIC_NAR_INFO_PREAMBLE_SIZE) {
             // Read from the beginning of the PUT body
@@ -213,6 +272,15 @@ pub(crate) async fn upload_path(
 
     let username = req_state.auth.username().map(str::to_string);
 
+    let log_rejection = {
+        let cache_name = cache.name.clone();
+        let store_path_hash = upload_info.store_path_hash.clone();
+        let sub = username.clone();
+        move |error: &ServerError| {
+            log_bad_nar(error, &cache_name, store_path_hash.as_str(), sub.as_deref());
+        }
+    };
+
     // Try to acquire a lock on an existing NAR
     if let Some(existing_nar) = database.find_and_lock_nar(&upload_info.nar_hash).await? {
         // Deduplicate?
@@ -236,14 +304,95 @@ pub(crate) async fn upload_path(
                 &state,
                 existing_nar,
             )
-            .await;
+            .await
+            .inspect_err(log_rejection);
         }
     }
 
-    upload_path_new(username, cache, upload_info, stream, database, &state).await
+    upload_path_new(username, cache, upload_info, stream, database, &state)
+        .await
+        .inspect_err(log_rejection)
 }
 
-/// Rejects upload info that cannot be served as a well-formed narinfo.
+/// Logs `error` if it is a [`BadNar`].
+///
+/// This is an error, not a warning, because the default log filter hides
+/// warnings.
+fn log_bad_nar(error: &ServerError, cache: &str, store_path_hash: &str, sub: Option<&str>) {
+    let ErrorKind::RequestError(error) = error.kind() else {
+        return;
+    };
+
+    match error.downcast_ref() {
+        Some(
+            BadNar::TooShort {
+                declared_hash,
+                declared_size,
+                received_hash,
+                received_size,
+            }
+            | BadNar::WrongHash {
+                declared_hash,
+                declared_size,
+                received_hash,
+                received_size,
+            },
+        ) => tracing::error!(
+            cache,
+            store_path_hash,
+            sub,
+            declared = format!("{declared_hash} ({declared_size} bytes)"),
+            received = format!("{received_hash} ({received_size} bytes)"),
+            "Rejected upload: bad NAR hash or size"
+        ),
+        Some(BadNar::NarRowSize { nar_id }) => tracing::error!(
+            cache,
+            store_path_hash,
+            sub,
+            nar_id,
+            "Rejected upload: bad NAR hash or size"
+        ),
+        Some(BadNar::ChunkRowSize { chunk_id }) => tracing::error!(
+            cache,
+            store_path_hash,
+            sub,
+            chunk_id,
+            "Rejected upload: bad NAR hash or size"
+        ),
+        None => {}
+    }
+}
+
+/// Checks the hash and size of the received data against the declared ones.
+///
+/// The caller must read at most `declared_size` bytes.
+fn check_received(
+    declared_hash: &Hash,
+    declared_size: usize,
+    received_hash: &Hash,
+    received_size: usize,
+) -> Result<(), BadNar> {
+    if received_size < declared_size {
+        Err(BadNar::TooShort {
+            declared_hash: declared_hash.to_typed_base32(),
+            declared_size,
+            received_hash: received_hash.to_typed_base32(),
+            received_size,
+        })
+    } else if received_hash != declared_hash {
+        Err(BadNar::WrongHash {
+            declared_hash: declared_hash.to_typed_base32(),
+            declared_size,
+            received_hash: received_hash.to_typed_base32(),
+            received_size,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Rejects upload info that cannot be served as a well-formed narinfo, or
+/// whose NAR size does not fit in the database.
 ///
 /// The narinfo format is line-based and `References` is space-delimited, so
 /// control characters in any served field, or whitespace in a reference,
@@ -291,6 +440,10 @@ fn validate_upload_info(info: &UploadPathNarInfo, store_dir: &str) -> ServerResu
         )));
     }
 
+    if i64::try_from(info.nar_size).is_err() {
+        return Err(invalid(format!("nar_size is larger than {}", i64::MAX)));
+    }
+
     Ok(())
 }
 
@@ -316,11 +469,17 @@ async fn upload_path_dedup(
         let nar_hash = Hash::Sha256((&nar_hash[..]).try_into().unwrap());
 
         // Confirm that the NAR Hash and Size are correct
-        if nar_hash.to_typed_base16() != existing_nar.nar_hash
-            || *nar_size != upload_info.nar_size
-            || *nar_size != existing_nar.nar_size as usize
-        {
-            return Err(ErrorKind::RequestError(anyhow!("Bad NAR Hash or Size")).into());
+        check_received(
+            &upload_info.nar_hash,
+            upload_info.nar_size,
+            &nar_hash,
+            *nar_size,
+        )
+        .map_err(ServerError::request_error)?;
+        if *nar_size != existing_nar.nar_size as usize {
+            return Err(ServerError::request_error(BadNar::NarRowSize {
+                nar_id: existing_nar.id,
+            }));
         }
     }
 
@@ -482,9 +641,13 @@ async fn upload_path_new_chunked(
     let (nar_hash, nar_size) = nar_compute.get().unwrap();
     let nar_hash = Hash::Sha256((&nar_hash[..]).try_into().unwrap());
 
-    if nar_hash != upload_info.nar_hash || *nar_size != upload_info.nar_size {
-        return Err(ErrorKind::RequestError(anyhow!("Bad NAR Hash or Size")).into());
-    }
+    check_received(
+        &upload_info.nar_hash,
+        upload_info.nar_size,
+        &nar_hash,
+        *nar_size,
+    )
+    .map_err(ServerError::request_error)?;
 
     // Wait for all uploads to complete
     let chunks: Vec<UploadChunkResult> = join_all(futures)
@@ -710,11 +873,12 @@ async fn upload_chunk(
             let nar_hash = Hash::Sha256((&nar_hash[..]).try_into().unwrap());
 
             // Confirm that the NAR Hash and Size are correct
-            if nar_hash.to_typed_base16() != existing_chunk.chunk_hash
-                || *nar_size != given_chunk_size
-                || *nar_size != existing_chunk.chunk_size as usize
-            {
-                return Err(ErrorKind::RequestError(anyhow!("Bad chunk hash or size")).into());
+            check_received(&given_chunk_hash, given_chunk_size, &nar_hash, *nar_size)
+                .map_err(ServerError::request_error)?;
+            if *nar_size != existing_chunk.chunk_size as usize {
+                return Err(ServerError::request_error(BadNar::ChunkRowSize {
+                    chunk_id: existing_chunk.id,
+                }));
             }
         }
 
@@ -795,9 +959,13 @@ async fn upload_chunk(
     let chunk_hash = Hash::Sha256((&chunk_hash[..]).try_into().unwrap());
     let file_hash = Hash::Sha256((&file_hash[..]).try_into().unwrap());
 
-    if chunk_hash != given_chunk_hash || *chunk_size != given_chunk_size {
-        return Err(ErrorKind::RequestError(anyhow!("Bad chunk hash or size")).into());
-    }
+    check_received(
+        &given_chunk_hash,
+        given_chunk_size,
+        &chunk_hash,
+        *chunk_size,
+    )
+    .map_err(ServerError::request_error)?;
 
     // Finally...
 

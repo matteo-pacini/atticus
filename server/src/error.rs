@@ -79,6 +79,9 @@ pub enum ErrorKind {
     /// General request error: {0:#}
     RequestError(AnyError),
 
+    /// The upload was cut off before all of it arrived
+    UploadInterrupted,
+
     /// Error from the common components.
     AtticError(AtticError),
 
@@ -212,6 +215,7 @@ impl ErrorKind {
             Self::ManifestSerializationError(_) => "ManifestSerializationError",
             Self::AccessError(_) => "AccessError",
             Self::RequestError(_) => "RequestError",
+            Self::UploadInterrupted => "UploadInterrupted",
             Self::KeypairError(_) => "KeypairError",
         }
     }
@@ -271,6 +275,8 @@ impl ErrorKind {
             Self::IncompleteNar => StatusCode::SERVICE_UNAVAILABLE,
             Self::ManifestSerializationError(_) => StatusCode::BAD_REQUEST,
             Self::RequestError(_) => StatusCode::BAD_REQUEST,
+            // Clients retry this status, unlike a 400.
+            Self::UploadInterrupted => StatusCode::REQUEST_TIMEOUT,
             Self::InvalidCompressionType { .. } => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
