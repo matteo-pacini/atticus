@@ -24,6 +24,9 @@ const OBJECT_SIZE: usize = 1_000_000;
 enum RangeReply {
     /// `200` with the whole object, cut off after this many body bytes if given.
     Whole(Option<usize>),
+    /// `200` with the whole object and an `x-amz-checksum-crc32` that does not
+    /// match it.
+    WholeWithWrongChecksum,
     /// `206` from the start of the requested `Range` to the end of the object,
     /// cut off after this many body bytes if given.
     Partial(Option<usize>),
@@ -112,6 +115,9 @@ impl FakeRangeS3 {
         let total = object.len();
         let (status, mut headers, body, cut) = match reply {
             RangeReply::Whole(cut) => ("200 OK", String::new(), object, cut),
+            RangeReply::WholeWithWrongChecksum => {
+                ("200 OK", checksum_header(!crc32(object)), object, None)
+            }
             RangeReply::Partial(cut) => (
                 "206 Partial Content",
                 String::new(),
@@ -127,17 +133,12 @@ impl FakeRangeS3 {
                     None,
                 )
             }
-            RangeReply::PartialWithObjectChecksum => {
-                let checksum =
-                    base64::engine::general_purpose::STANDARD.encode(crc32(object).to_be_bytes());
-                let headers = format!("x-amz-checksum-crc32: {checksum}\r\n");
-                (
-                    "206 Partial Content",
-                    headers,
-                    &object[range_start()..],
-                    None,
-                )
-            }
+            RangeReply::PartialWithObjectChecksum => (
+                "206 Partial Content",
+                checksum_header(crc32(object)),
+                &object[range_start()..],
+                None,
+            ),
             RangeReply::PreconditionFailed => {
                 ("412 Precondition Failed", String::new(), &[][..], None)
             }
@@ -186,6 +187,12 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// The `x-amz-checksum-crc32` header line for `crc`.
+fn checksum_header(crc: u32) -> String {
+    let checksum = base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes());
+    format!("x-amz-checksum-crc32: {checksum}\r\n")
 }
 
 /// Starts a [`FakeRangeS3`] for a fresh test object and returns it with the object.
@@ -300,9 +307,27 @@ async fn resume_rejects_a_reply_that_ignores_range() {
     );
 }
 
+/// The SDK withholds the last data it received when the checksum does not
+/// match, so the mismatch arrives before the end of the object. Resuming there
+/// would fetch the rest without a checksum and complete a corrupt download.
+#[tokio::test]
+async fn checksum_mismatch_fails_without_resuming() {
+    let (server, object) = start_fake(vec![
+        RangeReply::WholeWithWrongChecksum,
+        RangeReply::Partial(None),
+    ]);
+
+    let (data, result) = stream_object(&server).await;
+
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    assert!(data.len() < object.len(), "the mismatch arrived at the end");
+    assert_eq!(server.finish().await, [FIRST_REQUEST]);
+}
+
 /// The SDK validates any checksum header against the body it receives, so a
 /// server that sends the whole object's checksum with a range fails the
-/// resumed body at its end. That must end the download, not resume past it.
+/// resumed body. That must end the download, not resume past it.
 #[tokio::test]
 async fn object_checksum_on_a_range_fails_without_resuming_again() {
     let (server, object) = start_fake(vec![
@@ -313,8 +338,8 @@ async fn object_checksum_on_a_range_fails_without_resuming_again() {
     let (data, result) = stream_object(&server).await;
 
     let error = result.unwrap_err();
-    assert!(error.to_string().contains("checksum"), "{error}");
-    assert!(data == object, "the stream differs from the object");
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    assert!(data.len() >= 300_000 && object.starts_with(&data));
     assert_eq!(
         server.finish().await,
         [FIRST_REQUEST, resume_request(300_000)]
