@@ -517,7 +517,7 @@ impl PushSession {
             }
 
             // Read before the server is asked: a path whose upload ends in
-            // the meantime can still be missing from its answer.
+            // the meantime can still be reported as missing.
             let (failed_for_good, in_flight) = {
                 let state = pusher.uploader.state.lock().await;
                 (state.results.failed_for_good(), state.in_flight.clone())
@@ -532,6 +532,9 @@ impl PushSession {
 
             let plan = async {
                 let roots_vec = if config.keep_going {
+                    // A root that is queued again may have been deleted and built
+                    // again since the store cached its path info.
+                    pusher.uploader.store.clear_path_info_cache();
                     Self::retain_valid_roots(&pusher.uploader.store, roots_vec).await?
                 } else {
                     roots_vec

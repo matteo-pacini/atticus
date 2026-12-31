@@ -874,6 +874,7 @@ async fn test_session_uploads_collected_path_again() {
                 let results = session.wait().await.unwrap();
 
                 let uploaded = uploaded_hashes(&fake);
+                assert_eq!(2 + missing.len(), uploaded.len());
                 assert_eq!(
                     missing.into_iter().map(hash_of).collect::<HashSet<_>>(),
                     uploaded[2..].iter().cloned().collect(),
@@ -2650,4 +2651,81 @@ fn test_changed_local_copy() {
         let found = stderr.matches(&message).count();
         assert_eq!(count, found, "{message}\nin:\n{stderr}");
     }
+}
+
+/// Runs in a re-executed copy of the test binary whose Nix store is a scratch
+/// store under `SCRATCH_ROOT`; does nothing in a normal test run.
+#[tokio::test]
+async fn child_rebuilt_path() {
+    if !is_child("push::tests::child_rebuilt_path") {
+        return;
+    }
+    let root = std::env::var(SCRATCH_ROOT).unwrap();
+    let file = Path::new(&root).join(NO_DEPS.path().strip_prefix("/").unwrap());
+
+    with_store("push::tests::child_rebuilt_path", async {
+        let store = store();
+
+        for (failed_build, contents) in [(false, b"rebuilt".as_slice()), (true, b"built again")] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS, &WITH_DEPS_C]);
+            respond_uploaded(&fake);
+
+            let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+            let uploader = pusher.uploader.clone();
+            let session = session_of(pusher, false, true);
+            queue_batch(&session, &store, &NO_DEPS);
+            wait_for_state(&uploader, "the first upload", |s| s.results.uploaded == 1).await;
+
+            let status = Command::new("nix-store")
+                .args(["--delete", "--store", &format!("local?root={root}")])
+                .arg(NO_DEPS.path())
+                .status()
+                .unwrap();
+            assert!(status.success() && !file.exists());
+
+            if failed_build {
+                // The upload of the other path shows that the batch is planned.
+                let nars = [&NO_DEPS, &WITH_DEPS_C];
+                session
+                    .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+                    .unwrap();
+                session.flush().unwrap();
+                eventually("the other path", || {
+                    uploaded_hashes(&fake).contains(&hash_of(&WITH_DEPS_C))
+                })
+                .await;
+            }
+
+            let nar = nar_of(contents);
+            std::fs::write(&file, contents).unwrap();
+            record(&root, &nar, nar.len() as u64);
+            queue_batch(&session, &store, &NO_DEPS);
+            let results = session.wait().await.unwrap();
+
+            assert!(results.failed.is_empty(), "{:?}", results.failed);
+            let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
+            assert_eq!(if failed_build { 3 } else { 2 }, uploads.len());
+            let info = upload_info(uploads.last().unwrap());
+            assert_eq!(hash_of(&NO_DEPS), info.store_path_hash);
+            assert_eq!(Hash::sha256_from_bytes(&nar), info.nar_hash);
+            assert_eq!(nar.len(), info.nar_size);
+        }
+    })
+    .await;
+}
+
+/// A path that was deleted locally and built again during a session that keeps
+/// going is uploaded as it is now, also if a build of it failed in between.
+#[test]
+fn test_session_rebuilt_path() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nix refuses a store under a symlink, such as /var on macOS, where the
+    // temporary directories are.
+    let root = dir.path().canonicalize().unwrap();
+    run_child("push::tests::child_rebuilt_path", b"", |command| {
+        command
+            .env(SCRATCH_ROOT, &root)
+            .env("NIX_REMOTE", format!("local?root={}", root.display()));
+    });
 }
