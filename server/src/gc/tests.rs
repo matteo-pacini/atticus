@@ -490,6 +490,25 @@ async fn reap_orphan_chunks_keeps_held_pending_and_referenced_chunks() {
 }
 
 #[tokio::test]
+async fn reap_orphan_chunks_revives_deleted_chunks_with_a_reference() {
+    let server = TestServer::new().await;
+    let deleted = |c: &mut chunk::ActiveModel| c.state = Set(ChunkState::Deleted);
+    let referenced = seed_chunk_with_file(&server, "referenced", deleted).await;
+    let unreferenced = seed_chunk_with_file(&server, "unreferenced", deleted).await;
+    let nar = server.seed_nar(|_| {}).await;
+    server.seed_chunkref(nar.id, 0, Some(referenced.id)).await;
+
+    run_reap_orphan_chunks(server.state()).await.unwrap();
+
+    assert_eq!(
+        chunk_state(&server, referenced.id).await,
+        Some(ChunkState::Valid)
+    );
+    assert_eq!(chunk_state(&server, unreferenced.id).await, None);
+    assert_eq!(server.storage_files(), ["referenced"]);
+}
+
+#[tokio::test]
 async fn failed_chunk_file_deletion_does_not_block_other_chunks() {
     let server = TestServer::new().await;
     // A chunk whose file was never written: deleting it from storage fails.
