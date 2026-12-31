@@ -16,7 +16,11 @@ let
       cargo-outdated
       cargo-edit
       cargo-udeps
-      tokio-console
+      # TODO: Remove this override once nixpkgs' own tokio-console builds with Rust 1.100
+      # or newer. Its cli_tests can't find the binary in that Rust's build directory layout.
+      (tokio-console.overrideAttrs (old: {
+        checkFlags = old.checkFlags ++ [ "--skip=cli_tests" ];
+      }))
     ];
 
     linters = lib.optionals (toolchain == null) [
