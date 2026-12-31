@@ -1,7 +1,12 @@
 #if defined(ATTIC_VARIANT_NIX)
-	#if NIX_VERSION >= 235 && defined(__linux__)
-		#include <nix/util/linux-namespaces.hh>
+	#ifdef __linux__
 		#include <nix/util/users.hh>
+		#if NIX_VERSION >= 235
+			#include <nix/util/linux-namespaces.hh>
+		#else
+			#include <sched.h>
+			#include <sys/statvfs.h>
+		#endif
 	#endif
 	#if NIX_VERSION >= 234
 		#include <nix/util/signature/local-keys.hh>

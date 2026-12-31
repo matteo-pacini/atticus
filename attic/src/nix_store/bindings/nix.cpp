@@ -87,6 +87,27 @@ RString CPathInfo::ca() {
 // CNixStore
 // =========
 
+#if NIX_VERSION < 235 && defined(__linux__)
+// Throws if opening the default store would remount it writable.
+// `unshare_errno` is why no private mount namespace could be entered.
+static void check_store_not_read_only(int unshare_errno) {
+	auto config = nix::resolveStoreConfig(nix::StoreReference{nix::settings.storeUri.get()});
+	auto local = dynamic_cast<const nix::LocalStoreConfig *>(&*config);
+	if (!local || local->readOnly) {
+		return;
+	}
+
+	std::filesystem::path store_dir = local->realStoreDir.get();
+	struct statvfs stat;
+	if (statvfs(store_dir.c_str(), &stat) == 0 && (stat.f_flag & ST_RDONLY)) {
+		throw nix::Error(
+			"cannot open the read-only store %s as root: Nix would remount it writable for the whole host, "
+			"because a private mount namespace could not be entered: %s",
+			store_dir.string(), strerror(unshare_errno));
+	}
+}
+#endif
+
 CNixStore::CNixStore() {
 	nix::StoreReference::Params params;
 	std::lock_guard<std::mutex> lock(g_init_nix_mutex);
@@ -96,17 +117,23 @@ CNixStore::CNixStore() {
 		g_init_nix_done = true;
 	}
 
-#if NIX_VERSION >= 235 && defined(__linux__)
+#ifdef __linux__
 	// As root, opening a LocalStore remounts a read-only /nix/store
-	// writable. Since Nix 2.35 that throws unless the caller has entered a
-	// private mount namespace first, as the nix CLI does in its main().
+	// writable. In a private mount namespace the host's mount stays
+	// read-only; the nix CLI enters one in its main(). Without one, Nix
+	// 2.35 and later throws, but 2.34 remounts the store for the whole host.
 	// unshare(CLONE_NEWNS) only affects the calling thread, and the remount
 	// happens in openStore() below on this same thread, so this runs on
 	// every call rather than once. Other threads keep the host namespace and
 	// see the store read-only, which is enough for reading paths.
-	// Nix < 2.35 remounts in the current namespace without checking.
 	if (nix::isRootUser()) {
+#if NIX_VERSION >= 235
 		nix::tryEnterPrivateMountNamespace();
+#else
+		if (unshare(CLONE_NEWNS) == -1) {
+			check_store_not_read_only(errno);
+		}
+#endif
 	}
 #endif
 
