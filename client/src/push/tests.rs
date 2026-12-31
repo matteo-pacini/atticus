@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +27,9 @@ use attic_server::testing::TestServer;
 const CACHE: &str = "demo";
 const MISSING_PATHS: &str = "/_api/v1/get-missing-paths";
 const UPLOAD_PATH: &str = "/_api/v1/upload-path";
+
+/// The environment variable with the root of a child's scratch store.
+const SCRATCH_ROOT: &str = "ATTICUS_TEST_SCRATCH_ROOT";
 
 /// A store path of valid format that is never present in the store.
 const ABSENT_PATH: &str = "/nix/store/00000000000000000000000000000000-attic-test-absent";
@@ -243,8 +248,12 @@ fn test_forget_failed_paths() {
         ('d', anyhow!("failed for good")),
     ] {
         let at = Instant::now();
-        let failed = &mut state.results.failed;
-        failed.insert(path(c), FailedUpload { at, error });
+        let failure = FailedUpload {
+            path: PathBuf::new(),
+            at,
+            error,
+        };
+        state.results.failed.insert(path(c), failure);
     }
     state.in_flight.insert(path('b').to_hash());
 
@@ -1212,7 +1221,10 @@ async fn test_no_retry_of_permanent_error() {
         let err = results.into_result().unwrap_err();
         assert_eq!("1 of 1 paths were not pushed", err.to_string());
         assert_eq!(
-            "HTTP 400 Bad Request: bad hash",
+            format!(
+                "{}: HTTP 400 Bad Request: bad hash",
+                NO_DEPS.path().display()
+            ),
             err.root_cause().to_string()
         );
     })
@@ -1265,7 +1277,10 @@ async fn test_stops_when_server_does_not_answer() {
             let err = results.into_result().unwrap_err();
             assert_eq!("3 of 3 paths were not pushed", err.to_string());
             assert_eq!(
-                "HTTP 502 Bad Gateway (gave up after 3 tries)",
+                format!(
+                    "{}: HTTP 502 Bad Gateway (gave up after 3 tries)",
+                    WITH_DEPS_A.path().display()
+                ),
                 err.root_cause().to_string()
             );
         },
@@ -1304,7 +1319,10 @@ async fn test_one_try_while_uploads_fail() {
         assert_eq!("2 of 4 paths were not pushed", err.to_string());
         // The earliest failure, of the path that had both tries.
         assert_eq!(
-            "HTTP 500 Internal Server Error (gave up after 2 tries)",
+            format!(
+                "{}: HTTP 500 Internal Server Error (gave up after 2 tries)",
+                WITH_DEPS_A.path().display()
+            ),
             err.root_cause().to_string()
         );
     })
@@ -1894,7 +1912,10 @@ async fn test_outage_failed_upload_ends_rejections() {
                     result.unwrap();
                 } else {
                     assert_eq!(
-                        "HTTP 500 Internal Server Error (gave up after 3 tries)",
+                        format!(
+                            "{}: HTTP 500 Internal Server Error (gave up after 3 tries)",
+                            NO_DEPS.path().display()
+                        ),
                         result.unwrap_err().root_cause().to_string()
                     );
                 }
@@ -2245,4 +2266,237 @@ fn test_messages() {
     // Once per outage.
     let line = format!("⏳ {d}: HTTP 429 Too Many Requests; waiting until the server answers");
     assert_eq!(2, stderr.lines().filter(|l| *l == line).count(), "{stderr}");
+}
+
+/// Returns the NAR of a regular file that is not executable.
+fn nar_of(contents: &[u8]) -> Vec<u8> {
+    let mut nar = Vec::new();
+    for part in [
+        b"nix-archive-1",
+        b"(".as_slice(),
+        b"type",
+        b"regular",
+        b"contents",
+        contents,
+        b")",
+    ] {
+        nar.extend((part.len() as u64).to_le_bytes());
+        nar.extend(part);
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    nar
+}
+
+/// Contents that change the file of `NO_DEPS`: its NAR keeps its size, gets
+/// shorter and gets longer.
+fn damages() -> [Vec<u8>; 3] {
+    let len = NO_DEPS.nar().len() - nar_of(b"").len();
+    [len, 0, len + 100_000].map(|len| vec![b'x'; len])
+}
+
+fn bad_request(fake: &FakeServer, message: &str) {
+    fake.respond_json(
+        Method::PUT,
+        UPLOAD_PATH,
+        400,
+        &json!({"code": 400, "error": "RequestError", "message": message}),
+    );
+}
+
+/// Pushes `NO_DEPS` as planned with its original hash and `nar_size`, with up
+/// to two tries, and returns why it failed.
+async fn fail_to_push(store: &Arc<NixStore>, fake: &FakeServer, nar_size: u64) -> anyhow::Error {
+    let info = ValidPathInfo {
+        path: path_of(store, &NO_DEPS),
+        nar_size,
+        nar_hash: Hash::sha256_from_bytes(NO_DEPS.nar()),
+        references: vec![],
+        sigs: vec![],
+        ca: None,
+    };
+    let pusher = retrying_pusher(store.clone(), fake, 1, 2);
+    pusher.queue(info).await.unwrap();
+    pusher.wait().await.failed.drain().next().unwrap().1.error
+}
+
+/// Records the hash of `nar` and `nar_size` for `NO_DEPS` in the database of
+/// the scratch store under `root`.
+fn record(root: &str, nar: &[u8], nar_size: u64) {
+    let mut child = Command::new("nix-store")
+        .args(["--load-db", "--store", &format!("local?root={root}")])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The path, hash and size, no deriver and no references.
+    let registration = format!(
+        "{}\n{}\n{nar_size}\n\n0\n",
+        NO_DEPS.path().display(),
+        Hash::sha256_from_bytes(nar).to_typed_base16()
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(registration.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// Runs in a re-executed copy of the test binary whose Nix store is a scratch
+/// store under `SCRATCH_ROOT`; does nothing in a normal test run.
+#[tokio::test]
+async fn child_changed_local_copy() {
+    if !is_child("push::tests::child_changed_local_copy") {
+        return;
+    }
+    let root = std::env::var(SCRATCH_ROOT).unwrap();
+    let file = Path::new(&root).join(NO_DEPS.path().strip_prefix("/").unwrap());
+
+    with_store("push::tests::child_changed_local_copy", async {
+        let store = store();
+        let nar_size = NO_DEPS.nar().len() as u64;
+        let original = std::fs::read(&file).unwrap();
+        assert!(nar_of(&original) == NO_DEPS.nar());
+        let write = |contents: &[u8]| {
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, contents).unwrap();
+        };
+
+        let server = TestServer::new().await;
+        let real_api = api(&server.spawn_tcp().await, Some(&server.admin_token()));
+        let request = CreateCacheRequest {
+            keypair: KeypairConfig::Generate,
+            is_public: false,
+            store_dir: "/nix/store".to_string(),
+            priority: 41,
+            upstream_cache_key_names: vec![],
+        };
+        real_api.create_cache(&cache_name(), request).await.unwrap();
+
+        for contents in damages() {
+            write(&contents);
+            let oversized = nar_of(&contents).len() as u64 > nar_size;
+
+            for message in ["Bad NAR Hash or Size", "Bad chunk hash or size"] {
+                let fake = FakeServer::start().await;
+                bad_request(&fake, message);
+                let error = fail_to_push(&store, &fake, nar_size).await;
+                assert!(error.is::<LocalCopyChanged>(), "{error:?}");
+                assert_eq!(1, fake.requests().len());
+            }
+
+            for status in [Some(502), Some(408), None] {
+                let fake = FakeServer::start().await;
+                match status {
+                    Some(status) => fake.respond(Method::PUT, UPLOAD_PATH, status, "cut off"),
+                    None => fake.fail(Method::PUT, UPLOAD_PATH, Fault::DropReply),
+                }
+                respond_missing(&fake, &[&NO_DEPS]);
+                let error = fail_to_push(&store, &fake, nar_size).await;
+                assert_eq!(oversized, error.is::<LocalCopyChanged>(), "{error:?}");
+                assert_eq!(!oversized, error.is::<GaveUp>(), "{error:?}");
+                let uploads = uploaded_hashes(&fake).len();
+                assert_eq!(if oversized { 1 } else { 2 }, uploads);
+            }
+
+            let mut config = push_config(1);
+            config.retry.tries = 2;
+            let pusher = Pusher::new(
+                store.clone(),
+                real_api.clone(),
+                cache_name(),
+                CacheConfig::blank(),
+                hidden_progress(),
+                config,
+            );
+            for info in path_infos(&store, &[&NO_DEPS]).await {
+                pusher.queue(info).await.unwrap();
+            }
+            let error = pusher.wait().await.into_result().unwrap_err();
+            assert_eq!(
+                format!(
+                    "1 of 1 paths were not pushed\n\nCaused by:\n    {}: \
+                     the local copy doesn't match the hash in the Nix database",
+                    NO_DEPS.path().display()
+                ),
+                format!("{error:?}")
+            );
+        }
+
+        // An unknown size.
+        let fake = FakeServer::start().await;
+        bad_request(&fake, "Bad NAR Hash or Size");
+        record(&root, NO_DEPS.nar(), 0);
+        let error = fail_to_push(&store, &fake, 0).await;
+        assert!(error.is::<LocalCopyChanged>(), "{error:?}");
+
+        // An intact copy.
+        write(&original);
+        let assert_server_error = |error: anyhow::Error| {
+            assert!(error.is::<ApiError>(), "{error:?}");
+            assert_eq!("RequestError: Bad NAR Hash or Size", error.to_string());
+        };
+        for nar_size in [0, nar_size] {
+            record(&root, NO_DEPS.nar(), nar_size);
+            assert_server_error(fail_to_push(&store, &fake, nar_size).await);
+        }
+
+        // An intact copy that was built again, with another hash, after the
+        // push was planned and the store cached the old hash.
+        path_infos(&store, &[&NO_DEPS]).await;
+        let rebuilt = nar_of(b"rebuilt");
+        write(b"rebuilt");
+        record(&root, &rebuilt, rebuilt.len() as u64);
+        assert_server_error(fail_to_push(&store, &fake, nar_size).await);
+
+        // A copy that is gone after the upload.
+        let fake = FakeServer::start().await;
+        bad_request(&fake, "Bad NAR Hash or Size");
+        fake.hold();
+        let (error, ()) = tokio::join!(fail_to_push(&store, &fake, nar_size), async {
+            eventually("the upload", || !fake.requests().is_empty()).await;
+            std::fs::remove_file(&file).unwrap();
+            fake.release();
+        });
+        assert!(error.is::<ApiError>(), "{error:?}");
+    })
+    .await;
+}
+
+/// A rejected path whose local copy has changed fails for good, with both
+/// hashes and the repair command.
+#[test]
+fn test_changed_local_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nix refuses a store under a symlink, such as /var on macOS, where the
+    // temporary directories are.
+    let root = dir.path().canonicalize().unwrap();
+    let output = run_child("push::tests::child_changed_local_copy", b"", |command| {
+        command
+            .env(SCRATCH_ROOT, &root)
+            .env("NIX_REMOTE", format!("local?root={}", root.display()));
+    });
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    let path = NO_DEPS.path().display();
+    let name = NO_DEPS.path().file_name().unwrap().display();
+    let message = |expected_size: &str, contents: &[u8]| {
+        let nar = nar_of(contents);
+        format!(
+            "❌ {name}: the local copy doesn't match the hash in the Nix database
+     expected {}{expected_size}, found {} ({} bytes)
+     Repair it, then push again: sudo nix-store --repair-path {path}\n",
+            Hash::sha256_from_bytes(NO_DEPS.nar()).to_typed_base32(),
+            Hash::sha256_from_bytes(&nar).to_typed_base32(),
+            nar.len(),
+        )
+    };
+    let size = format!(" ({} bytes)", NO_DEPS.nar().len());
+    let [same, shorter, longer] = damages();
+    for (count, message) in [
+        (3, message(&size, &same)),
+        (3, message(&size, &shorter)),
+        (6, message(&size, &longer)),
+        (1, message("", &longer)),
+    ] {
+        let found = stderr.matches(&message).count();
+        assert_eq!(count, found, "{message}\nin:\n{stderr}");
+    }
 }

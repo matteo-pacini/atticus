@@ -167,9 +167,14 @@ async fn test_push_failure() {
         .unwrap_err();
 
         assert_eq!("1 of 3 paths were not pushed", err.to_string());
-        assert_eq!("InternalServerError: boom", err.root_cause().to_string());
         let uploaded = uploads(&fake);
         assert_eq!(3, uploaded.len());
+        let cause = err.root_cause().to_string();
+        assert!(
+            cause.starts_with(&format!("/nix/store/{}-", uploaded[0]))
+                && cause.ends_with(": InternalServerError: boom"),
+            "{cause}"
+        );
         assert_eq!(closure_a(), uploaded.into_iter().collect());
     })
     .await;

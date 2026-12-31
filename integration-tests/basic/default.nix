@@ -970,6 +970,24 @@ in {
           for path in paths:
               client.succeed(f"nix-store --delete {path}")
 
+      with subtest("Check that a push names a path whose local copy has changed"):
+          client.succeed("${makeTestDerivation} changed.nix")
+          changed_file = client.succeed("nix-build --no-out-link changed.nix").strip()
+          # In a mount namespace of its own, so that the store stays read-only.
+          client.succeed(
+              "unshare --mount sh -c 'mount -o remount,bind,rw /nix/store && "
+              f"chmod u+w {changed_file} && echo jello >{changed_file} && chmod u-w {changed_file}'"
+          )
+
+          output = client.fail(f"atticus push test {changed_file} 2>&1")
+          assert "the local copy doesn't match the hash in the Nix database" in output, output
+          repair = f"sudo nix-store --repair-path {changed_file}"
+          assert f"Repair it, then push again: {repair}\n" in output, output
+
+          client.succeed(repair)
+          client.succeed(f"grep hello {changed_file}")
+          client.succeed(f"atticus push test {changed_file}")
+
       with subtest("Check that we can pull the paths back"):
           for path in paths:
               client.fail(f"ls {path}")

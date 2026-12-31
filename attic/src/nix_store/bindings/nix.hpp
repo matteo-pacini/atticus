@@ -55,6 +55,7 @@ public:
 	RString store_dir();
 	bool is_valid_path(RBasePathSlice base_name);
 	std::unique_ptr<CPathInfo> query_path_info(RBasePathSlice base_name);
+	void clear_path_info_cache();
 	std::unique_ptr<std::vector<std::string>> compute_fs_closure(
 		RBasePathSlice base_name,
 		bool flip_direction,
