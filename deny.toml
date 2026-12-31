@@ -12,7 +12,7 @@ unsound = "all"
 # Each entry names the affected crate and version, why it is not fixed yet, and
 # what would unblock it. Remove an entry when its fix lands.
 ignore = [
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (via aws-sigv4 and elliptic-curve 0.13): the fix is 0.7.6+, a semver-major bump; unblocked when aws-sigv4 and the RustCrypto 0.13 stack move off crypto-bigint 0.5." },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (via aws-sigv4 and elliptic-curve 0.13): the fix is 0.7.6+, a semver-major bump. Updating all aws-* crates together (aws-sigv4 1.8.0) removes 0.5.5, but is held back because it changes how the S3 backend behaves; unblocked when that update lands." },
 ]
 
 # Only permissive licences go here, so that no copyleft or non-OSI licence
