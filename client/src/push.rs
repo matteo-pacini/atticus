@@ -51,11 +51,6 @@ mod tests;
 type JobSender = channel::Sender<ValidPathInfo>;
 type JobReceiver = channel::Receiver<ValidPathInfo>;
 
-/// The number of known paths above which a push session forgets them.
-///
-/// About 8 MiB of path hashes.
-const MAX_KNOWN_PATHS: usize = 100_000;
-
 /// Configuration for pushing store paths.
 #[derive(Clone, Copy, Debug)]
 pub struct PushConfig {
@@ -232,9 +227,13 @@ struct FailedTry {
 /// running alongside a beefy Hydra instance).
 ///
 /// `PushSession` batches operations in order to minimize the number of
-/// closure computations and API calls. It also remembers which paths already
-/// exist on the remote cache. By default, it submits a batch if it's been 2
-/// seconds since the last path is queued or it's been 10 seconds in total.
+/// closure computations and API calls. By default, it submits a batch if it's
+/// been 2 seconds since the last path is queued or it's been 10 seconds in
+/// total.
+///
+/// A path that is still uploading, or that failed for good, is not queued
+/// again. Any other path is uploaded whenever the server says that it is
+/// missing, since the server may have collected it since the last upload.
 pub struct PushSession {
     /// Sender to the batching future.
     sender: channel::Sender<SessionQueueCommand>,
@@ -449,17 +448,9 @@ impl PushSession {
         let (failure_sender, failure_receiver) = watch::channel(None);
         let finishing = pusher.uploader.finishing.clone();
 
-        let known_paths_mutex = Arc::new(Mutex::new(HashSet::new()));
-
         spawn(async move {
-            if let Err(e) = Self::worker(
-                pusher,
-                config,
-                known_paths_mutex.clone(),
-                receiver.clone(),
-                result_sender.clone(),
-            )
-            .await
+            if let Err(e) =
+                Self::worker(pusher, config, receiver.clone(), result_sender.clone()).await
             {
                 let _ = failure_sender.send(Some(format!("{e:#}")));
                 let _ = result_sender.send(Err(e)).await;
@@ -477,7 +468,6 @@ impl PushSession {
     async fn worker(
         pusher: Pusher,
         config: PushSessionConfig,
-        known_paths_mutex: Arc<Mutex<HashSet<StorePathHash>>>,
         receiver: channel::Receiver<SessionQueueCommand>,
         result_sender: mpsc::Sender<Result<PushResults>>,
     ) -> Result<()> {
@@ -526,15 +516,19 @@ impl PushSession {
                 return Err(gave_up.into());
             }
 
-            // Compute push plan
-            let roots_vec: Vec<StorePath> = {
-                let mut known_paths = known_paths_mutex.lock().await;
-                forget_failed_paths(&mut known_paths, &*pusher.uploader.state.lock().await);
-                roots
-                    .drain()
-                    .filter(|root| !known_paths.contains(&root.to_hash()))
-                    .collect()
+            // Read before the server is asked: a path whose upload ends in
+            // the meantime can still be missing from its answer.
+            let (failed_for_good, in_flight) = {
+                let state = pusher.uploader.state.lock().await;
+                (state.results.failed_for_good(), state.in_flight.clone())
             };
+
+            // Compute push plan. Roots in flight are part of it, because the
+            // server may have collected some of their dependencies.
+            let roots_vec: Vec<StorePath> = roots
+                .drain()
+                .filter(|root| !failed_for_good.contains(&root.to_hash()))
+                .collect();
 
             let plan = async {
                 let roots_vec = if config.keep_going {
@@ -573,9 +567,8 @@ impl PushSession {
                 }
             };
 
-            let mut known_paths = known_paths_mutex.lock().await;
             plan.store_path_map
-                .retain(|sph, _| !known_paths.contains(sph));
+                .retain(|sph, _| !failed_for_good.contains(sph) && !in_flight.contains(sph));
 
             // Push everything
             for (store_path_hash, path_info) in plan.store_path_map.into_iter() {
@@ -583,17 +576,7 @@ impl PushSession {
                     .queue(path_info)
                     .await
                     .with_context(|| format!("failed to queue upload job for {store_path_hash}"))?;
-                known_paths.insert(store_path_hash);
             }
-
-            // Forgetting a path costs only a larger missing-paths query
-            // later, since the server filters what it already has.
-            forget_known_paths(
-                &mut known_paths,
-                &pusher.uploader.state.lock().await.in_flight,
-                MAX_KNOWN_PATHS,
-            );
-            drop(known_paths);
 
             if done {
                 let result = pusher.wait().await;
@@ -682,6 +665,16 @@ impl PushSession {
 }
 
 impl PushResults {
+    /// Returns the paths that failed for a reason that another upload wouldn't
+    /// change, or with retrying turned off.
+    fn failed_for_good(&self) -> HashSet<StorePathHash> {
+        self.failed
+            .iter()
+            .filter(|(_, failure)| !failure.error.is::<GaveUp>())
+            .map(|(path, _)| path.to_hash())
+            .collect()
+    }
+
     /// Returns an error if any path was not pushed: how many, caused by the
     /// earliest failure, which names its path.
     pub fn into_result(self) -> Result<()> {
@@ -1237,31 +1230,6 @@ impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgres
             }
             other => other,
         }
-    }
-}
-
-/// Removes the paths that failed on all their tries from `known_paths`, so that
-/// a later batch can queue them again, except those that already are queued or
-/// uploading again. Paths that failed for good stay known.
-fn forget_failed_paths(known_paths: &mut HashSet<StorePathHash>, state: &PusherState) {
-    for (path, failure) in &state.results.failed {
-        let hash = path.to_hash();
-        if failure.error.is::<GaveUp>() && !state.in_flight.contains(&hash) {
-            known_paths.remove(&hash);
-        }
-    }
-}
-
-/// Clears `known_paths` once it holds more than `max` paths, except those in
-/// `in_flight`: a path still queued or uploading must stay known, or a later
-/// batch could queue it again and upload it twice.
-fn forget_known_paths(
-    known_paths: &mut HashSet<StorePathHash>,
-    in_flight: &HashSet<StorePathHash>,
-    max: usize,
-) {
-    if known_paths.len() > max {
-        known_paths.retain(|sph| in_flight.contains(sph));
     }
 }
 
