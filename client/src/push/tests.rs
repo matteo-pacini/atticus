@@ -221,51 +221,6 @@ async fn test_nar_stream_progress() {
 }
 
 #[test]
-fn test_forget_known_paths() {
-    let hash = |c: char| StorePathHash::new(c.to_string().repeat(32)).unwrap();
-    let all = HashSet::from([hash('a'), hash('b'), hash('c')]);
-    let in_flight = HashSet::from([hash('b'), hash('d')]);
-
-    let mut known_paths = all.clone();
-    forget_known_paths(&mut known_paths, &in_flight, 3);
-    assert_eq!(all, known_paths);
-
-    forget_known_paths(&mut known_paths, &in_flight, 2);
-    assert_eq!(HashSet::from([hash('b')]), known_paths);
-}
-
-/// A path that failed on all its tries is forgotten, unless it is queued again.
-#[test]
-fn test_forget_failed_paths() {
-    let path = |c: char| {
-        let path = format!("/nix/store/{}-x", c.to_string().repeat(32));
-        StorePath::parse_store_path(Path::new("/nix/store"), Path::new(&path)).unwrap()
-    };
-    let mut state = PusherState::default();
-    for (c, error) in [
-        ('a', gave_up(Step::Upload).into()),
-        ('b', gave_up(Step::Upload).into()),
-        ('d', anyhow!("failed for good")),
-    ] {
-        let at = Instant::now();
-        let failure = FailedUpload {
-            path: PathBuf::new(),
-            at,
-            error,
-        };
-        state.results.failed.insert(path(c), failure);
-    }
-    state.in_flight.insert(path('b').to_hash());
-
-    let mut known_paths = ['a', 'b', 'c', 'd'].map(|c| path(c).to_hash()).into();
-    forget_failed_paths(&mut known_paths, &state);
-    assert_eq!(
-        HashSet::from(['b', 'c', 'd'].map(|c| path(c).to_hash())),
-        known_paths
-    );
-}
-
-#[test]
 fn test_is_signed_by_upstream() {
     let upstream = vec!["cache.nixos.org-1".to_string()];
     let sigs = |sigs: &[&str]| sigs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -750,7 +705,11 @@ fn session_with(
     no_closure: bool,
     keep_going: bool,
 ) -> PushSession {
-    pusher(store.clone(), fake, 2).into_push_session(PushSessionConfig {
+    session_of(pusher(store, fake, 2), no_closure, keep_going)
+}
+
+fn session_of(pusher: Pusher, no_closure: bool, keep_going: bool) -> PushSession {
+    pusher.into_push_session(PushSessionConfig {
         no_closure,
         include_outputs: false,
         include_derivers: false,
@@ -831,7 +790,7 @@ async fn test_session() {
     .await;
 }
 
-/// Paths queued in an earlier batch are neither planned nor uploaded again.
+/// Paths of an earlier batch that are still uploading are not uploaded again.
 #[tokio::test]
 async fn test_session_dedup_across_batches() {
     with_store("push::tests::test_session_dedup_across_batches", async {
@@ -840,6 +799,7 @@ async fn test_session_dedup_across_batches() {
         // The server keeps reporting everything as missing.
         respond_missing(&fake, &[&WITH_DEPS_A, &WITH_DEPS_B, &WITH_DEPS_C]);
         respond_uploaded(&fake);
+        fake.hold_route(Method::PUT, UPLOAD_PATH);
 
         let session = session(store.clone(), &fake, false);
 
@@ -854,20 +814,212 @@ async fn test_session_dedup_across_batches() {
         session
             .queue_many(vec![path_of(&store, &WITH_DEPS_A)])
             .unwrap();
+        session.flush().unwrap();
+        eventually("the questions", || queried_hashes(&fake).len() == 3).await;
+        fake.release();
         session.wait().await.unwrap();
 
         let uploaded = uploaded_hashes(&fake);
         assert_eq!(3, uploaded.len(), "{uploaded:?}");
         assert_eq!(3, uploaded.iter().collect::<HashSet<_>>().len());
 
-        // B's batch asks about B and C; the repeated B is dropped before planning;
-        // A's batch asks about its whole closure, but only A is uploaded.
+        // B's batches ask about B and C. A's asks about its whole closure, but only
+        // A is uploaded.
         let queried = queried_hashes(&fake);
         assert_eq!(
             HashSet::from([hash_of(&WITH_DEPS_B), hash_of(&WITH_DEPS_C)]),
             queried[0]
         );
-        assert_eq!(2, queried.len(), "{queried:?}");
+        assert_eq!(3, queried.len(), "{queried:?}");
+    })
+    .await;
+}
+
+/// Queues `nar` as a batch of its own.
+fn queue_batch(session: &PushSession, store: &NixStore, nar: &TestNar) {
+    session.queue_many(vec![path_of(store, nar)]).unwrap();
+    session.flush().unwrap();
+}
+
+/// Polls until `check` holds for the state of `uploader`.
+async fn wait_for_state(uploader: &Uploader, what: &str, check: impl Fn(&PusherState) -> bool) {
+    eventually(what, || uploader.state.try_lock().is_ok_and(|s| check(&s))).await;
+}
+
+/// A path that the server had and has since collected is uploaded again by a
+/// later batch, both as a root and as a dependency of a new root.
+#[tokio::test]
+async fn test_session_uploads_collected_path_again() {
+    with_store(
+        "push::tests::test_session_uploads_collected_path_again",
+        async {
+            let store = store();
+
+            for (root, missing) in [
+                (&WITH_DEPS_C, vec![&WITH_DEPS_C]),
+                (&WITH_DEPS_A, vec![&WITH_DEPS_A, &WITH_DEPS_C]),
+            ] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&WITH_DEPS_B, &WITH_DEPS_C]);
+                respond_missing(&fake, &missing);
+                respond_uploaded(&fake);
+
+                let pusher = pusher(store.clone(), &fake, 2);
+                let uploader = pusher.uploader.clone();
+                let session = session_of(pusher, false, false);
+                queue_batch(&session, &store, &WITH_DEPS_B);
+                wait_for_state(&uploader, "the first batch", |s| s.results.uploaded == 2).await;
+
+                queue_batch(&session, &store, root);
+                let results = session.wait().await.unwrap();
+
+                let uploaded = uploaded_hashes(&fake);
+                assert_eq!(2 + missing.len(), uploaded.len());
+                assert_eq!(
+                    missing.into_iter().map(hash_of).collect::<HashSet<_>>(),
+                    uploaded[2..].iter().cloned().collect(),
+                );
+                assert_eq!(uploaded.len(), results.uploaded);
+            }
+        },
+    )
+    .await;
+}
+
+/// A root that is still uploading is not uploaded twice, but its closure is
+/// checked for dependencies that the server has collected.
+#[tokio::test]
+async fn test_session_root_in_flight_with_collected_dependency() {
+    with_store(
+        "push::tests::test_session_root_in_flight_with_collected_dependency",
+        async {
+            let store = store();
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&WITH_DEPS_B]);
+            respond_missing(&fake, &[&WITH_DEPS_B, &WITH_DEPS_C]);
+            respond_uploaded(&fake);
+            fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+            let session = session(store.clone(), &fake, false);
+            queue_batch(&session, &store, &WITH_DEPS_B);
+            eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+            queue_batch(&session, &store, &WITH_DEPS_B);
+            eventually("the dependency", || uploaded_hashes(&fake).len() == 2).await;
+            fake.release();
+            session.wait().await.unwrap();
+
+            assert_eq!(
+                vec![hash_of(&WITH_DEPS_B), hash_of(&WITH_DEPS_C)],
+                uploaded_hashes(&fake)
+            );
+        },
+    )
+    .await;
+}
+
+/// A path whose upload ends while the server is being asked is not uploaded
+/// again, even though the answer says that it is missing.
+#[tokio::test]
+async fn test_session_upload_ends_while_planning() {
+    with_store(
+        "push::tests::test_session_upload_ends_while_planning",
+        async {
+            let store = store();
+
+            for works in [true, false] {
+                let fake = FakeServer::start().await;
+                respond_missing(&fake, &[&WITH_DEPS_C]);
+                respond_missing(&fake, &[&WITH_DEPS_B, &WITH_DEPS_C]);
+                if !works {
+                    fake.respond(Method::PUT, UPLOAD_PATH, 400, "boom");
+                }
+                respond_uploaded(&fake);
+                fake.hold_route(Method::PUT, UPLOAD_PATH);
+
+                let pusher = pusher(store.clone(), &fake, 2);
+                let uploader = pusher.uploader.clone();
+                let session = session_of(pusher, false, false);
+                queue_batch(&session, &store, &WITH_DEPS_C);
+                eventually("the upload", || uploaded_hashes(&fake).len() == 1).await;
+
+                fake.hold();
+                queue_batch(&session, &store, &WITH_DEPS_B);
+                eventually("the question", || queried_hashes(&fake).len() == 2).await;
+                fake.hold_route(Method::POST, MISSING_PATHS);
+                wait_for_state(&uploader, "the end of the upload", |s| {
+                    s.in_flight.is_empty()
+                })
+                .await;
+                fake.release();
+                let results = session.wait().await.unwrap();
+
+                assert_eq!(
+                    vec![hash_of(&WITH_DEPS_C), hash_of(&WITH_DEPS_B)],
+                    uploaded_hashes(&fake)
+                );
+                assert_eq!(1 + usize::from(works), results.uploaded);
+                assert_eq!(usize::from(!works), results.failed.len());
+            }
+        },
+    )
+    .await;
+}
+
+/// A path that failed for good is neither planned again as a root nor uploaded
+/// again as a dependency.
+#[tokio::test]
+async fn test_session_failed_dependency() {
+    with_store("push::tests::test_session_failed_dependency", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&WITH_DEPS_B, &WITH_DEPS_C]);
+        fake.respond(Method::PUT, UPLOAD_PATH, 400, "boom");
+        respond_uploaded(&fake);
+
+        let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+        let uploader = pusher.uploader.clone();
+        let session = session_of(pusher, false, false);
+        queue_batch(&session, &store, &WITH_DEPS_C);
+        wait_for_state(&uploader, "the failure", |s| s.results.failed.len() == 1).await;
+        queue_batch(&session, &store, &WITH_DEPS_C);
+        queue_batch(&session, &store, &WITH_DEPS_B);
+        let results = session.wait().await.unwrap();
+
+        assert_eq!(
+            vec![hash_of(&WITH_DEPS_C), hash_of(&WITH_DEPS_B)],
+            uploaded_hashes(&fake)
+        );
+        assert_eq!(1, results.uploaded);
+        assert_eq!(1, results.failed.len());
+        assert_eq!(2, queried_hashes(&fake).len());
+    })
+    .await;
+}
+
+/// A path that the server always reports missing is uploaded once per batch
+/// that includes it, which costs one question.
+#[tokio::test]
+async fn test_session_path_always_missing() {
+    with_store("push::tests::test_session_path_always_missing", async {
+        let store = store();
+        let fake = FakeServer::start().await;
+        respond_missing(&fake, &[&NO_DEPS]);
+        respond_uploaded(&fake);
+
+        let pusher = pusher(store.clone(), &fake, 1);
+        let uploader = pusher.uploader.clone();
+        let session = session_of(pusher, false, false);
+        for batch in 1..=3 {
+            queue_batch(&session, &store, &NO_DEPS);
+            wait_for_state(&uploader, "the batch", |s| s.results.uploaded == batch).await;
+            // Batches without paths.
+            session.flush().unwrap();
+            session.flush().unwrap();
+        }
+        session.wait().await.unwrap();
+
+        assert_eq!(3, uploaded_hashes(&fake).len());
+        assert_eq!(3, queried_hashes(&fake).len());
     })
     .await;
 }
@@ -2499,4 +2651,81 @@ fn test_changed_local_copy() {
         let found = stderr.matches(&message).count();
         assert_eq!(count, found, "{message}\nin:\n{stderr}");
     }
+}
+
+/// Runs in a re-executed copy of the test binary whose Nix store is a scratch
+/// store under `SCRATCH_ROOT`; does nothing in a normal test run.
+#[tokio::test]
+async fn child_rebuilt_path() {
+    if !is_child("push::tests::child_rebuilt_path") {
+        return;
+    }
+    let root = std::env::var(SCRATCH_ROOT).unwrap();
+    let file = Path::new(&root).join(NO_DEPS.path().strip_prefix("/").unwrap());
+
+    with_store("push::tests::child_rebuilt_path", async {
+        let store = store();
+
+        for (failed_build, contents) in [(false, b"rebuilt".as_slice()), (true, b"built again")] {
+            let fake = FakeServer::start().await;
+            respond_missing(&fake, &[&NO_DEPS, &WITH_DEPS_C]);
+            respond_uploaded(&fake);
+
+            let pusher = retrying_pusher(store.clone(), &fake, 1, 2);
+            let uploader = pusher.uploader.clone();
+            let session = session_of(pusher, false, true);
+            queue_batch(&session, &store, &NO_DEPS);
+            wait_for_state(&uploader, "the first upload", |s| s.results.uploaded == 1).await;
+
+            let status = Command::new("nix-store")
+                .args(["--delete", "--store", &format!("local?root={root}")])
+                .arg(NO_DEPS.path())
+                .status()
+                .unwrap();
+            assert!(status.success() && !file.exists());
+
+            if failed_build {
+                // The upload of the other path shows that the batch is planned.
+                let nars = [&NO_DEPS, &WITH_DEPS_C];
+                session
+                    .queue_many(nars.map(|nar| path_of(&store, nar)).into())
+                    .unwrap();
+                session.flush().unwrap();
+                eventually("the other path", || {
+                    uploaded_hashes(&fake).contains(&hash_of(&WITH_DEPS_C))
+                })
+                .await;
+            }
+
+            let nar = nar_of(contents);
+            std::fs::write(&file, contents).unwrap();
+            record(&root, &nar, nar.len() as u64);
+            queue_batch(&session, &store, &NO_DEPS);
+            let results = session.wait().await.unwrap();
+
+            assert!(results.failed.is_empty(), "{:?}", results.failed);
+            let uploads = requests_to(&fake, Method::PUT, UPLOAD_PATH);
+            assert_eq!(if failed_build { 3 } else { 2 }, uploads.len());
+            let info = upload_info(uploads.last().unwrap());
+            assert_eq!(hash_of(&NO_DEPS), info.store_path_hash);
+            assert_eq!(Hash::sha256_from_bytes(&nar), info.nar_hash);
+            assert_eq!(nar.len(), info.nar_size);
+        }
+    })
+    .await;
+}
+
+/// A path that was deleted locally and built again during a session that keeps
+/// going is uploaded as it is now, also if a build of it failed in between.
+#[test]
+fn test_session_rebuilt_path() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nix refuses a store under a symlink, such as /var on macOS, where the
+    // temporary directories are.
+    let root = dir.path().canonicalize().unwrap();
+    run_child("push::tests::child_rebuilt_path", b"", |command| {
+        command
+            .env(SCRATCH_ROOT, &root)
+            .env("NIX_REMOTE", format!("local?root={}", root.display()));
+    });
 }
