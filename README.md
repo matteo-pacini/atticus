@@ -54,7 +54,7 @@ The [Tutorial](https://github.com/matteo-pacini/atticus/wiki/Tutorial) walks thr
 
 ### Releases
 
-To pin a release, add its tag to the flake reference, for example `nix shell github:matteo-pacini/atticus/v2026.12.28` or the input `atticus.url = "github:matteo-pacini/atticus/v2026.12.28";`.
+To pin a release, add its tag to the flake reference, for example `nix shell github:matteo-pacini/atticus/v2026.12.31` or the input `atticus.url = "github:matteo-pacini/atticus/v2026.12.31";`.
 Without a tag you get the latest `main`.
 Each [release](https://github.com/matteo-pacini/atticus/releases) also has static Linux binaries (x86_64 and aarch64) with SHA-256 checksums.
 
