@@ -9,7 +9,9 @@ use futures::future::join_all;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{QueryOrder, QuerySelect};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
-use sea_orm::{Condition, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
+use sea_orm::{
+    Condition, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult, TransactionTrait,
+};
 use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -345,7 +347,35 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
         db.get_database_backend().build(&change_state)
     };
 
-    db.execute_raw(transition_statement).await?;
+    // On PostgreSQL, the statement above can mark a chunk that a push has just
+    // reused: it sees chunkrefs as of its start, but chunk rows as of when it
+    // locks them, so it misses a chunkref that was committed in between. The
+    // next statement sees it: until its chunkrefs are committed, a push keeps
+    // the chunk from being marked, by its hold or by the foreign key lock of
+    // the new chunkref, and a marked chunk can't be held again.
+    let revive_referenced = Query::update()
+        .table(Chunk)
+        .value(chunk::Column::State, ChunkState::Valid)
+        .and_where(chunk::Column::State.eq(ChunkState::Deleted))
+        .and_where(Expr::exists(
+            Query::select()
+                .expr(Expr::val(1))
+                .from(ChunkRef)
+                .and_where(
+                    chunkref::Column::ChunkId
+                        .into_expr()
+                        .eq(chunk::Column::Id.into_expr()),
+                )
+                .to_owned(),
+        ))
+        .to_owned();
+
+    // Both must commit together: another server collecting garbage deletes the
+    // file of any chunk that it sees as Deleted.
+    let txn = db.begin().await?;
+    txn.execute_raw(transition_statement).await?;
+    txn.execute(&revive_referenced).await?;
+    txn.commit().await?;
 
     let deleted = reap_deleted_chunks(
         db,
