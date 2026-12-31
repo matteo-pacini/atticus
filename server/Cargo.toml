@@ -33,6 +33,7 @@ aws-lc-rs = { version = "1.17.0", default-features = false, features = ["aws-lc-
 # `legacy-https-client`, which adds the hyper 0.14 / rustls 0.21 connector.
 aws-sdk-s3 = { version = "1.135.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 aws-smithy-checksums = "0.65.4"
+aws-smithy-types = "1.10.1"
 aws-types = "1.3.16"
 axum = "0.8.9"
 axum-macros = "0.5.1"

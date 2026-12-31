@@ -15,6 +15,7 @@ use crate::testing::eventually;
 const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
 
 mod region_clients;
+mod region_names;
 
 /// Role name and access key served by [`FakeImds`].
 const IMDS_ROLE: &str = "test-role";
@@ -662,7 +663,7 @@ struct PartBehaviour {
     fail: Option<i32>,
 }
 
-/// A minimal S3 endpoint for multipart uploads, one thread per connection.
+/// A minimal S3 endpoint for one object, one thread per connection.
 struct FakeS3 {
     addr: String,
     log: Arc<Mutex<FakeS3Log>>,
@@ -671,6 +672,9 @@ struct FakeS3 {
 }
 
 impl FakeS3 {
+    /// The body of every `GetObject` answer.
+    const OBJECT: &str = "nar bytes";
+
     fn start(behaviour: PartBehaviour) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -827,6 +831,12 @@ impl FakeS3 {
             )
         } else if line.starts_with("DELETE ") && line.contains("uploadId=") {
             log.lock().unwrap().aborted = Some(seq);
+            ("204 No Content", String::new(), String::new())
+        } else if line.starts_with("PUT ") {
+            ("200 OK", "ETag: \"etag\"\r\n".to_owned(), String::new())
+        } else if line.starts_with("GET ") {
+            ("200 OK", String::new(), Self::OBJECT.to_owned())
+        } else if line.starts_with("DELETE ") {
             ("204 No Content", String::new(), String::new())
         } else {
             ("404 Not Found", String::new(), String::new())
