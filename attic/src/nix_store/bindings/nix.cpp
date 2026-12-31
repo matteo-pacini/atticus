@@ -159,6 +159,10 @@ std::unique_ptr<CPathInfo> CNixStore::query_path_info(RBasePathSlice base_name) 
 	return std::make_unique<CPathInfo>(r);
 }
 
+void CNixStore::clear_path_info_cache() {
+	this->store->clearPathInfoCache();
+}
+
 std::unique_ptr<std::vector<std::string>> CNixStore::compute_fs_closure(RBasePathSlice base_name, bool flip_direction, bool include_outputs, bool include_derivers) {
 	std::set<nix::StorePath> out;
 

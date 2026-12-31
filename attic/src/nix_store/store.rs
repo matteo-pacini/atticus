@@ -206,6 +206,14 @@ impl NixStore {
         .map_err(std::io::Error::from)?
     }
 
+    /// Clears the in-memory cache of path information.
+    ///
+    /// Until then, information that was queried before is returned as it was,
+    /// even if the Nix database has changed.
+    pub fn clear_path_info_cache(&self) {
+        self.inner.store().clear_path_info_cache();
+    }
+
     /// Returns detailed information on a path.
     pub async fn query_path_info(&self, store_path: StorePath) -> AtticResult<ValidPathInfo> {
         let inner = self.inner.clone();

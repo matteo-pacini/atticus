@@ -208,6 +208,9 @@ mod ffi {
             store_path: &[u8],
         ) -> Result<UniquePtr<CPathInfo>>;
 
+        /// Clears the in-memory cache of path information.
+        fn clear_path_info_cache(self: Pin<&mut CNixStore>);
+
         /// Computes the closure of a valid path.
         ///
         /// If `flip_directions` is true, the set of paths that can reach `store_path` is

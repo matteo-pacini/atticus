@@ -4,6 +4,7 @@
 mod tests;
 
 use displaydoc::Display;
+use futures::stream::{Stream, TryStreamExt};
 use serde::{Deserialize, Serialize, de, ser};
 use sha2::{Digest, Sha256};
 
@@ -46,6 +47,22 @@ impl Hash {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         Self::Sha256(hasher.finalize().into())
+    }
+
+    /// Computes the SHA-256 hash of a stream, without holding it in memory.
+    ///
+    /// Returns the hash and the number of bytes hashed, or the first error of
+    /// the stream.
+    pub async fn sha256_from_stream(
+        mut stream: impl Stream<Item = AtticResult<Vec<u8>>> + Unpin,
+    ) -> AtticResult<(Self, u64)> {
+        let mut hasher = Sha256::new();
+        let mut size = 0;
+        while let Some(data) = stream.try_next().await? {
+            hasher.update(&data);
+            size += data.len() as u64;
+        }
+        Ok((Self::Sha256(hasher.finalize().into()), size))
     }
 
     /// Parses a typed representation of a hash.

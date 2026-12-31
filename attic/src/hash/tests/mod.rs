@@ -1,3 +1,5 @@
+use futures::stream;
+
 use super::*;
 
 use crate::error::AtticError;
@@ -59,4 +61,22 @@ fn test_from_typed() {
         Hash::from_typed("md5:invalid"),
         Err(AtticError::HashError(Error::UnsupportedHashAlgorithm(alg))) if alg == "md5"
     ));
+}
+
+#[tokio::test]
+async fn test_sha256_from_stream() {
+    let chunks = BLOB.chunks(7).map(|chunk| Ok(chunk.to_vec()));
+    let (hash, size) = Hash::sha256_from_stream(stream::iter(chunks))
+        .await
+        .unwrap();
+    assert_eq!(Hash::sha256_from_bytes(BLOB), hash);
+    assert_eq!(BLOB.len() as u64, size);
+
+    let error = std::io::Error::other("boom").into();
+    let chunks = [Ok(BLOB.to_vec()), Err(error)];
+    assert!(
+        Hash::sha256_from_stream(stream::iter(chunks))
+            .await
+            .is_err()
+    );
 }

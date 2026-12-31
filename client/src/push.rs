@@ -16,7 +16,8 @@
 //! TODO: Refactor out progress reporting and support a simple output style without progress bars
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,17 +30,19 @@ use bytes::Bytes;
 use futures::future::join_all;
 use futures::stream::{Stream, TryStreamExt};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressState, ProgressStyle};
+use reqwest::StatusCode;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::{JoinHandle, spawn};
 use tokio::time;
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ApiError};
 use crate::retry::{self, GaveUp, RetryPolicy, Step, StopRules};
 use attic::api::v1::cache_config::CacheConfig;
 use attic::api::v1::get_missing_paths;
 use attic::api::v1::upload_path::{UploadPathNarInfo, UploadPathResult, UploadPathResultKind};
 use attic::cache::CacheName;
 use attic::error::AtticResult;
+use attic::hash::Hash;
 use attic::nix_store::{NixStore, StorePath, StorePathHash, ValidPathInfo};
 
 #[cfg(test)]
@@ -118,12 +121,44 @@ pub struct PushResults {
 /// Why and when a path failed.
 #[derive(Debug)]
 pub struct FailedUpload {
+    /// The full store path.
+    pub path: PathBuf,
+
     /// When its last try ended.
     pub at: Instant,
 
     /// The error of its last try.
     pub error: anyhow::Error,
 }
+
+/// The local copy of a store path doesn't have the hash that the Nix database
+/// records for it.
+///
+/// Displays as a single line, without the [details](Self::details).
+#[derive(Debug)]
+struct LocalCopyChanged {
+    /// The full store path.
+    path: PathBuf,
+
+    /// The recorded hash.
+    expected_hash: Hash,
+
+    /// The recorded size of the NAR, or 0 if unknown.
+    expected_size: u64,
+
+    /// The hash of the local copy.
+    found_hash: Hash,
+
+    /// The size of the NAR of the local copy.
+    found_size: u64,
+}
+
+/// The final error of a push, for a path that failed.
+///
+/// Displays as the path and the error on one line; its causes are those of the
+/// error.
+#[derive(Debug)]
+struct PathNotPushed(FailedUpload);
 
 /// A handle to push store paths to a cache.
 ///
@@ -395,11 +430,12 @@ impl Pusher {
                     if let Some(gave_up) = error.downcast_ref() {
                         uploader.apply_stop_rules(&mut state, gave_up, receiver.len());
                     }
-                    let at = Instant::now();
-                    state
-                        .results
-                        .failed
-                        .insert(store_path, FailedUpload { at, error });
+                    let failure = FailedUpload {
+                        path: uploader.store.get_full_path(&store_path),
+                        at: Instant::now(),
+                        error,
+                    };
+                    state.results.failed.insert(store_path, failure);
                 }
             }
         }
@@ -647,7 +683,7 @@ impl PushSession {
 
 impl PushResults {
     /// Returns an error if any path was not pushed: how many, caused by the
-    /// earliest failure.
+    /// earliest failure, which names its path.
     pub fn into_result(self) -> Result<()> {
         let not_pushed = self.failed.len() + self.not_tried;
         if not_pushed == 0 {
@@ -659,9 +695,47 @@ impl PushResults {
             self.uploaded + not_pushed
         );
         Err(match self.failed.into_values().min_by_key(|f| f.at) {
-            Some(earliest) => earliest.error.context(summary),
+            Some(earliest) => anyhow::Error::new(PathNotPushed(earliest)).context(summary),
             None => anyhow!(summary),
         })
+    }
+}
+
+impl std::error::Error for LocalCopyChanged {}
+
+impl fmt::Display for LocalCopyChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the local copy doesn't match the hash in the Nix database")
+    }
+}
+
+impl LocalCopyChanged {
+    /// Returns both hashes and how to repair the path, on indented lines.
+    fn details(&self) -> String {
+        let expected_size = match self.expected_size {
+            0 => String::new(),
+            size => format!(" ({size} bytes)"),
+        };
+        format!(
+            "     expected {}{expected_size}, found {} ({} bytes)\n     \
+             Repair it, then push again: sudo nix-store --repair-path {}",
+            self.expected_hash.to_typed_base32(),
+            self.found_hash.to_typed_base32(),
+            self.found_size,
+            self.path.display(),
+        )
+    }
+}
+
+impl std::error::Error for PathNotPushed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.error.source()
+    }
+}
+
+impl fmt::Display for PathNotPushed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.0.path.display(), self.0.error)
     }
 }
 
@@ -1037,7 +1111,12 @@ impl Uploader {
                 Ok(false)
             }
             Err(e) => {
-                self.mp.suspend(|| eprintln!("❌ {path_name}: {e}"));
+                self.mp.suspend(|| {
+                    eprintln!("❌ {path_name}: {e}");
+                    if let Some(changed) = e.downcast_ref::<LocalCopyChanged>() {
+                        eprintln!("{}", changed.details());
+                    }
+                });
                 Err(e)
             }
         }
@@ -1045,7 +1124,9 @@ impl Uploader {
 
     /// Sends the NAR of `path` once, behind a progress bar of its own.
     ///
-    /// Returns the server's result and how long the upload took.
+    /// Returns the server's result and how long the upload took. If the upload
+    /// failed because the local copy has changed, the error is a permanent
+    /// [`LocalCopyChanged`].
     async fn send_nar(
         &self,
         path: &StorePath,
@@ -1068,6 +1149,8 @@ impl Uploader {
             )
             .await;
         let elapsed = start.elapsed();
+        // Finishing the bar moves it to the declared size.
+        let bytes_read = bar.position();
         bar.finish_and_clear();
         self.mp.remove(&bar);
 
@@ -1080,12 +1163,52 @@ impl Uploader {
                 }),
                 elapsed,
             )),
-            Err(error) => Err(FailedTry {
-                step: Step::Upload,
-                temporary: !nar_failed.load(Ordering::Relaxed) && retry::is_temporary(&error),
-                error,
-            }),
+            Err(error) => {
+                let bad_request = error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.status() == StatusCode::BAD_REQUEST);
+                // A server may answer an oversized NAR before it has read all
+                // of it. That can reach the client as a broken connection or a
+                // proxy's error instead of the server's answer.
+                let oversized = bytes_read > upload_info.nar_size as u64;
+                if (bad_request || oversized)
+                    && let Some(changed) = self.local_copy_changed(path).await
+                {
+                    return Err(FailedTry {
+                        step: Step::Upload,
+                        temporary: false,
+                        error: changed.into(),
+                    });
+                }
+
+                Err(FailedTry {
+                    step: Step::Upload,
+                    temporary: !nar_failed.load(Ordering::Relaxed) && retry::is_temporary(&error),
+                    error,
+                })
+            }
         }
+    }
+
+    /// Reads `path` from the store and compares its hash with the one that the
+    /// Nix database records now.
+    ///
+    /// Returns `None` if they are the same, or if the path is no longer valid
+    /// or can't be read.
+    async fn local_copy_changed(&self, path: &StorePath) -> Option<LocalCopyChanged> {
+        // The path may have been deleted and built again since the push was
+        // planned.
+        self.store.clear_path_info_cache();
+        let recorded = self.store.query_path_info(path.to_owned()).await.ok()?;
+        let nar = self.store.nar_from_path(path.to_owned());
+        let (found_hash, found_size) = Hash::sha256_from_stream(nar).await.ok()?;
+        (found_hash != recorded.nar_hash).then(|| LocalCopyChanged {
+            path: self.store.get_full_path(path),
+            expected_hash: recorded.nar_hash,
+            expected_size: recorded.nar_size,
+            found_hash,
+            found_size,
+        })
     }
 }
 
