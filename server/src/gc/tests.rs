@@ -1584,7 +1584,9 @@ async fn live_chunked_upload_refreshes_its_pending_nar() {
     let nar = attic::testing::get_fake_data(1024 * 1024);
     let (body, tx) = channel_body();
     let upload = start_upload(&server, body);
-    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..512 * 1024])))
+    // Less than `max-size`, which the chunker reads before it cuts a chunk: the
+    // pass below would also reap a pending chunk inserted before its cutoff.
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[..1024])))
         .await
         .unwrap();
     let nar_id = wait_for_pending_nar(&server).await;
@@ -1603,7 +1605,7 @@ async fn live_chunked_upload_refreshes_its_pending_nar() {
         Some(NarState::PendingUpload)
     );
 
-    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[512 * 1024..])))
+    tx.send(Ok(bytes::Bytes::copy_from_slice(&nar[1024..])))
         .await
         .unwrap();
     drop(tx);
