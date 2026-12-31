@@ -373,7 +373,10 @@ let
       '';
     };
     garage = let
-      s3 = s3Storage "garage";
+      # Garage accepts only signatures that name this region. The AWS SDK refuses
+      # `eu_west_1`, so with PostgreSQL this covers how atticusd signs with such a region.
+      region = if config.database == "postgres" then "eu_west_1" else "garage";
+      s3 = s3Storage region;
     in {
       missingChunkStatus = 503;
       server = {
@@ -387,7 +390,7 @@ let
             replication_factor = 1;
 
             s3_api = {
-              s3_region = "garage";
+              s3_region = region;
               api_bind_addr = "0.0.0.0:9000";
             };
           };

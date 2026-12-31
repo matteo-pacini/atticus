@@ -15,6 +15,7 @@ use crate::testing::eventually;
 const CHILD_ENV: &str = "ATTICUS_TEST_S3_CHILD";
 
 mod region_clients;
+mod region_names;
 
 /// Role name and access key served by [`FakeImds`].
 const IMDS_ROLE: &str = "test-role";
@@ -532,6 +533,53 @@ fn ambient_endpoint_with_userinfo_is_rejected() {
     }
 }
 
+/// Runs in a re-executed copy of the test binary with a controlled environment;
+/// does nothing in a normal test run.
+#[tokio::test]
+async fn child_ignored_ambient_endpoint() {
+    if !is_child("storage::s3::tests::child_ignored_ambient_endpoint") {
+        return;
+    }
+
+    let mut config = backend_config();
+    config.endpoint = None;
+    let file = s3_file("eu-west-1", "bucket", "key");
+    let other_region = s3_file("us-east-1", "bucket", "key");
+    let backend = S3Backend::new(config.clone()).await.unwrap();
+    let (url, _) = presign(&backend, &file).await;
+    assert!(url.contains(".amazonaws.com/"), "{url}");
+
+    // `endpoint` and `public-endpoint` are not ambient, so every client keeps them.
+    config.endpoint = Some("http://127.0.0.1:9".to_owned());
+    let io = S3Backend::new(config.clone()).await.unwrap();
+    config.public_endpoint = Some("http://public.example:9000".to_owned());
+    let public = S3Backend::new(config).await.unwrap();
+    for file in [&file, &other_region] {
+        let (url, _) = presign(&io, file).await;
+        assert_eq!(url, "http://127.0.0.1:9/bucket/key");
+        let (url, _) = presign(&public, file).await;
+        assert_eq!(url, "http://public.example:9000/bucket/key");
+    }
+}
+
+/// With `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` set, the SDK uses no ambient endpoint,
+/// so one that would be refused does not stop the backend.
+#[test]
+fn ignored_ambient_endpoint_is_not_checked() {
+    run_child_with(
+        "storage::s3::tests::child_ignored_ambient_endpoint",
+        "127.0.0.1:9",
+        |_| {
+            let url = "http://proxyuser:proxysecret@127.0.0.1:9";
+            vec![
+                ("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true".to_owned()),
+                ("AWS_ENDPOINT_URL", url.to_owned()),
+                ("AWS_ENDPOINT_URL_S3", url.to_owned()),
+            ]
+        },
+    );
+}
+
 /// A `public-endpoint` with a username or password is refused when the
 /// configuration is loaded: presigned download URLs are built on it.
 #[test]
@@ -615,7 +663,7 @@ struct PartBehaviour {
     fail: Option<i32>,
 }
 
-/// A minimal S3 endpoint for multipart uploads, one thread per connection.
+/// A minimal S3 endpoint for one object, one thread per connection.
 struct FakeS3 {
     addr: String,
     log: Arc<Mutex<FakeS3Log>>,
@@ -624,6 +672,9 @@ struct FakeS3 {
 }
 
 impl FakeS3 {
+    /// The body of every `GetObject` answer.
+    const OBJECT: &str = "nar bytes";
+
     fn start(behaviour: PartBehaviour) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -780,6 +831,12 @@ impl FakeS3 {
             )
         } else if line.starts_with("DELETE ") && line.contains("uploadId=") {
             log.lock().unwrap().aborted = Some(seq);
+            ("204 No Content", String::new(), String::new())
+        } else if line.starts_with("PUT ") {
+            ("200 OK", "ETag: \"etag\"\r\n".to_owned(), String::new())
+        } else if line.starts_with("GET ") {
+            ("200 OK", String::new(), Self::OBJECT.to_owned())
+        } else if line.starts_with("DELETE ") {
             ("204 No Content", String::new(), String::new())
         } else {
             ("404 Not Found", String::new(), String::new())
@@ -982,10 +1039,9 @@ async fn panicking_part_is_a_storage_error() {
     s3.wait_for_abort().await;
 }
 
-/// A credential the SDK cannot put in a header panics while signing; the upload
-/// must fail with an error instead.
+/// A credential the SDK cannot put in a header fails the upload with an error.
 #[tokio::test(flavor = "multi_thread")]
-async fn signing_panic_is_a_storage_error() {
+async fn credential_with_line_break_is_a_storage_error() {
     let s3 = FakeS3::start(PartBehaviour {
         delay: Duration::ZERO,
         fail: None,
@@ -1003,11 +1059,9 @@ async fn signing_panic_is_a_storage_error() {
             .upload_file("key".to_owned(), &mut data.as_slice())
             .await
             .unwrap_err();
-        assert!(
-            e.to_string()
-                .starts_with("Storage error: S3 upload panicked"),
-            "{e}"
-        );
+        let e = e.to_string();
+        assert!(e.starts_with("Storage error:"), "{e}");
+        assert!(e.contains("failed to parse header value"), "{e}");
     }
 }
 

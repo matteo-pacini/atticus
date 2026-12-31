@@ -10,6 +10,7 @@ use std::io;
 use std::time::Duration;
 
 use aws_sdk_s3::operation::get_object::{GetObjectOutput, builders::GetObjectFluentBuilder};
+use aws_smithy_checksums::body::validate::Error as ChecksumError;
 use bytes::Bytes;
 use futures::Stream;
 
@@ -27,8 +28,9 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 ///
 /// The stream ends with an error rather than short if the object cannot be
 /// read to the end: after [`MAX_RESUMES`] resumes, when a resume request fails
-/// (the SDK has already retried it), or when the server does not answer with
-/// the requested range of the same object.
+/// (the SDK has already retried it), when the server does not answer with the
+/// requested range of the same object, or when a body does not match its
+/// checksum.
 pub(super) fn resumable_body(
     req: GetObjectFluentBuilder,
     first: GetObjectOutput,
@@ -56,10 +58,15 @@ pub(super) fn resumable_body(
                     _ => break,
                 },
                 Err(e) => {
+                    // The SDK withholds the last data of a body that does not match
+                    // its checksum, so a mismatch can come before `total`. The data
+                    // already sent may be corrupt, and a range usually has no checksum
+                    // to show it.
+                    let mismatch = is_checksum_mismatch(&e);
                     let e = error_chain(&e);
-                    // Nothing is left to fetch: the body failed after its last
-                    // byte, as when a checksum mismatch shows at its end.
-                    if total.is_some_and(|total| offset >= total) {
+                    // At `total`, the body failed after its last byte and nothing is
+                    // left to fetch.
+                    if mismatch || total.is_some_and(|total| offset >= total) {
                         Err::<(), _>(failed(&bucket, &key, offset, e.clone()))?;
                     }
                     e
@@ -143,6 +150,16 @@ fn check_resumed(
         return Err(format!("the ETag changed to {:?}", output.e_tag()));
     }
     Ok(size)
+}
+
+/// Whether `e` or one of its sources is the SDK's checksum mismatch.
+fn is_checksum_mismatch(e: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |&e| e.source()).any(|e| {
+        matches!(
+            e.downcast_ref(),
+            Some(ChecksumError::ChecksumMismatch { .. })
+        )
+    })
 }
 
 /// Formats an error with its sources: smithy's body errors display only

@@ -33,6 +33,7 @@ use crate::error::{ErrorKind, ServerError, ServerResult};
 use attic::io::read_chunk_async;
 use attic::util::Finally;
 
+mod region;
 mod resume;
 #[cfg(test)]
 mod tests;
@@ -169,9 +170,10 @@ impl fmt::Debug for S3CredentialsConfig {
 /// The S3 configuration has no getter for it, so this follows
 /// `aws_sdk_s3::config::Builder::from(&SdkConfig)`. Its service configuration lookup
 /// reads `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then `endpoint_url` in the
-/// profile's `services` section for S3, then the profile's `endpoint_url`, and does not
-/// honour `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`. If that yields nothing, the
-/// `SdkConfig`'s own endpoint applies.
+/// profile's `services` section for S3, then the profile's `endpoint_url`. If that
+/// yields nothing, the `SdkConfig`'s own endpoint applies. Both are empty when
+/// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`, or `ignore_configured_endpoint_urls` in the
+/// profile, is true.
 fn ambient_endpoint(shared_config: &SdkConfig) -> Option<String> {
     let key = ServiceConfigKey::builder()
         .service_id("S3")
@@ -215,9 +217,8 @@ impl S3Backend {
                 .config()
                 .to_builder()
                 .endpoint_url(public_endpoint)
-                .force_path_style(true)
-                .build();
-            Client::from_conf(public_s3_config)
+                .force_path_style(true);
+            Client::from_conf(region::set_region(public_s3_config, &config.region, true).build())
         });
 
         Ok(Self {
@@ -229,8 +230,12 @@ impl S3Backend {
     }
 
     async fn config_builder(config: &S3StorageConfig) -> ServerResult<S3ConfigBuilder> {
+        // TODO: Move to a newer behavior version. This one is pinned because later ones
+        // change the retry behavior and replace the identity cache.
+        #[allow(deprecated)]
+        let behavior_version = BehaviorVersion::v2026_01_12();
         // An explicit region keeps the default chain from probing EC2 instance metadata.
-        let shared_config = aws_config::defaults(BehaviorVersion::v2026_01_12())
+        let shared_config = aws_config::defaults(behavior_version)
             .region(Region::new(config.region.to_owned()))
             .load()
             .await;
@@ -265,7 +270,11 @@ impl S3Backend {
             }
         }
 
-        Ok(builder)
+        Ok(region::set_region(
+            builder,
+            &config.region,
+            config.endpoint.is_some(),
+        ))
     }
 
     async fn get_client_from_db_ref<'a>(
@@ -289,7 +298,7 @@ impl S3Backend {
         };
 
         // FIXME: Ugly
-        let client = if base_client.config().region().unwrap().as_ref() == file.region {
+        let client = if self.config.region == file.region {
             base_client.clone()
         } else {
             let from_public = for_presigned_url && self.public_download_client.is_some();
@@ -303,12 +312,12 @@ impl S3Backend {
                 .or_insert_with(|| {
                     // Derived from the existing config so the credentials provider and its
                     // cache are shared rather than resolved again for every region.
-                    let s3_conf = base_client
-                        .config()
-                        .to_builder()
-                        .region(Region::new(file.region.to_owned()))
-                        .build();
-                    Client::from_conf(s3_conf)
+                    let s3_conf = region::set_region(
+                        base_client.config().to_builder(),
+                        &file.region,
+                        from_public || self.config.endpoint.is_some(),
+                    );
+                    Client::from_conf(s3_conf.build())
                 })
                 .clone()
         };
@@ -526,9 +535,8 @@ impl StorageBackend for S3Backend {
         name: String,
         stream: &mut (dyn AsyncRead + Unpin + Send),
     ) -> ServerResult<RemoteFile> {
-        // The SDK can panic while signing, e.g. on a credential containing a
-        // newline (https://github.com/zhaofengli/attic/issues/193). Report that
-        // as a failed upload instead of unwinding the request.
+        // Report a panic in the SDK as a failed upload instead of unwinding the
+        // request.
         AssertUnwindSafe(self.upload_with_part_size(name, stream, CHUNK_SIZE))
             .catch_unwind()
             .await
