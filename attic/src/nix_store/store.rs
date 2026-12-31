@@ -208,8 +208,8 @@ impl NixStore {
 
     /// Clears the in-memory cache of path information.
     ///
-    /// Until then, information that was queried before is returned as it was,
-    /// even if the Nix database has changed.
+    /// Until then, information that was queried before may be returned as it
+    /// was, even if the Nix database has changed.
     pub fn clear_path_info_cache(&self) {
         self.inner.store().clear_path_info_cache();
     }
