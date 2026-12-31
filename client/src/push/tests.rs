@@ -2464,12 +2464,14 @@ async fn child_changed_local_copy() {
 /// hashes and the repair command.
 #[test]
 fn test_changed_local_copy() {
-    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // Nix refuses a store under a symlink, such as /var on macOS, where the
+    // temporary directories are.
+    let root = dir.path().canonicalize().unwrap();
     let output = run_child("push::tests::child_changed_local_copy", b"", |command| {
-        command.env(SCRATCH_ROOT, root.path()).env(
-            "NIX_REMOTE",
-            format!("local?root={}", root.path().display()),
-        );
+        command
+            .env(SCRATCH_ROOT, &root)
+            .env("NIX_REMOTE", format!("local?root={}", root.display()));
     });
     let stderr = String::from_utf8(output.stderr).unwrap();
 
