@@ -350,8 +350,9 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
     // On PostgreSQL, the statement above can mark a chunk that a push has just
     // reused: it sees chunkrefs as of its start, but chunk rows as of when it
     // locks them, so it misses a chunkref that was committed in between. The
-    // next statement sees it, because a push releases its hold only after
-    // committing its chunkrefs, and a marked chunk can't be held again.
+    // next statement sees it: until its chunkrefs are committed, a push keeps
+    // the chunk from being marked, by its hold or by the foreign key lock of
+    // the new chunkref, and a marked chunk can't be held again.
     let revive_referenced = Query::update()
         .table(Chunk)
         .value(chunk::Column::State, ChunkState::Valid)
