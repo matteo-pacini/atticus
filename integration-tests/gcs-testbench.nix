@@ -71,6 +71,10 @@ in python3.pkgs.buildPythonApplication {
 
   pythonImportsCheck = [ "testbench" ];
 
+  # setup.py calls the project googleapis-storage-testbench, and says 0.45.0 in
+  # every release since that one.
+  dontCheckPythonMetadata = true;
+
   meta = {
     description = "Google Cloud Storage emulator for client library tests";
     homepage = "https://github.com/googleapis/storage-testbench";
